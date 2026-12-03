@@ -6960,6 +6960,14 @@ namespace video {
     const int max_probe_submissions = amf_probe ? 64 : 256;
     const auto probe_start = std::chrono::steady_clock::now();
     const auto probe_deadline = probe_start + probe_timeout;
+    auto submission_deadline = std::optional {probe_deadline};
+#ifdef _WIN32
+    if (&encoder == &nvenc && config.videoFormat == 1 && config.dynamicRange) {
+      // Slow NVENC Main10 setup can exhaust the deadline before the first encode.
+      // Start the bounded submission window once the first attempt has a frame ready.
+      submission_deadline.reset();
+    }
+#endif
     const auto codec_name = [&]() -> std::string_view {
       switch (config.videoFormat) {
         case 0:
@@ -7041,15 +7049,13 @@ namespace video {
         auto probe_mail = std::make_shared<safe::mail_raw_t>();
         auto packets = probe_mail->queue<packet_t>(mail::video_packets);
 
-        // Bound the whole codec probe by both submissions and wall time. An AMF driver
-        // stalled in INPUT_FULL can make a single encode() call take hundreds of
-        // milliseconds, so the old 256-attempt limit could block startup for minutes
-        // and even outlive the service shutdown watchdog. The deadline is shared by
-        // HEVC/AV1 retries below, keeping the complete validation below one watchdog
-        // interval while still leaving ample time for a cold hardware encoder.
+        if (!submission_deadline) {
+          submission_deadline = std::chrono::steady_clock::now() + probe_timeout;
+        }
+        // Bound packet validation by submission count and a deadline shared by all retries.
         for (int probe_attempts = 0; !packets->peek(); ++probe_attempts) {
           const auto now = std::chrono::steady_clock::now();
-          if (probe_attempts >= max_probe_submissions || now >= probe_deadline) {
+          if (probe_attempts >= max_probe_submissions || now >= *submission_deadline) {
             const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - probe_start);
             BOOST_LOG(error) << "Encoder probe produced no packet after "sv << probe_attempts
                              << " submissions in " << elapsed.count() << "ms; treating "sv
