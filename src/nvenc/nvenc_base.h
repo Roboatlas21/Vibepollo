@@ -192,6 +192,11 @@ namespace nvenc {
     NVENCSTATUS last_nvenc_status = NV_ENC_SUCCESS;
 
   private:
+    NVENCSTATUS open_encode_session(NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS &params);
+    NVENCSTATUS initialize_encode_session(NV_ENC_INITIALIZE_PARAMS &params);
+    NVENCSTATUS destroy_encode_session();
+
+    const uint64_t lifecycle_id;
     NV_ENC_OUTPUT_PTR output_bitstream = nullptr;
 
     struct {

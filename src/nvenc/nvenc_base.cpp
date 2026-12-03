@@ -8,6 +8,7 @@
 
 // standard includes
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -107,6 +108,31 @@ namespace {
     }
   }
 
+  std::atomic<uint64_t> next_lifecycle_id {1};
+
+  class lifecycle_timer_t {
+  public:
+    lifecycle_timer_t(uint64_t id, int video_format, const char *phase):
+        id(id),
+        codec(codec_name_from_video_format(video_format)),
+        phase(phase) {
+      BOOST_LOG(info) << "NvEnc: lifecycle id=" << id << " codec=" << codec << " phase=" << phase << " begin";
+      started = std::chrono::steady_clock::now();
+    }
+
+    ~lifecycle_timer_t() {
+      const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started);
+      BOOST_LOG(info) << "NvEnc: lifecycle id=" << id << " codec=" << codec << " phase=" << phase
+                      << " end elapsed_us=" << elapsed.count();
+    }
+
+  private:
+    uint64_t id;
+    const char *codec;
+    const char *phase;
+    std::chrono::steady_clock::time_point started;
+  };
+
   std::optional<GUID> encode_guid_from_video_format(int video_format) {
     switch (video_format) {
       case 0:
@@ -128,11 +154,27 @@ namespace {
 namespace nvenc {
 
   nvenc_base::nvenc_base(NV_ENC_DEVICE_TYPE device_type):
-      device_type(device_type) {
+      device_type(device_type),
+      lifecycle_id(next_lifecycle_id.fetch_add(1, std::memory_order_relaxed)) {
   }
 
   nvenc_base::~nvenc_base() {
     // Use destroy_encoder() instead
+  }
+
+  NVENCSTATUS nvenc_base::open_encode_session(NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS &params) {
+    const lifecycle_timer_t timer {lifecycle_id, encoder_params.video_format, "open-session"};
+    return nvenc->nvEncOpenEncodeSessionEx(&params, &encoder);
+  }
+
+  NVENCSTATUS nvenc_base::initialize_encode_session(NV_ENC_INITIALIZE_PARAMS &params) {
+    const lifecycle_timer_t timer {lifecycle_id, encoder_params.video_format, "initialize"};
+    return nvenc->nvEncInitializeEncoder(encoder, &params);
+  }
+
+  NVENCSTATUS nvenc_base::destroy_encode_session() {
+    const lifecycle_timer_t timer {lifecycle_id, encoder_params.video_format, "destroy-session"};
+    return nvenc->nvEncDestroyEncoder(encoder);
   }
 
   bool nvenc_base::create_encoder(
@@ -194,7 +236,7 @@ namespace nvenc {
 
     auto destroy_api_attempt = [&]() {
       if (encoder) {
-        if (nvenc_failed(nvenc->nvEncDestroyEncoder(encoder))) {
+        if (nvenc_failed(destroy_encode_session())) {
           BOOST_LOG(error) << "NvEnc: couldn't destroy the rejected API session: " << last_nvenc_error_string;
           return false;
         }
@@ -229,7 +271,7 @@ namespace nvenc {
       session_params.device = device;
       session_params.deviceType = device_type;
       session_params.apiVersion = api_version;
-      if (!nvenc_failed(nvenc->nvEncOpenEncodeSessionEx(&session_params, &encoder))) {
+      if (!nvenc_failed(open_encode_session(session_params))) {
         selected_api_version = api_version;
       } else {
         if (last_nvenc_status != NV_ENC_ERR_INVALID_VERSION) {
@@ -750,7 +792,7 @@ namespace nvenc {
 
     init_params.encodeConfig = &enc_config;
 
-    if (nvenc_failed(nvenc->nvEncInitializeEncoder(encoder, &init_params))) {
+    if (nvenc_failed(initialize_encode_session(init_params))) {
       auto init_error = last_nvenc_error_string;
       auto init_status = last_nvenc_status;
 
@@ -774,7 +816,7 @@ namespace nvenc {
                          << "); retrying NvEncInitializeEncoder() with driver defaults";
 
         // Must destroy and re-open the session since NvEncInitializeEncoder can only be called once
-        if (nvenc_failed(nvenc->nvEncDestroyEncoder(encoder))) {
+        if (nvenc_failed(destroy_encode_session())) {
           BOOST_LOG(error) << "NvEnc: couldn't destroy the rejected explicit-config session: "
                            << last_nvenc_error_string;
           return false;
@@ -785,13 +827,13 @@ namespace nvenc {
         session_params.device = device;
         session_params.deviceType = device_type;
         session_params.apiVersion = selected_api_version;
-        if (nvenc_failed(nvenc->nvEncOpenEncodeSessionEx(&session_params, &encoder))) {
+        if (nvenc_failed(open_encode_session(session_params))) {
           BOOST_LOG(error) << "NvEnc: NvEncInitializeEncoder() failed: " << init_error;
           return false;
         }
 
         init_params.encodeConfig = nullptr;
-        if (nvenc_failed(nvenc->nvEncInitializeEncoder(encoder, &init_params))) {
+        if (nvenc_failed(initialize_encode_session(init_params))) {
           BOOST_LOG(error) << "NvEnc: NvEncInitializeEncoder() failed with both explicit config (" << init_error
                            << ") and driver defaults (" << last_nvenc_error_string << ")";
           return false;
@@ -894,6 +936,10 @@ namespace nvenc {
   }
 
   bool nvenc_base::destroy_encoder() {
+    std::optional<lifecycle_timer_t> timer;
+    if (encoder) {
+      timer.emplace(lifecycle_id, encoder_params.video_format, "teardown");
+    }
     context_guard_t context_guard {*this};
     if (!context_guard) {
       BOOST_LOG(error) << "NvEnc: couldn't enter the platform device context while destroying the encoder";
@@ -920,7 +966,7 @@ namespace nvenc {
       registered_input_buffer = nullptr;
     }
     if (encoder) {
-      if (nvenc_failed(nvenc->nvEncDestroyEncoder(encoder))) {
+      if (nvenc_failed(destroy_encode_session())) {
         BOOST_LOG(error) << "NvEnc: NvEncDestroyEncoder() failed: " << last_nvenc_error_string;
         if (!preserve_encoder_on_destroy_failure()) {
           encoder = nullptr;
