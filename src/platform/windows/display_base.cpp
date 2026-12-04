@@ -372,6 +372,7 @@ namespace platf::dxgi {
       const auto status = next_frame(info, std::chrono::milliseconds(50), &frame_pointer);
       resource_t frame {frame_pointer};
       if (status == capture_e::ok) {
+        // A cursor-only update cannot seed the capture loop's desktop image.
         const bool desktop_frame = frame && (info.AccumulatedFrames != 0 || info.LastPresentTime.QuadPart != 0);
         if (const auto release_status = release_frame(); release_status != capture_e::ok) return release_status;
         if (desktop_frame) return stop.stop_requested() ? capture_e::interrupted : capture_e::ok;

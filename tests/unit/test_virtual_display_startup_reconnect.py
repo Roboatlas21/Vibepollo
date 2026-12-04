@@ -58,6 +58,10 @@ common = r'''
 #include <vector>
 using namespace std::chrono_literals;
 using Time = std::chrono::steady_clock::time_point;
+struct physical_deadline_t {
+  Time deadline;
+  Time limit_virtual_deadline(Time normal) const { return std::min(deadline, normal); }
+};
 Time fake_now = Time{} + 100s;
 Time clock_now() { return fake_now; }
 void advance(int ms) { fake_now += std::chrono::milliseconds(ms); }
@@ -294,7 +298,8 @@ namespace display_helper_integration::request_policy {
 namespace VDISPLAY { bool monitor_off = true; bool should_auto_enable_virtual_display() { return monitor_off; } }
 namespace config { void set_runtime_output_name_override(std::optional<std::string>) {} }
 bool admit(Time display_startup_deadline, std::function<bool()> display_startup_cancelled,
-           [[maybe_unused]] const std::function<void()> &disarm_startup_restore) {
+           [[maybe_unused]] const std::function<void()> &disarm_startup_restore,
+           [[maybe_unused]] const physical_deadline_t *physical_fallback = nullptr) {
 ''' + admission_block + r'''
   return virtual_display_mutation_allowed;
 }
@@ -303,7 +308,8 @@ bool admit(Time deadline, std::function<bool()> cancelled) {
   return admit(deadline, cancelled, disarm);
 }
 void production_mutation(Time display_startup_deadline, std::function<bool()> display_startup_cancelled,
-                         [[maybe_unused]] const std::function<void()> &disarm_startup_restore, int &mutations) {
+                         [[maybe_unused]] const std::function<void()> &disarm_startup_restore, int &mutations,
+                         [[maybe_unused]] const physical_deadline_t *physical_fallback = nullptr) {
   struct Session {
     bool virtual_display = true, virtual_display_failed = false;
     std::array<uint8_t, 16> virtual_display_guid_bytes {};
@@ -387,6 +393,11 @@ int main() {
   reset(); helper_live = false; probe_delay = 20;
   require(display_helper_integration::restore_in_progress({}, fake_now + 10ms) && g_restore_expected,
           "interrupted helper liveness erased the restore guard");
+  reset(); interrupt_on_probe = 1; interruption = Interruption::Deadline;
+  const physical_deadline_t physical_fallback {fake_now + 200ms};
+  require(!admit(fake_now + 2s, [] { return false; }, [] {}, &physical_fallback) &&
+            g_restore_expected && fake_now == physical_fallback.deadline,
+          "virtual restore check consumed the time reserved for physical fallback");
   for (int probe : {1, 2}) {
     for (bool live : {false, true}) {
       for (auto event : {Interruption::Shutdown, Interruption::Cancel, Interruption::Deadline}) {
@@ -782,6 +793,7 @@ void prepare_resume(ResumeSession &session, bool request_virtual_display) {
   auto reserve_normal_vdd_identity = [] { return identity_available; };
   auto apply_framegen_refresh_policy = [](bool) {};
   const auto display_startup_deadline = fake_now + 2s;
+  [[maybe_unused]] const physical_deadline_t *physical_fallback = nullptr;
   const std::function<bool()> display_startup_cancelled = [] { return false; };
   [[maybe_unused]] const std::function<void()> disarm_startup_restore = [&] {
     (void) display_helper_integration::disarm_pending_restore(display_startup_cancelled, display_startup_deadline, true);

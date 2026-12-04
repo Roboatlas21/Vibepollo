@@ -283,11 +283,17 @@ namespace platf::dxgi {
     D3D11_TEXTURE2D_DESC desc {};
     if (!session->peek_shared_texture_desc(desc) || desc.Width != width || desc.Height != height) return capture_e::reinit;
     if (published) return status();
+    std::chrono::steady_clock::time_point stall_start, last_secure_desktop_probe;
     for (;;) {
       if (const auto current = status(); current != capture_e::ok) return current;
       const auto result = session->wait_for_frame(std::chrono::milliseconds(250));
       if (result == capture_e::ok) return status();
       if (result != capture_e::timeout || !stop.stop_possible()) return result;
+      if (stop.stop_requested()) return capture_e::interrupted;
+      if (wgc_stall_requires_dxgi_fallback(stall_start, last_secure_desktop_probe)) {
+        note_wgc_desktop_switch();
+        return capture_e::reinit;
+      }
     }
   }
 

@@ -177,6 +177,12 @@ struct ipc_session_t {
   return ready_on_wait && waits >= ready_on_wait ? capture_e::ok : result;
  }
 };
+bool secure_desktop = false;
+int desktop_switches = 0;
+bool wgc_stall_requires_dxgi_fallback(std::chrono::steady_clock::time_point &, std::chrono::steady_clock::time_point &) {
+ return secure_desktop;
+}
+void note_wgc_desktop_switch() { ++desktop_switches; }
 ''' + function((root / 'src/platform/windows/display_wgc.cpp').read_text(), '  static capture_e probe_wgc_capture(') + r'''
 int main() {
  ipc_session_t session;
@@ -194,6 +200,9 @@ int main() {
  session.frame.published = false;
  session.ready_on_wait = 4;
  assert(probe_wgc_capture(&session, 1920, 1080, late_frame.get_token()) == capture_e::ok && session.waits == 4);
+ session.ready_on_wait = 0;
+ secure_desktop = true;
+ assert(probe_wgc_capture(&session, 1920, 1080, late_frame.get_token()) == capture_e::reinit && desktop_switches == 1);
  std::stop_source cancellation;
  session.stop_during_initialize = &cancellation;
  assert(probe_wgc_capture(&session, 1920, 1080, cancellation.get_token()) == capture_e::interrupted && session.stopped);
@@ -668,8 +677,11 @@ int main() {
  activate_monitor_after_sample = true;
  assert(run_with_desktop({ready}, true) && last_physical_fallback);
  assert((display_helper_integration::applied_physical_topology == topology_t{{"physical-1"}, {"physical-2", "physical-3"}}));
+ display_helper_integration::desktop = topology_t{{"physical-1"}, {"physical-2"}};
+ assert(run_with_desktop({ready}, true) && last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
  activate_monitor_after_sample = false;
- display_helper_integration::desktop->back().pop_back();
+ display_helper_integration::desktop = topology_t{{"physical-1", "selected-virtual"}, {"other-vdd"}, {"physical-2"}};
  assert(run_with_desktop({no_frame, no_frame, ready}) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "create") == 1);
  selected_display_active = false;

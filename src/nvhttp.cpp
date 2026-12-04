@@ -2366,14 +2366,16 @@ namespace nvhttp {
               display_helper_integration::request_policy::supersede_restore_for_virtual_display(
                 disarm_startup_restore,
                 [&] {
+                  const auto restore_deadline = physical_fallback ?
+                    physical_fallback->limit_virtual_deadline(display_startup_deadline) : display_startup_deadline;
+                  const auto restore_cancelled = [&] {
+                    return display_startup_cancelled() || std::chrono::steady_clock::now() >= restore_deadline;
+                  };
                   const bool restoring = display_helper_integration::restore_in_progress(
-                    display_startup_cancelled,
-                    display_startup_deadline
+                    restore_cancelled,
+                    restore_deadline
                   );
-                  // Recheck after the liveness probe before admitting mutation.
-                  return display_startup_cancelled() ||
-                         std::chrono::steady_clock::now() >= display_startup_deadline ||
-                         restoring;
+                  return restore_cancelled() || restoring;
                 }
               );
             if (!virtual_display_mutation_allowed) {
@@ -2475,13 +2477,14 @@ namespace nvhttp {
           physical_budget -= std::min(physical_budget, finished - started);
           physical_probe_timed_out |= finished >= deadline;
         });
+        // An outstanding restore can move the output after even a read-only
+        // probe succeeds. Only pin against a topology the helper won't replace.
         if (cancelled() || display_helper_integration::restore_in_progress(cancelled, deadline)) return false;
         auto candidates = physical_fallback->candidates;
         auto replacement_topology = physical_fallback->topology;
         bool probe_live_desktop = false;
         if (can_fall_back) {
           if (const auto current = display_helper_integration::capture_current_topology()) {
-            probe_live_desktop = !physical_fallback->display_apply_pending && *current == replacement_topology;
             // Preserve newly attached outputs, including their clone group when
             // it contains a saved physical monitor. Probe only known physical IDs.
             for (const auto &group : *current) {
@@ -2507,6 +2510,7 @@ namespace nvhttp {
                 destination->insert(destination->end(), additions.begin(), additions.end());
               }
             }
+            probe_live_desktop = !physical_fallback->display_apply_pending && *current == replacement_topology;
           }
         } else {
           probe_live_desktop = true;
