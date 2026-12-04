@@ -867,8 +867,9 @@ namespace {
     gate.cancel_initialization();
     if (!gate.try_begin_initialization()) return false;
     const auto active = gate.current_initialization_generation();
+    const auto stale_deadline = std::chrono::steady_clock::now() + 2ms;
+    if (gate.quarantine_initialization_if_stalled(completed, stale_deadline) || gate.is_quarantined()) return false;
     const auto deadline = std::chrono::steady_clock::now() + 2ms;
-    if (gate.quarantine_initialization_if_stalled(completed, deadline) || gate.is_quarantined()) return false;
     return gate.quarantine_initialization_if_stalled(active, deadline) &&
            std::chrono::steady_clock::now() >= deadline && gate.is_quarantined();
   }

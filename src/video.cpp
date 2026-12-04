@@ -4870,6 +4870,14 @@ namespace video {
 
   using initialization_cancel_t = std::function<bool()>;
 
+  std::chrono::steady_clock::time_point amf_initialization_admission_deadline(
+    std::chrono::steady_clock::time_point deadline, bool startup_probe
+  ) {
+    // A cancelled probe can still own the fence while its worker exits.
+    // Retain a second for vendor initialization after admission.
+    return startup_probe ? deadline - 1s : std::min(deadline, std::chrono::steady_clock::now() + 1s);
+  }
+
   bool acquire_amf_initialization_fence_until(
     std::chrono::steady_clock::time_point deadline,
     const initialization_cancel_t &cancelled) {
@@ -4907,6 +4915,7 @@ namespace video {
     std::unique_ptr<platf::amf_encode_device_t> encode_device,
     std::chrono::steady_clock::time_point deadline,
     const initialization_cancel_t &cancelled,
+    bool startup_probe,
     bool &operation_cancelled,
     bool &gate_contended,
     amf::lifecycle::initialization_failure_e &failure) {
@@ -4924,7 +4933,7 @@ namespace video {
       return nullptr;
     }
 
-    const auto gate_deadline = std::min(deadline, std::chrono::steady_clock::now() + 1s);
+    const auto gate_deadline = amf_initialization_admission_deadline(deadline, startup_probe);
     if (!acquire_amf_initialization_fence_until(gate_deadline, cancelled)) {
       operation_cancelled = cancelled();
       gate_contended = !operation_cancelled && !native_amf_lifecycle_gate.is_quarantined();
@@ -5098,7 +5107,7 @@ namespace video {
       amf::lifecycle::initialization_failure_e failure;
       auto session = make_amf_encode_session(
         config, std::move(amf_encode_device), initialization_deadline, cancelled,
-        operation_cancelled, gate_contended, failure);
+        probe_flags.has_value(), operation_cancelled, gate_contended, failure);
       if (failure_out) *failure_out = failure;
       if (operation_cancelled_out) *operation_cancelled_out = operation_cancelled;
       if (gate_contended_out) *gate_contended_out = gate_contended;
@@ -5230,10 +5239,7 @@ namespace video {
       return std::nullopt;
     }
 
-    // A cancelled probe may still own the fence while its worker exits.
-    // Probes can wait inside their budget while retaining a second for opening.
-    const auto gate_deadline = probe_flags ? deadline - 1s :
-      std::min(deadline, std::chrono::steady_clock::now() + 1s);
+    const auto gate_deadline = amf_initialization_admission_deadline(deadline, probe_flags.has_value());
     if (!acquire_amf_initialization_fence_until(gate_deadline, cancelled)) {
       operation_cancelled = cancelled();
       gate_contended = !operation_cancelled && !native_amf_lifecycle_gate.is_quarantined();

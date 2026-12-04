@@ -133,7 +133,10 @@ namespace display_helper_integration {
   std::int64_t now_steady_us() { return 123; }
   void invalidate_apply_verification() {}
   namespace platf::display_helper_client {
-    bool send_revert() { return fake::applied; }
+    bool send_revert(const std::string &, std::uint64_t *, bool *write_attempted) {
+      if (write_attempted) *write_attempted = fake::write_attempted;
+      return fake::applied;
+    }
     bool send_revert_within(const std::string &, std::chrono::steady_clock::time_point,
         const std::function<bool()> &, bool *write_attempted) {
       if (write_attempted) *write_attempted = fake::write_attempted;
@@ -264,15 +267,17 @@ int main() {
   assert(!g_restore_expected);
   assert((fake::events == std::vector<std::string>{"apply", "hdr-restored", "verify", "retire-session", "applied"}));
   const DisplayApplyRequest restore_request {nullptr, {}, DisplayApplyAction::Revert};
-  fake::reset(); g_restore_expected = false;
-  assert(apply(restore_request, &ticket, {}, ApplyRetryPolicy::StreamStart) && ticket.mutation_possible);
-  assert(g_restore_expected && g_restore_generation == 1 && g_last_revert_us == 123);
-  fake::applied = fake::write_attempted = false;
-  assert(!apply(restore_request, &ticket, {}, ApplyRetryPolicy::StreamStart) && !ticket.mutation_possible);
-  assert(g_restore_expected && g_restore_generation == 1 && g_last_revert_us == 123);
-  fake::reset(); g_restore_expected = false; fake::applied = false;
-  assert(!apply(restore_request, &ticket, {}, ApplyRetryPolicy::StreamStart) && ticket.mutation_possible);
-  assert(g_restore_expected && g_restore_generation == 1 && g_last_revert_us == 123);
+  for (auto policy : {ApplyRetryPolicy::StreamStart, ApplyRetryPolicy::Full}) {
+    fake::reset(); g_restore_expected = false;
+    assert(apply(restore_request, &ticket, {}, policy) && ticket.mutation_possible);
+    assert(g_restore_expected && g_restore_generation == 1 && g_last_revert_us == 123);
+    fake::applied = fake::write_attempted = false;
+    assert(!apply(restore_request, &ticket, {}, policy) && !ticket.mutation_possible);
+    assert(g_restore_expected && g_restore_generation == 1 && g_last_revert_us == 123);
+    fake::reset(); g_restore_expected = false; fake::applied = false;
+    assert(!apply(restore_request, &ticket, {}, policy) && ticket.mutation_possible);
+    assert(g_restore_expected && g_restore_generation == 1 && g_last_revert_us == 123);
+  }
   // Reboot/login-screen failures, verification failures/timeouts, and missing
   // requests all reach capture through every real startup decision block.
   for (int scenario = 0; scenario < 6; ++scenario) {

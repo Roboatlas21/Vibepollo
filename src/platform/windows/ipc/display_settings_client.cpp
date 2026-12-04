@@ -1155,7 +1155,8 @@ namespace platf::display_helper_client {
     std::optional<std::uint64_t> expected_apply_generation = std::nullopt,
     std::uint64_t *connection_generation_out = nullptr,
     bool begins_untagged_response = false,
-    const std::function<bool()> &cancelled = {}
+    const std::function<bool()> &cancelled = {},
+    bool *write_attempted_out = nullptr
   ) {
     if (!session || !session->pipe) {
       return false;
@@ -1195,7 +1196,7 @@ namespace platf::display_helper_client {
       // held; a successor cannot slip between the frame and this marker.
       session->untagged_response_pending.store(true, std::memory_order_release);
     }
-    const bool sent = send_message(*session->pipe, type, payload, send_timeout_override_ms);
+    const bool sent = send_message(*session->pipe, type, payload, send_timeout_override_ms, write_attempted_out);
     if (!sent && reserve_untagged) {
       session->untagged_response_pending.store(false, std::memory_order_release);
     }
@@ -1780,8 +1781,9 @@ namespace platf::display_helper_client {
     return false;
   }
 
-  bool send_revert(const std::string &json_payload, std::uint64_t *connection_generation_out) {
+  bool send_revert(const std::string &json_payload, std::uint64_t *connection_generation_out, bool *write_attempted_out) {
     BOOST_LOG(debug) << "Display helper IPC: REVERT request queued";
+    if (write_attempted_out) *write_attempted_out = false;
     const auto wait_generation = cancel_or_begin_apply_wait();
     const auto session = connected_session();
     if (!session) {
@@ -1795,7 +1797,10 @@ namespace platf::display_helper_client {
       payload,
       std::nullopt,
       wait_generation,
-      connection_generation_out);
+      connection_generation_out,
+      false,
+      {},
+      write_attempted_out);
   }
 
   bool send_revert_within(

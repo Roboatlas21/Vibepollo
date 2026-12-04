@@ -93,7 +93,10 @@ namespace platf::display_helper_client {
   bool send_refresh_rate(const std::string &device_id, std::uint32_t numerator, std::uint32_t denominator);
 
   // Send REVERT with optional JSON payload.
-  bool send_revert(const std::string &json_payload = {}, std::uint64_t *connection_generation_out = nullptr);
+  bool send_revert(
+    const std::string &json_payload = {},
+    std::uint64_t *connection_generation_out = nullptr,
+    bool *write_attempted_out = nullptr);
 
   // Bounded stream-start REVERT. Control ownership, connection setup, and
   // frame dispatch all share operation_deadline.

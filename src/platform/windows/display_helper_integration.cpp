@@ -2404,11 +2404,10 @@ namespace display_helper_integration {
           ok = platf::display_helper_client::send_revert_within(
             {}, startup_deadline, startup_cancellation_predicate, &write_attempted
           );
-          if (verification_ticket) verification_ticket->mutation_possible = write_attempted;
         } else {
-          if (verification_ticket) verification_ticket->mutation_possible = true;
-          ok = platf::display_helper_client::send_revert();
+          ok = platf::display_helper_client::send_revert({}, nullptr, &write_attempted);
         }
+        if (verification_ticket) verification_ticket->mutation_possible = write_attempted;
         if (ok || write_attempted) {
           // A possibly dispatched restore needs its own generation even without a status ticket.
           g_restore_generation.fetch_add(1, std::memory_order_acq_rel);
