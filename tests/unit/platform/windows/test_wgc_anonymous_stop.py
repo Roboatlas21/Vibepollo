@@ -67,7 +67,7 @@ std::wstring utf8_to_wide(const std::string& s){return std::wstring(s.begin(),s.
 std::string generate_guid(){return "data";}
 struct State {
  int phase=-1;bool entered_once=false,framed=false,send_fail=false;std::atomic_int calls{0};
- int connect_after=1;
+ int connect_after=1,data_connect_after=1,largest_data_wait=0;
  int connections=0,sends=0,acks=0,peeks=0,data_connections=0,disconnects=0;
  std::promise<void> entered;std::shared_future<void> resume;
  void operation(int here,int timeout){
@@ -91,7 +91,13 @@ class NativePipe:public INamedPipe {
  }
  PipeResult receive_latest(std::span<uint8_t> dst,size_t& bytes,int timeout) override {return receive(dst,bytes,timeout);}
  void wait_for_client_connection(int timeout) override {
-  if(data){++state->data_connections;state->operation(4,timeout>0?timeout:5000);connected=true;}
+  if(data){
+   const int wait=timeout>0?timeout:5000;
+   state->largest_data_wait=std::max(state->largest_data_wait,wait);
+   ++state->data_connections;
+   state->operation(4,wait);
+   connected=state->data_connections>=state->data_connect_after;
+  }
   else{++state->connections;state->operation(0,timeout);connected=state->connections>=state->connect_after;}
  }
  void disconnect() override {++state->disconnects;connected=false;}
@@ -128,6 +134,7 @@ void cancel(int phase){
  stop=true;int at_stop=state->calls;resume.set_value();
  check(worker.wait_for(90ms)==std::future_status::ready,"cancelled composite handshake returns before nominal video watchdog");
  worker.get();check(state->calls==at_stop,"stop prevents another nested native wait");
+ if(phase==4)check(state->largest_data_wait<=50,"data connect uses the cancellation polling budget");
  check(state->disconnects==0,"stop prevents data handoff of cancelled generation");
  int completed=state->calls;std::array<uint8_t,8> buffer{};size_t bytes=9;
  check(!pipe->send(buffer,5000),"cancelled config send is rejected");
@@ -146,12 +153,16 @@ int main(){
  auto slow=std::make_shared<State>();slow->connect_after=3;auto delayed=make_pipe(slow,live);
  delayed->wait_for_client_connection(5000);
  check(slow->connections==3&&delayed->is_connected(),"slow connection survives bounded polling");
+ auto slow_data=std::make_shared<State>();slow_data->data_connect_after=3;auto delayed_data=make_pipe(slow_data,live);
+ delayed_data->wait_for_client_connection(5000);
+ check(slow_data->data_connections==3&&slow_data->largest_data_wait<=50&&slow_data->disconnects==1,
+       "slow data connection survives bounded polling and completes handoff");
  check(!live&&retired->calls==0,"new generation and independent session remain isolated");
  auto fallback=std::make_shared<State>();fallback->framed=true;auto framed=make_pipe(fallback,live);
  framed->wait_for_client_connection(5000);size_t bytes=0;std::array<uint8_t,8> buffer{};
  check(framed->receive(buffer,bytes,250)==PipeResult::Success&&bytes==4,"framed fallback preserves prefetched bytes");
  check(fallback->data_connections==0&&fallback->disconnects==0,"framed fallback keeps control connection");
- std::cout<<"9 complete production anonymous handshake cancellation/handoff/fallback/isolation scenarios, failures="<<failures<<"\n";
+ std::cout<<"10 complete production anonymous handshake cancellation/handoff/fallback/isolation scenarios, failures="<<failures<<"\n";
  return failures?1:0;
 }
 '''

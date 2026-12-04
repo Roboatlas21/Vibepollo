@@ -691,30 +691,10 @@ namespace platf::dxgi {
     }
 
     void wait_for_client_connection(int milliseconds) override {
-      if (stop_requested()) {
-        return;
+      if (auto *pipe = active_pipe(); pipe && !stop_requested()) {
+        wait_for_connection(*pipe, milliseconds);
+        maybe_handshake();
       }
-      if (data_) {
-        data_->wait_for_client_connection(milliseconds);
-        return;
-      }
-      if (!control_) {
-        return;
-      }
-      if (!stop_requested_ || milliseconds <= 0) {
-        control_->wait_for_client_connection(milliseconds);
-      } else {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
-        while (!stop_requested() && !control_->is_connected()) {
-          const auto now = std::chrono::steady_clock::now();
-          if (now >= deadline) break;
-          const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
-          control_->wait_for_client_connection(static_cast<int>(
-            std::min(remaining, std::chrono::milliseconds(50)).count()
-          ));
-        }
-      }
-      maybe_handshake();
     }
 
     void disconnect() override {
@@ -736,6 +716,23 @@ namespace platf::dxgi {
     std::optional<DWORD> peer_process_id() override { auto *pipe = active_pipe(); return pipe ? pipe->peer_process_id() : std::nullopt; }
 
   private:
+    void wait_for_connection(INamedPipe &pipe, int milliseconds) {
+      if (!stop_requested_) {
+        pipe.wait_for_client_connection(milliseconds);
+        return;
+      }
+      const auto timeout = std::chrono::milliseconds(milliseconds > 0 ? milliseconds : 5000);
+      const auto deadline = std::chrono::steady_clock::now() + timeout;
+      while (!stop_requested() && !pipe.is_connected()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) break;
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
+        pipe.wait_for_client_connection(static_cast<int>(
+          std::min(remaining, std::chrono::milliseconds(50)).count()
+        ));
+      }
+    }
+
     bool stop_requested() const {
       return stop_requested_ && stop_requested_();
     }
@@ -875,7 +872,7 @@ namespace platf::dxgi {
       if (stop_requested()) {
         return;
       }
-      data_pipe->wait_for_client_connection(0);
+      wait_for_connection(*data_pipe, 0);
       if (stop_requested()) {
         return;
       }

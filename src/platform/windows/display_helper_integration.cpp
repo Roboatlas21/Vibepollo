@@ -3236,7 +3236,9 @@ namespace display_helper_integration {
     }
     std::lock_guard state_lock(pending_apply_mutex());
     auto &pending = pending_apply_state();
-    if (pending && pending->has_session && pending->session_id == session_id && pending->session_snapshot.virtual_display) {
+    if (pending && pending->has_session && pending->session_id == session_id &&
+        (pending->session_snapshot.virtual_display ||
+         pending->request.session_overrides.virtual_display_override.value_or(false))) {
       pending.reset();
     }
     return true;

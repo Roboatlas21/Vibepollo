@@ -14,7 +14,13 @@ http_source = (root / 'src/nvhttp.cpp').read_text()
 
 def function(source, signature):
     start = source.index(signature)
-    brace = source.index('{', start)
+    body_search = start
+    if signature.endswith('('):
+        depth, body_search = 1, start + len(signature)
+        while depth:
+            depth += (source[body_search] == '(') - (source[body_search] == ')')
+            body_search += 1
+    brace = source.index('{', body_search)
     depth, end = 1, brace + 1
     while depth:
         depth += (source[end] == '{') - (source[end] == '}')
@@ -118,6 +124,11 @@ int main() {
   std::stop_source stopping;
   platf::stop_on_open = &stopping;
   assert(video::probe_capture(exact, stopping.get_token()) == source_not_ready);
+  std::stop_source stopping_failed_open;
+  platf::capture_opens = false;
+  platf::stop_on_open = &stopping_failed_open;
+  assert(video::probe_capture(exact, stopping_failed_open.get_token()) == source_not_ready);
+  platf::capture_opens = true;
   platf::stop_on_open = nullptr;
   std::promise<void> lock_held;
   auto acquired = lock_held.get_future();
@@ -200,7 +211,12 @@ bool lock_pending_apply_execution(std::unique_lock<std::mutex> &lock, const std:
                                   std::chrono::steady_clock::time_point deadline) {
  return !cancelled() && std::chrono::steady_clock::now() < deadline && lock.try_lock();
 }
-struct Pending { bool has_session; std::uint32_t session_id; struct { bool virtual_display; } session_snapshot; };
+struct Pending {
+ bool has_session;
+ std::uint32_t session_id;
+ struct { bool virtual_display; } session_snapshot;
+ struct { struct { std::optional<bool> virtual_display_override; } session_overrides; } request {};
+};
 std::optional<Pending> pending;
 auto &pending_apply_state() { return pending; }
 ''' + function(integration_source, '  bool clear_pending_virtual_apply(') + r'''
@@ -217,6 +233,9 @@ int main() {
  pending = Pending{true, 7, {false}};
  assert(clear_pending_virtual_apply(7, cancelled, deadline));
  assert(pending);
+ pending->request.session_overrides.virtual_display_override = true;
+ assert(clear_pending_virtual_apply(7, cancelled, deadline));
+ assert(!pending);
 }
 '''
 
@@ -535,10 +554,13 @@ std::optional<int> build_request_from_session(const config::video_t &, const rts
 bool apply(int, void *, const std::function<bool()> &, ApplyRetryPolicy, std::chrono::steady_clock::time_point) {
  calls.push_back("apply"); return apply_ok;
 }
+bool disarm_pending_restore(const std::function<bool()> &cancelled, std::chrono::steady_clock::time_point, bool retry) {
+ assert(!cancelled() && retry);
+ calls.push_back("disarm");
+ return true;
 }
-auto make_stream_start_restore_disarm(std::function<bool()> c, std::chrono::steady_clock::time_point) {
- return [c] { assert(!c()); calls.push_back("disarm"); };
 }
+''' + function(http_source, '    std::function<void()> make_stream_start_restore_disarm(') + r'''
 void prepare_virtual_display_for_session(
  const std::shared_ptr<rtsp_stream::launch_session_t> &s, audio::display_change_hold_t &,
  bool idle, bool changes, bool input_only, std::optional<std::string> &output,
@@ -738,7 +760,10 @@ int main() {
   VDISPLAY::policy::retained_resume_recovery_rearm_t rearm;
   rearm.stage(VDISPLAY::policy::retained_resume_reuse_path_e::prepared_existing_display, [] { ++scheduled_monitors; });
   display_helper_integration::pending_virtual_apply = session->id;
-  const auto accepted = recover_failed_capture_for_session(session, audio, output, hint, true, false, revert, &rearm, true, &startup);
+  const auto disarm = make_stream_start_restore_disarm([] { return false; }, startup.deadline());
+  disarm();
+  const auto accepted = recover_failed_capture_for_session(session, audio, output, hint, true, false, revert, &rearm, true, &startup, disarm);
+  assert(std::count(calls.begin(), calls.end(), "disarm") == 1);
   if (session->physical_fallback_output) {
    assert(!session->virtual_display && output == "physical-id" && config::output == output);
    assert(!startup.pending_recovery_monitor && !rearm.pending() && !hint && session->normal_vdd_identity_token == 0);
@@ -914,18 +939,20 @@ struct Tree {
  void put(const char *, const char *value) { message = value; }
 };
 int probes=0; bool may_change_seen=true, recovery_succeeded=true;
-bool recover_failed_capture_for_session(const std::shared_ptr<rtsp_stream::launch_session_t> &, audio::display_change_hold_t &, std::optional<std::string> &, std::optional<unsigned> &, bool may_change, bool, bool &, int *, bool, int *) { ++probes;may_change_seen=may_change;return recovery_succeeded; }
+bool recover_failed_capture_for_session(const std::shared_ptr<rtsp_stream::launch_session_t> &, audio::display_change_hold_t &, std::optional<std::string> &, std::optional<unsigned> &, bool may_change, bool, bool &, int *, bool, int *, const std::function<void()> &) { ++probes;may_change_seen=may_change;return recovery_succeeded; }
 void launch_call(bool input, Tree &tree) {
  auto launch_session=std::make_shared<rtsp_stream::launch_session_t>();launch_session->input_only=input;
  audio::display_change_hold_t request_audio_hold;
  std::optional<std::string> pending_output_override;std::optional<unsigned> pending_adapter_hint;
  bool revert_display_configuration=false;int trace_id=0,capture_startup=0;
+ const auto disarm_startup_restore = [] {};
 ''' + function(http_source, call_marker) + r'''
 }
 void resume_call(bool input, bool joining_existing_game_output, Tree &tree) {
  auto launch_session=std::make_shared<rtsp_stream::launch_session_t>();launch_session->input_only=input;
  audio::display_change_hold_t request_audio_hold;
  std::optional<std::string> pending_output_override;std::optional<unsigned> pending_adapter_hint;
+ const auto disarm_startup_restore = [] {};
  bool revert_display_configuration=false;int trace_id=0,retained_resume_recovery_rearm=0,capture_startup=0;
 ''' + resume_statement + r'''
 }

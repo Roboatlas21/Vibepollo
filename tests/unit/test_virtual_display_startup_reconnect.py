@@ -880,13 +880,16 @@ std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session_from_snapshot
 namespace display_helper_integration {
   constexpr auto kStreamStartApplyVerificationTimeout = 2s;
   enum class ApplyRetryPolicy { StreamStart };
+  struct TestRequest {
+    struct { std::optional<bool> virtual_display_override; } session_overrides;
+  };
   namespace helpers {
-    std::optional<int> build_request_from_session(int, const rtsp_stream::launch_session_t &, bool) {
+    std::optional<TestRequest> build_request_from_session(int, const rtsp_stream::launch_session_t &, bool) {
       ++preapply_requests;
-      return 1;
+      return TestRequest {};
     }
   }
-  bool apply(int, std::nullptr_t, const std::function<bool()> &, ApplyRetryPolicy, Time deadline) {
+  bool apply(TestRequest, std::nullptr_t, const std::function<bool()> &, ApplyRetryPolicy, Time deadline) {
     ++apply_calls; apply_deadline = deadline; return true;
   }
 }

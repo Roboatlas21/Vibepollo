@@ -4514,6 +4514,7 @@ namespace VDISPLAY_SUDOVDA {
         }
       }
 
+      const auto handle_generation_before_creation = g_driver_handle_generation;
       auto result = create_virtual_display_once(
         s_hdr_profile,
         s_client_uid,
@@ -4562,6 +4563,19 @@ namespace VDISPLAY_SUDOVDA {
         BOOST_LOG(info) << "Retrying SudoVDA virtual display initialization (attempt "
                         << (attempt + 1) << '/' << kMaxInitializationAttempts << ").";
         continue;
+      }
+
+      // Conflict removal can reopen the control handle during creation.
+      // Start the watchdog on that generation before publishing the display.
+      if (start_launch_watchdog && handle_generation_before_creation != g_driver_handle_generation &&
+          !g_watchdog_running.load(std::memory_order_acquire) &&
+          !start_ping_thread_impl(proc::onVDisplayWatchdogFailed, stop_token)) {
+        if (!result->reused_existing) {
+          (void) remove_virtual_display_impl(guid, false, stop_token);
+        }
+        closeVDisplayDevice();
+        proc::setVDisplayDriverStatus(DRIVER_STATUS::FAILED, VDISPLAY::DRIVER_SELECTION::SUDOVDA);
+        return std::nullopt;
       }
 
       if (allow_pending_enumeration) {

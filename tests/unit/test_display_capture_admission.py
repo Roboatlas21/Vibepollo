@@ -81,7 +81,10 @@ namespace display_helper_integration {
     bool display_config_preapplied = false;
     bool display_config_preapply_attempted = false;
   };
-  struct Overrides { std::optional<std::string> device_id_override; };
+  struct Overrides {
+    std::optional<std::string> device_id_override;
+    std::optional<bool> virtual_display_override;
+  };
   struct DisplayApplyRequest { Session *session = nullptr; Overrides session_overrides; };
   constexpr auto kStreamStartApplyVerificationTimeout = 100ms;
   constexpr auto kApplyVerificationTimeout = 100ms;

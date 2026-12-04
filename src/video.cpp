@@ -7567,6 +7567,9 @@ namespace video {
       return capture_probe_result_e::source_not_ready;
     }
     auto display = platf::display(type, outputs[selected], config);
+    if (cancelled()) {
+      return capture_probe_result_e::source_not_ready;
+    }
     if (display) {
       if (backend_probe && wait_for_backend_ready) {
         const auto windows_display = std::dynamic_pointer_cast<platf::dxgi::display_base_t>(display);

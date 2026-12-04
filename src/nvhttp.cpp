@@ -2435,7 +2435,8 @@ namespace nvhttp {
       bool &revert_display_configuration,
       VDISPLAY::policy::retained_resume_recovery_rearm_t *retained_rearm = nullptr,
       const bool reserve_normal_identity = true,
-      rtsp_capture_startup_t *startup = nullptr
+      rtsp_capture_startup_t *startup = nullptr,
+      const std::function<void()> &disarm_startup_restore = {}
     ) {
       if (capture_shutdown_requested()) {
         return false;
@@ -2649,7 +2650,9 @@ namespace nvhttp {
           const auto shutdown = mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr;
           return (shutdown && shutdown->peek()) || capture_clock::now() >= deadline;
         };
-        const auto disarm = make_stream_start_restore_disarm(cancelled, deadline);
+        const auto standalone_disarm = disarm_startup_restore ?
+          std::function<void()> {} : make_stream_start_restore_disarm(cancelled, deadline);
+        const auto &disarm = disarm_startup_restore ? disarm_startup_restore : standalone_disarm;
         prepare_virtual_display_for_session(
           session,
           audio_hold,
@@ -6416,7 +6419,8 @@ namespace nvhttp {
         if (request) {
           // Wait for display setup when possible, but keep locked-desktop access
           // available when setup fails, times out, or is deferred until unlock.
-          capture_startup.virtual_apply_attempted = launch_session->virtual_display;
+          capture_startup.virtual_apply_attempted =
+            launch_session->virtual_display || request->session_overrides.virtual_display_override.value_or(false);
           const bool applied = display_helper_integration::apply(
             *request,
             nullptr,
@@ -6495,7 +6499,7 @@ namespace nvhttp {
           !recover_failed_capture_for_session(
             launch_session, request_audio_hold, pending_output_override, pending_adapter_hint,
             true, dispatch::include_request_identity_log_fields(trace_id),
-            revert_display_configuration, nullptr, true, &capture_startup
+            revert_display_configuration, nullptr, true, &capture_startup, disarm_startup_restore
           )) {
         tree.put("root.gamesession", 0);
         tree.put("root.<xmlattr>.status_code", launch_session->normal_vdd_capacity_rejected ? 409 : 503);
@@ -7320,7 +7324,8 @@ namespace nvhttp {
 
         if (request) {
           // Display setup is best effort; a locked desktop must remain reachable.
-          capture_startup.virtual_apply_attempted = launch_session->virtual_display;
+          capture_startup.virtual_apply_attempted =
+            launch_session->virtual_display || request->session_overrides.virtual_display_override.value_or(false);
           const bool applied = display_helper_integration::apply(
             *request,
             nullptr,
@@ -7410,7 +7415,7 @@ namespace nvhttp {
           !recover_failed_capture_for_session(
             launch_session, request_audio_hold, pending_output_override, pending_adapter_hint,
             !joining_existing_game_output, dispatch::include_request_identity_log_fields(trace_id),
-            revert_display_configuration, &retained_resume_recovery_rearm, true, &capture_startup
+            revert_display_configuration, &retained_resume_recovery_rearm, true, &capture_startup, disarm_startup_restore
           )) {
         tree.put("root.resume", 0);
         tree.put("root.<xmlattr>.status_code", launch_session->normal_vdd_capacity_rejected ? 409 : 503);
