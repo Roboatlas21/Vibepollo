@@ -770,7 +770,9 @@ namespace platf::dxgi {
 
       while (!stop_requested() && std::chrono::steady_clock::now() < deadline) {
         size_t bytes_read = 0;
-        const PipeResult result = control_->receive(chunk, bytes_read, 1000);
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        const auto wait = std::clamp(remaining, std::chrono::milliseconds(1), std::chrono::milliseconds(stop_requested_ ? 50 : 1000));
+        const PipeResult result = control_->receive(chunk, bytes_read, static_cast<int>(wait.count()));
         if (stop_requested()) {
           return AnonymousPipeFactory::HandshakeAckResult::Failed;
         }

@@ -67,7 +67,7 @@ std::wstring utf8_to_wide(const std::string& s){return std::wstring(s.begin(),s.
 std::string generate_guid(){return "data";}
 struct State {
  int phase=-1;bool entered_once=false,framed=false,send_fail=false;std::atomic_int calls{0};
- int connect_after=1,data_connect_after=1,largest_data_wait=0;
+ int connect_after=1,data_connect_after=1,largest_data_wait=0,largest_ack_wait=0;
  int connections=0,sends=0,acks=0,peeks=0,data_connections=0,disconnects=0;
  std::promise<void> entered;std::shared_future<void> resume;
  void operation(int here,int timeout){
@@ -85,6 +85,7 @@ class NativePipe:public INamedPipe {
  }
  PipeResult receive(std::span<uint8_t> dst,size_t& bytes,int timeout) override {
   if(timeout==10){++state->peeks;state->operation(3,timeout);bytes=0;return PipeResult::Timeout;}
+  state->largest_ack_wait=std::max(state->largest_ack_wait,timeout);
   ++state->acks;state->operation(2,timeout);
   if(state->framed){uint32_t length=4096;std::memcpy(dst.data(),&length,4);bytes=4;return PipeResult::Success;}
   dst[0]=ACK_MSG;bytes=1;return PipeResult::Success;
@@ -134,6 +135,7 @@ void cancel(int phase){
  stop=true;int at_stop=state->calls;resume.set_value();
  check(worker.wait_for(90ms)==std::future_status::ready,"cancelled composite handshake returns before nominal video watchdog");
  worker.get();check(state->calls==at_stop,"stop prevents another nested native wait");
+ if(phase==2)check(state->largest_ack_wait<=50,"ACK wait uses the cancellation polling budget");
  if(phase==4)check(state->largest_data_wait<=50,"data connect uses the cancellation polling budget");
  check(state->disconnects==0,"stop prevents data handoff of cancelled generation");
  int completed=state->calls;std::array<uint8_t,8> buffer{};size_t bytes=9;

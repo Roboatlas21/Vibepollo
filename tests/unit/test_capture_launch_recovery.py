@@ -287,12 +287,14 @@ bool has_stream_session_activity() { return active; }
 bool selected_display_active = true, recovery_display_active = true, lose_display_during_open = false;
 bool physical_active = false, topology_applied = true, restoring = false;
 bool second_physical_active = false, desktop_can_capture = true, restore_clears_on_disarm = false;
+bool lose_physical_after_sample = false;
 struct capture_clock : std::chrono::steady_clock {
  static inline time_point time;
  static time_point now() { return time; }
 };
 std::chrono::milliseconds creation_time {0};
 std::chrono::milliseconds startup_elapsed {0};
+std::vector<std::chrono::milliseconds> physical_probe_times;
 capture_clock::time_point last_recovery_deadline;
 bool capture_shutdown_requested() { return false; }
 class capture_deadline_stop_t {
@@ -351,6 +353,10 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<platf
   assert(config.capture_source == capture_source_e::exact_output && config.capture_output);
   assert((adapter == platf::adapter_id_t{1, config.capture_output == "physical-name-2" ? 2u : 1u}));
   assert(stop.has_value());
+  if (!physical_probe_times.empty()) {
+   capture_clock::time += physical_probe_times.front();
+   physical_probe_times.erase(physical_probe_times.begin());
+  }
  } else if (std::count(calls.begin(), calls.end(), "capture") > 1) {
   assert(config.capture_source == capture_source_e::exact_output && config.capture_output == "virtual");
  } else {
@@ -431,11 +437,11 @@ void prepare_virtual_display_for_session(
  s->virtual_display_failed = !creation_ok || capture_clock::now() >= last_recovery_deadline;
  if (!s->virtual_display_failed) { s->virtual_display_device_id = "virtual"; output = "virtual"; config::output = "virtual"; }
 }
-''' + function((root / 'src/nvhttp.cpp').read_text(), '    bool recover_failed_capture_for_session(') + r'''
 namespace util {
 template<class F> struct guard_t { F callback; ~guard_t() { callback(); } };
 template<class F> auto fail_guard(F callback) { return guard_t<F>{callback}; }
 }
+''' + function((root / 'src/nvhttp.cpp').read_text(), '    bool recover_failed_capture_for_session(') + r'''
 namespace platf::virtual_display_cleanup {
 int cleanups = 0;
 bool run(const char *, bool restore) { assert(restore); ++cleanups; return true; }
@@ -467,6 +473,7 @@ int main() {
   last_recovery_deadline = {};
   rtsp_physical_fallback_t fallback {capture_clock::now() + display_helper_integration::kStreamStartApplyVerificationTimeout};
   if (sample) fallback.remember_desktop(*session);
+  if (lose_physical_after_sample) physical_active = false;
   capture_clock::time += startup_elapsed;
   const auto result = recover_failed_capture_for_session(session, audio, output, hint, may_change, false, revert, &rearm, true, sample ? &fallback : nullptr, &encoder_failed);
   if (session->capture_display_recovery) { assert((revert || fallback.used) && !rearm.pending()); }
@@ -563,9 +570,11 @@ int main() {
  assert(!run_with_desktop({capture_failed, capture_failed, capture_failed, capture_failed}) && !last_physical_fallback);
  assert(run_with_desktop({capture_failed, capture_failed, capture_failed, ready}) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
- creation_time = std::chrono::milliseconds(2500);
- assert(!run_with_desktop({capture_failed, capture_failed, capture_failed}) && !last_physical_fallback);
- assert(std::count(calls.begin(), calls.end(), "physical_apply") == 1);
+ using namespace std::chrono_literals;
+ creation_time = 2500ms;
+ physical_probe_times = {1500ms, 250ms};
+ assert(run_with_desktop({capture_failed, capture_failed, capture_failed, ready}) && last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
  creation_time = std::chrono::milliseconds(0);
  assert(run_with_desktop({capture_failed, capture_failed, ready}) && !last_physical_fallback);
  selected_display_active = false;
@@ -573,13 +582,22 @@ int main() {
  assert(!run_with_desktop({}) && calls.empty());
  protected_peer = false;
  creation_ok = true; physical_active = true; cache_ok = true;
- using namespace std::chrono_literals;
  creation_time = 4500ms;
  assert(run_with_desktop({ready}) && !last_physical_fallback);
  assert(last_recovery_deadline == capture_clock::time_point{5s});
  creation_time = 6s;
  assert(run_with_desktop({ready}) && last_physical_fallback);
  assert(last_recovery_deadline == capture_clock::time_point{5s});
+ lose_physical_after_sample = true;
+ topology_applied = false;
+ startup_elapsed = 6s;
+ creation_time = 1s;
+ assert(run_with_desktop({ready}) && !last_physical_fallback);
+ assert(last_recovery_deadline == capture_clock::time_point{8s});
+ lose_physical_after_sample = false;
+ topology_applied = true;
+ startup_elapsed = 0ms;
+ creation_time = 6s;
  physical_active = false;
  display_helper_integration::desktop.reset();
  assert(run_with_desktop({ready}) && !last_physical_fallback);
@@ -593,6 +611,11 @@ int main() {
  assert(run({ready}, true, false, false, true, std::nullopt, true, false, true));
  assert(last_physical_fallback && config::physical_pin == "physical-2");
  assert((calls == std::vector<std::string>{"clear_hint", "physical_encoder", "capture"}));
+ display_helper_integration::desktop = display_helper_integration::topology_t{{"physical-1"}, {"physical-2"}};
+ topology_applied = false;
+ assert(run({ready}, true, false, false, true, std::nullopt, true, false, true));
+ assert(last_physical_fallback && std::count(calls.begin(), calls.end(), "physical_apply") == 0);
+ topology_applied = true;
  display_helper_integration::desktop = display_helper_integration::topology_t{{"physical-1", "selected-virtual"}};
  display_helper_integration::desktop->front().push_back("unknown");
  cache_ok = true;

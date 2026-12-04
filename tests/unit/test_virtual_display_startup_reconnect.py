@@ -859,6 +859,7 @@ namespace rtsp_stream {
 }
 struct rtsp_physical_fallback_t {
   Time deadline;
+  bool virtual_apply_attempted = false;
   Time virtual_deadline() const { return deadline; }
   void remember_desktop(const rtsp_stream::launch_session_t &) {}
 };

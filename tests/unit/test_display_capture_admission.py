@@ -161,8 +161,9 @@ for name, block in (("launch", launch_block), ("resume", resume_block), ("webrtc
 '''
     if name != "webrtc":
         program += r'''
-  const struct {
+  struct {
     std::chrono::steady_clock::time_point deadline;
+    bool virtual_apply_attempted = false;
     auto virtual_deadline() const { return deadline; }
   } physical_fallback {display_startup_deadline};
 '''

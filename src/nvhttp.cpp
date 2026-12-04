@@ -1644,6 +1644,7 @@ namespace nvhttp {
       std::function<void()> start_recovery_monitor;
       bool sampled = false;
       bool physical_capture_ready = false;
+      bool virtual_apply_attempted = false;
       bool used = false;
 
       capture_clock::time_point physical_host_deadline() const {
@@ -2441,20 +2442,28 @@ namespace nvhttp {
       const bool can_fall_back = may_fall_back && !physical_fallback->candidates.empty();
       bool physical_attempted = false;
       bool physical_probe_allowed = true;
-      std::optional<capture_clock::time_point> physical_deadline;
+      auto physical_budget = std::chrono::duration_cast<capture_clock::duration>(std::chrono::seconds(2));
       const auto try_physical_fallback = [&] {
         if (!may_fall_back || !physical_probe_allowed) return false;
-        // If virtual creation never succeeded, an active physical output can
-        // be checked directly even when the desktop snapshot was unavailable.
-        const bool probe_live_desktop = !can_fall_back && session->virtual_display_failed && !session->virtual_display;
-        if (!can_fall_back && !probe_live_desktop) return false;
-        const auto deadline = physical_deadline.value_or(capture_clock::now() + std::chrono::seconds(2));
+        const bool no_virtual_apply = session->virtual_display_failed && !session->virtual_display &&
+                                      !physical_fallback->virtual_apply_attempted;
+        if (!can_fall_back && !no_virtual_apply) return false;
+        const auto started = capture_clock::now();
+        const auto retry_reserve = !physical_attempted && started < physical_fallback->virtual_deadline() ?
+          std::min(physical_budget / 2, std::chrono::duration_cast<capture_clock::duration>(std::chrono::milliseconds(500))) :
+          capture_clock::duration::zero();
+        const auto deadline = std::min(physical_fallback->normal_deadline, started + physical_budget - retry_reserve);
         const auto cancelled = [deadline] {
           return capture_shutdown_requested() || capture_clock::now() >= deadline;
         };
         if (cancelled() || display_helper_integration::restore_in_progress(cancelled, deadline)) return false;
         auto candidates = physical_fallback->candidates;
-        if (probe_live_desktop) {
+        bool probe_live_desktop = false;
+        if (no_virtual_apply && can_fall_back) {
+          const auto current = display_helper_integration::capture_current_topology();
+          probe_live_desktop = current && *current == physical_fallback->topology;
+        } else if (!can_fall_back) {
+          probe_live_desktop = true;
           if (const auto devices = display_helper_integration::enumerate_devices()) {
             for (const auto &device : *devices) {
               if (cancelled()) break;
@@ -2467,7 +2476,9 @@ namespace nvhttp {
         }
         physical_attempted = true;
         physical_probe_allowed = false;
-        physical_deadline = deadline;
+        auto account_for_physical_probe = util::fail_guard([&] {
+          physical_budget -= std::min(physical_budget, capture_clock::now() - started);
+        });
 
         if (retained_rearm) *retained_rearm = {};
         physical_fallback->start_recovery_monitor = {};
@@ -2548,21 +2559,22 @@ namespace nvhttp {
       const auto virtual_deadline = physical_fallback ? physical_fallback->virtual_deadline() : capture_clock::time_point::max();
       const bool encoder_probe_failed = startup_encoder_failed && *startup_encoder_failed;
       const bool virtual_requested = session->virtual_display || session->virtual_display_failed;
-      const auto virtual_time_exhausted = [&] {
-        return virtual_requested && can_fall_back && physical_fallback->physical_capture_ready &&
-               capture_clock::now() >= virtual_deadline;
-      };
       if (virtual_requested && (session->virtual_display_failed || encoder_probe_failed) && try_physical_fallback()) {
         return true;
       }
       if (capture_shutdown_requested()) return false;
-      if (virtual_time_exhausted()) return try_physical_fallback();
       const auto initial = virtual_requested && (session->virtual_display_failed || encoder_probe_failed) ?
                              display_unavailable :
                              (encoder_probe_failed ? encoder_unavailable : probe_session_capture(virtual_deadline));
-      if (virtual_time_exhausted()) return try_physical_fallback();
+      const bool short_deadline_expired = virtual_requested && can_fall_back && physical_fallback->physical_capture_ready &&
+                                          capture_clock::now() >= virtual_deadline;
+      if (short_deadline_expired) {
+        if (try_physical_fallback()) return true;
+        if (capture_shutdown_requested() || capture_clock::now() >= physical_fallback->normal_deadline) return false;
+        physical_fallback->physical_capture_ready = false;
+      }
       if (initial == capture_failed && virtual_requested && try_physical_fallback()) return true;
-      if (initial != display_unavailable && initial != no_frame && !physical_attempted) {
+      if (initial != display_unavailable && initial != no_frame && !physical_attempted && !short_deadline_expired) {
         // Preserve locked-desktop and transient backend recovery. Encoder
         // failures are handled by the independent encoder-validation path.
         return true;
@@ -2602,8 +2614,9 @@ namespace nvhttp {
       }
       // Recovery shares virtual startup's deadline if a physical monitor worked.
       // Headless startup retains its own bounded exclusive recovery attempt.
-      const auto deadline = can_fall_back && physical_fallback->physical_capture_ready ? virtual_deadline :
-        capture_clock::now() + display_helper_integration::kStreamStartApplyVerificationTimeout;
+      const auto deadline = short_deadline_expired ? physical_fallback->normal_deadline :
+        (can_fall_back && physical_fallback->physical_capture_ready ? virtual_deadline :
+           capture_clock::now() + display_helper_integration::kStreamStartApplyVerificationTimeout);
       const auto cancelled = [deadline] {
         return capture_shutdown_requested() || capture_clock::now() >= deadline;
       };
@@ -2640,6 +2653,7 @@ namespace nvhttp {
       if (!request) {
         return try_physical_fallback();
       }
+      if (physical_fallback) physical_fallback->virtual_apply_attempted = true;
       session->display_config_preapplied = display_helper_integration::apply(
         *request,
         nullptr,
@@ -6371,6 +6385,7 @@ namespace nvhttp {
         if (request) {
           // Wait for display setup when possible, but keep locked-desktop access
           // available when setup fails, times out, or is deferred until unlock.
+          physical_fallback.virtual_apply_attempted = launch_session->virtual_display;
           const bool applied = display_helper_integration::apply(
             *request,
             nullptr,
@@ -7252,6 +7267,7 @@ namespace nvhttp {
 
         if (request) {
           // Display setup is best effort; a locked desktop must remain reachable.
+          physical_fallback.virtual_apply_attempted = launch_session->virtual_display;
           const bool applied = display_helper_integration::apply(
             *request,
             nullptr,
