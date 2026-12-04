@@ -4358,14 +4358,20 @@ namespace VDISPLAY_SUNSHINE {
         return VirtualDisplayReclaimResult::failed;
       }
 
+      // Reclaim changes the lease, while an already tracked display keeps its
+      // identity for cancellation cleanup before adoption publishes new fields.
+      const auto previous = driver_lease_tracker().get(guid);
+      const bool same_display = previous && previous->display_id == reclaimed.value.display_id &&
+                                previous->owner_capability &&
+                                previous->owner_capability->bytes == recovery->owner_capability.bytes;
       driver_lease_tracker().put(
         guid,
         DriverLeaseInfo {
           reclaimed.value.display_id,
           reclaimed.value.lease_id,
-          display_name,
-          device_id,
-          monitor_device_path,
+          display_name ? display_name : (same_display ? previous->display_name : std::nullopt),
+          device_id ? device_id : (same_display ? previous->device_id : std::nullopt),
+          monitor_device_path ? monitor_device_path : (same_display ? previous->monitor_device_path : std::nullopt),
           recovery->owner_capability
         }
       );

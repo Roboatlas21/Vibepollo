@@ -2525,7 +2525,8 @@ namespace nvhttp {
         probed_virtual_output = output;
         // During a desktop switch, the exact attached VDD can temporarily stop
         // producing frames. Runtime capture already uses DXGI until WGC can resume.
-        retry_locked_display = physical_fallback && !physical_attempted &&
+        retry_locked_display = physical_fallback &&
+                               (!physical_attempted || !physical_fallback->display_apply_pending) &&
                                (result == capture_failed || result == no_frame) && platf::dxgi::is_secure_desktop_active();
         if (capture_clock::now() >= deadline) return no_frame;
         return result;
@@ -2533,8 +2534,8 @@ namespace nvhttp {
       // Only an attached secure-desktop target can defer a failed RTSP virtual
       // probe. Keep ordinary physical and WebRTC runtime retries unchanged.
       const auto allow_runtime_retry = [&](video::capture_probe_result_e result) {
-        if (physical_attempted) return false;
         if (physical_fallback && session->virtual_display) return retry_locked_display;
+        if (physical_attempted) return false;
         return result == capture_failed;
       };
       const bool protected_peers = !remote_display_topology::instance().protected_remote_monitor_client_ids().empty();
@@ -6655,7 +6656,7 @@ namespace nvhttp {
           .hdr_profile_selected = launch_session->hdr_profile && !launch_session->hdr_profile->empty(),
         });
         if (physical_hdr_profile_policy.apply_hdr_profile_to_physical &&
-            (!launch_session->virtual_display_failed || physical_fallback.fast_fallback)) {
+            !launch_session->virtual_display_failed) {
           const auto active_output = config::get_active_output_name();
           VDISPLAY::applyHdrProfileToOutput(
             launch_session->client_name.c_str(),
@@ -7545,7 +7546,7 @@ namespace nvhttp {
           .hdr_profile_selected = launch_session->hdr_profile && !launch_session->hdr_profile->empty(),
         });
         if (physical_hdr_profile_policy.apply_hdr_profile_to_physical &&
-            (!launch_session->virtual_display_failed || physical_fallback.fast_fallback)) {
+            !launch_session->virtual_display_failed) {
           const auto active_output = config::get_active_output_name();
           VDISPLAY::applyHdrProfileToOutput(
             launch_session->client_name.c_str(),

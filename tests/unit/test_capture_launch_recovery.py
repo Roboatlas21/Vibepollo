@@ -1184,6 +1184,12 @@ int main() {
  rtsp_physical_fallback_t after_restore {capture_clock::now() + display_helper_integration::kStreamStartApplyVerificationTimeout};
  after_restore.physical_capture_ready = true;
  assert(after_restore.virtual_deadline() == capture_clock::time_point{8s});
+ const bool creation_before_secure_retry = std::exchange(creation_ok, true);
+ platf::dxgi::secure = true;
+ assert(run_with_desktop({capture_failed, no_frame}, true) && !last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "create") == 1);
+ platf::dxgi::secure = false;
+ creation_ok = creation_before_secure_retry;
  physical_probe_times = {1500ms, 200ms};
  assert(run_with_desktop({capture_failed, ready}, true) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
@@ -1675,6 +1681,46 @@ int main() {
 }
 '''
 
+
+sunshine = (root / 'src/platform/windows/virtual_display_sunshine.cpp').read_text(encoding='utf-8')
+reclaim_start = sunshine.index('      // Reclaim changes the lease,')
+reclaim_end = sunshine.index('      recovery->phase =', reclaim_start)
+lease_identity = common + r'''
+struct Capability { int bytes; Capability(int value):bytes(value) {} };
+struct DriverLeaseInfo {
+ unsigned display_id, lease_id;
+ std::optional<std::wstring> display_name;
+ std::optional<std::string> device_id;
+ std::optional<std::wstring> monitor_device_path;
+ std::optional<Capability> owner_capability;
+};
+struct Tracker {
+ std::optional<DriverLeaseInfo> saved;
+ auto get(int) { return saved; }
+ void put(int, DriverLeaseInfo info) { saved=info; }
+} tracker;
+Tracker &driver_lease_tracker() { return tracker; }
+void reclaim(unsigned id, int capability) {
+ int guid=1;
+ struct { struct { unsigned display_id,lease_id; } value; } reclaimed {{id,9}};
+ struct Recovery { Capability owner_capability; } entry{capability};
+ auto *recovery=&entry;
+ std::optional<std::wstring> display_name,monitor_device_path;
+ std::optional<std::string> device_id;
+''' + sunshine[reclaim_start:reclaim_end] + r'''
+}
+int main() {
+ tracker.saved=DriverLeaseInfo{5,7,L"name","device",L"path",1};
+ reclaim(5,1);
+ assert(tracker.saved->lease_id==9 && tracker.saved->device_id=="device");
+ reclaim(5,2);
+ assert(tracker.saved->lease_id==9 && !tracker.saved->device_id);
+ tracker.saved=DriverLeaseInfo{5,7,L"name","device",L"path",1};
+ reclaim(6,1);
+ assert(!tracker.saved->device_id);
+}
+'''
+
 # Exercise the actual file parser and the narrow preference loading boundary.
 config_source = (root / 'src/config.cpp').read_text()
 config_start = config_source.index('    if (auto value = vars.find("virtual_display_fast_fallback")')
@@ -1706,7 +1752,7 @@ int main() {
 
 with tempfile.TemporaryDirectory(prefix='capture-launch-recovery-') as directory:
     directory = Path(directory)
-    for name, program in [('watchdog admission', watchdog_admission), ('fallback preference', fallback_preference), ('classification', classification), ('WGC readiness', wgc_readiness), ('DXGI readiness', dxgi_readiness), ('frame-push readiness', frame_push_readiness), ('manual switch', manual_switch), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
+    for name, program in [('lease identity', lease_identity), ('watchdog admission', watchdog_admission), ('fallback preference', fallback_preference), ('classification', classification), ('WGC readiness', wgc_readiness), ('DXGI readiness', dxgi_readiness), ('frame-push readiness', frame_push_readiness), ('manual switch', manual_switch), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
         source = directory / f'{name}.cpp'
         binary = directory / name
         source.write_text(program)
