@@ -3247,7 +3247,8 @@ namespace video {
     ) {
 #ifdef _WIN32
       if (requested >= 0 && selection == policy::capture_selection_e::process_preferred) {
-        if (const auto pin = config::runtime_physical_capture_output()) {
+        config::runtime_output_override_lease_t pin_lease {};
+        if (const auto pin = config::runtime_physical_capture_output(&pin_lease)) {
           const auto chosen = policy::select_manual_display_output(selection, requested, platf::display_names(dev_type));
           if (!chosen) return std::nullopt;
           const auto devices = display_helper_integration::enumerate_devices(display_device::DeviceEnumerationDetail::Minimal);
@@ -3258,8 +3259,10 @@ namespace video {
             [](const auto &device) -> const std::string & { return device.m_device_id; }
           );
           if (chosen_id && !boost::iequals(*chosen_id, *pin)) {
-            manual_output_lease = config::set_runtime_output_name_override_with_lease(*chosen);
-            return chosen;
+            if (const auto lease = config::replace_runtime_physical_capture_output_if_lease(*chosen, pin_lease)) {
+              manual_output_lease = lease;
+              return chosen;
+            }
           }
           return std::nullopt;
         }

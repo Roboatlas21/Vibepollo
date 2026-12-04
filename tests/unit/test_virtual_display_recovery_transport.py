@@ -57,6 +57,7 @@ production_replace_transport = extract_function(
     "std::shared_ptr<sunshine_driver::WindowsControlTransport> replace_control_transport(",
 )
 production_clear_transport = extract_function(SOURCE, "void clear_control_transport()")
+production_reset_transport = extract_function(SOURCE, "static void reset_control_transport(")
 production_luid_equal = extract_function(SOURCE, "bool luid_equal(const LUID &lhs, const LUID &rhs)")
 production_provenance_match = extract_function(
     SOURCE,
@@ -307,7 +308,10 @@ namespace VDISPLAY_SUNSHINE {
   struct LeaseTracker { std::vector<Lease> all() const { return lease_owned ? std::vector<Lease>{{}} : std::vector<Lease>{}; } };
   LeaseTracker &driver_lease_tracker() { static LeaseTracker tracker; return tracker; }
 
-  DRIVER_STATUS open_vdisplay_device_with_status(std::stop_token, OpenRecoveryBehavior behavior) {
+  std::stop_source *cancel_during_reopen = nullptr;
+  DRIVER_STATUS open_vdisplay_device_with_status(std::stop_token stop, OpenRecoveryBehavior behavior) {
+    if (cancel_during_reopen) cancel_during_reopen->request_stop();
+    if (stop.stop_requested()) return DRIVER_STATUS::FAILED;
     if (behavior == OpenRecoveryBehavior::recover_driver) ++adapter_recoveries;
     if (!open_succeeds) {
       proc::setVDisplayDriverStatus(DRIVER_STATUS::FAILED, DRIVER_SELECTION::VIBESHINE);
@@ -386,7 +390,7 @@ namespace VDISPLAY_SUNSHINE {
   }
 ''' + production_ensure_declaration + r'''
   static bool start_ping_thread_impl(std::function<void()>, std::stop_token, OpenRecoveryBehavior);
-''' + production_attempt + production_ensure + production_catalog_preflight + production_luid_equal + production_provenance_match + production_ping_start + r'''
+''' + production_attempt + production_reset_transport + production_ensure + production_catalog_preflight + production_luid_equal + production_provenance_match + production_ping_start + r'''
 
   void reset_fixture() {
     stop_watchdog_thread();
@@ -476,6 +480,25 @@ namespace VDISPLAY_SUNSHINE {
     cancel_waiting_watchdog = nullptr;
     check(finished_while_locked && !started && device_open_count == 0,
           "cancelled watchdog startup leaves the contended recovery lock and driver untouched");
+  }
+
+  void test_cancelled_reopen_preserves_peer_watchdog() {
+    reset_fixture();
+    auto original = replace_control_transport(std::make_unique<Transport>(Transport {1, true, true, 0}));
+    check(start_ping_thread_impl([] {}, {}, OpenRecoveryBehavior::transport_only), "peer watchdog starts");
+    const auto watchdog = g_watchdog_transport;
+    lease_owned = true;
+    g_watchdog_feed_requested.store(true);
+    original->is_responsive = false;
+    std::stop_source cancellation;
+    cancel_during_reopen = &cancellation;
+    const bool reopened = ensure_control_transport_responsive("fixture", cancellation.get_token(), OpenRecoveryBehavior::transport_only);
+    cancel_during_reopen = nullptr;
+    check(!reopened && !control_transport_snapshot(), "cancelled reopen drops the stale control transport");
+    check(g_watchdog_transport == watchdog && g_watchdog_feed_requested.load(), "cancelled reopen preserves the peer watchdog");
+    check(ensure_control_transport_responsive("fixture", {}, OpenRecoveryBehavior::transport_only) &&
+            g_watchdog_transport == watchdog && g_watchdog_feed_requested.load(),
+          "successful reopen retains the independent peer watchdog");
   }
 
   void test_unhealthy_recovery_reopens_and_recreates_for_stale_provenance() {
@@ -649,6 +672,7 @@ namespace VDISPLAY_SUNSHINE {
     test_healthy_recovery_preserves_transport_provenance();
     test_ping_open_does_not_replace_shared_transport();
     test_ping_cancels_while_waiting_for_recovery();
+    test_cancelled_reopen_preserves_peer_watchdog();
     test_unhealthy_recovery_reopens_and_recreates_for_stale_provenance();
     test_same_transport_with_changed_luid_still_recreates();
     test_health_gate_preserves_healthy_transport();

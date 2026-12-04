@@ -5709,6 +5709,15 @@ namespace VDISPLAY_SUNSHINE {
     clear_control_transport();
   }
 
+  static void reset_control_transport(OpenRecoveryBehavior recovery_behavior) {
+    if (recovery_behavior == OpenRecoveryBehavior::transport_only) {
+      // Existing leases use an independent watchdog transport.
+      clear_control_transport();
+    } else {
+      closeVDisplayDevice();
+    }
+  }
+
   bool ensure_control_transport_responsive(
     std::string_view operation,
     std::stop_token stop_token = {},
@@ -5737,7 +5746,7 @@ namespace VDISPLAY_SUNSHINE {
 
     if (transport) {
       BOOST_LOG(debug) << operation << ": cached Sunshine virtual display driver transport is not responsive; reopening.";
-      closeVDisplayDevice();
+      reset_control_transport(recovery_behavior);
     }
 
     const auto status = open_vdisplay_device_with_status(stop_token, recovery_behavior);
@@ -5750,7 +5759,7 @@ namespace VDISPLAY_SUNSHINE {
     transport = control_transport_snapshot();
     if (!driver_transport_responsive(transport.get())) {
       BOOST_LOG(warning) << operation << ": opened Sunshine virtual display driver transport is not responsive.";
-      closeVDisplayDevice();
+      reset_control_transport(recovery_behavior);
       return false;
     }
 
@@ -5817,7 +5826,7 @@ namespace VDISPLAY_SUNSHINE {
       printf("[SunshineVirtualDisplay] Control protocol query failed (status=%s, error=%lu)!\n",
              sunshine_driver::to_string(version.status),
              static_cast<unsigned long>(version.native_error));
-      closeVDisplayDevice();
+      reset_control_transport(recovery_behavior);
       const auto status_class = VDISPLAY::policy::classify_protocol_query(
         false,
         version.status == sunshine_driver::ControlStatus::ProtocolIncompatible
@@ -5829,7 +5838,7 @@ namespace VDISPLAY_SUNSHINE {
 
     if (!query_driver(client)) {
       printf("[SunshineVirtualDisplay] Control query failed!\n");
-      closeVDisplayDevice();
+      reset_control_transport(recovery_behavior);
       return DRIVER_STATUS::FAILED;
     }
 
@@ -7905,7 +7914,7 @@ namespace VDISPLAY_SUNSHINE {
         return std::nullopt;
       }
       if (!ensure_control_transport_responsive("Sunshine virtual display creation", stop_token,
-            requested_resolution_only ? OpenRecoveryBehavior::transport_only : OpenRecoveryBehavior::recover_driver)) {
+            preserve_peer_displays ? OpenRecoveryBehavior::transport_only : OpenRecoveryBehavior::recover_driver)) {
         BOOST_LOG(warning) << "Unable to open Sunshine virtual display driver transport for virtual display creation.";
         return std::nullopt;
       }
@@ -8382,7 +8391,8 @@ namespace VDISPLAY_SUNSHINE {
       return true;
     };
 
-    if ((cancel_recovery_monitor && stop_token.stop_requested()) || !ensure_handle()) {
+    const auto cancelled = [&] { return cancel_recovery_monitor && stop_token.stop_requested(); };
+    if (cancelled() || !ensure_handle() || cancelled()) {
       return false;
     }
 
@@ -8395,7 +8405,7 @@ namespace VDISPLAY_SUNSHINE {
       }
       if (*secure_reclaim_supported) {
         std::vector<VirtualDisplayRecoveryEntry> recovery_entries;
-        if (!load_virtual_display_recovery_journal_for_driver(client, recovery_entries)) {
+        if (!load_virtual_display_recovery_journal_for_driver(client, recovery_entries) || cancelled()) {
           return false;
         }
         const auto reclaimed = reclaim_virtual_display_recovery_entry(
@@ -8436,6 +8446,7 @@ namespace VDISPLAY_SUNSHINE {
     auto cached_display_name = lease_info->display_name;
 
     auto perform_remove = [&]() -> std::pair<bool, DWORD> {
+      if (cancelled()) return {false, ERROR_CANCELLED};
       sunshine_driver::ControlClient client {*transport};
       sunshine_driver::LeaseDisplayRequest remove_request {};
       remove_request.lease_id = lease_info->lease_id;

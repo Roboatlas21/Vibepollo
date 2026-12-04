@@ -2476,7 +2476,7 @@ namespace nvhttp {
       const auto try_physical_fallback = [&] {
         if (!may_fall_back || !physical_probe_allowed) return false;
         if (session->normal_vdd_capacity_rejected || !session->virtual_display_catalog_error.empty()) return false;
-        const bool can_probe_without_snapshot = session->virtual_display_failed && !session->virtual_display &&
+        const bool can_probe_without_snapshot = (session->virtual_display || session->virtual_display_failed) &&
                                                 !physical_fallback->display_apply_pending;
         if (!can_fall_back && !can_probe_without_snapshot) return false;
         const auto started = capture_clock::now();
@@ -6574,8 +6574,8 @@ namespace nvhttp {
             nullptr, true, &physical_fallback, &encoder_probe_failed)) {
         tree.put("root.gamesession", 0);
         tree.put("root.<xmlattr>.status_code", launch_session->normal_vdd_capacity_rejected ? 409 : 503);
-        tree.put("root.<xmlattr>.status_message", encoder_probe_failed && !launch_session->normal_vdd_capacity_rejected ?
-          "Failed to initialize a video encoder on the selected adapter." : "The requested display is unavailable for capture. Try again.");
+        tree.put("root.<xmlattr>.status_message", launch_session->normal_vdd_capacity_rejected ? "Virtual display client limit reached" :
+          (encoder_probe_failed ? "Failed to initialize a video encoder on the selected adapter." : "The requested display is unavailable for capture. Try again."));
         return;
       }
       if (physical_fallback.used) {
@@ -7472,8 +7472,8 @@ namespace nvhttp {
             revert_display_configuration, &retained_resume_recovery_rearm, true, &physical_fallback, &encoder_probe_failed)) {
         tree.put("root.resume", 0);
         tree.put("root.<xmlattr>.status_code", launch_session->normal_vdd_capacity_rejected ? 409 : 503);
-        tree.put("root.<xmlattr>.status_message", encoder_probe_failed && !launch_session->normal_vdd_capacity_rejected ?
-          "Failed to initialize a video encoder on the selected adapter." : "The requested display is unavailable for capture. Try again.");
+        tree.put("root.<xmlattr>.status_message", launch_session->normal_vdd_capacity_rejected ? "Virtual display client limit reached" :
+          (encoder_probe_failed ? "Failed to initialize a video encoder on the selected adapter." : "The requested display is unavailable for capture. Try again."));
         return;
       }
       if (physical_fallback.used) {

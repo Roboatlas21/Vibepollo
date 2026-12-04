@@ -3094,7 +3094,8 @@ namespace config {
       std::optional<std::string> output_name,
       std::optional<std::string> exclusive_private_capture = std::nullopt,
       bool replace_private_only = false,
-      [[maybe_unused]] bool pin_physical_capture = false
+      [[maybe_unused]] bool pin_physical_capture = false,
+      [[maybe_unused]] runtime_output_override_lease_t expected_physical_lease = 0
     ) {
 #ifdef _WIN32
       bool should_schedule_deferred_reapply = false;
@@ -3103,6 +3104,10 @@ namespace config {
 
       std::unique_lock<std::shared_mutex> lock(g_output_override_mutex);
       if (replace_private_only && !g_exclusive_private_capture) return 0;
+#ifdef _WIN32
+      if (expected_physical_lease != 0 &&
+          (!g_runtime_output_is_pinned_physical || g_runtime_output_override_lease != expected_physical_lease)) return 0;
+#endif
       // Increment for every publication or clear. A recovery rollback can
       // therefore clear only the exact override it published, even if a
       // newer session selects the same device id.
@@ -3306,9 +3311,15 @@ namespace config {
     (void) set_runtime_output_name_override_impl(std::move(device_id), std::nullopt, false, true);
   }
 
-  std::optional<std::string> runtime_physical_capture_output() {
+  std::optional<std::string> runtime_physical_capture_output(runtime_output_override_lease_t *lease) {
     std::shared_lock<std::shared_mutex> lock(g_output_override_mutex);
+    if (lease) *lease = g_runtime_output_is_pinned_physical ? g_runtime_output_override_lease : 0;
     return g_runtime_output_is_pinned_physical ? g_runtime_output_name_override : std::nullopt;
+  }
+
+  runtime_output_override_lease_t replace_runtime_physical_capture_output_if_lease(std::string output, runtime_output_override_lease_t lease) {
+    if (lease == 0) return 0;
+    return set_runtime_output_name_override_impl(std::move(output), std::nullopt, false, false, lease);
   }
 
   void request_deferred_virtual_output_reapply_shutdown() {

@@ -2399,17 +2399,18 @@ namespace display_helper_integration {
         }
         BOOST_LOG(info) << "Display helper: sending REVERT request (builder).";
         bool ok;
+        bool write_attempted = false;
         if (retry_policy == ApplyRetryPolicy::StreamStart) {
           ok = platf::display_helper_client::send_revert_within(
-            {}, startup_deadline, startup_cancellation_predicate,
-            verification_ticket ? &verification_ticket->mutation_possible : nullptr
+            {}, startup_deadline, startup_cancellation_predicate, &write_attempted
           );
+          if (verification_ticket) verification_ticket->mutation_possible = write_attempted;
         } else {
           if (verification_ticket) verification_ticket->mutation_possible = true;
           ok = platf::display_helper_client::send_revert();
         }
-        if (ok) {
-          // A dispatched restore needs its own generation even without a status ticket.
+        if (ok || write_attempted) {
+          // A possibly dispatched restore needs its own generation even without a status ticket.
           g_restore_generation.fetch_add(1, std::memory_order_acq_rel);
           g_last_revert_us.store(now_steady_us(), std::memory_order_relaxed);
           g_restore_expected.store(true, std::memory_order_relaxed);

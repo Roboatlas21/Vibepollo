@@ -222,8 +222,11 @@ namespace config {
 using runtime_output_override_lease_t = std::uint64_t;
 std::optional<std::string> pin = "physical-id";
 std::string override_name;
-runtime_output_override_lease_t current_lease = 0;
-auto runtime_physical_capture_output() { return pin; }
+runtime_output_override_lease_t current_lease = 1;
+auto runtime_physical_capture_output(runtime_output_override_lease_t *lease) {
+ *lease = pin ? current_lease : 0;
+ return pin;
+}
 runtime_output_override_lease_t set_runtime_output_name_override_with_lease(std::string name) {
  override_name = std::move(name);
  pin.reset();
@@ -234,6 +237,10 @@ bool clear_runtime_output_name_override_if_lease(runtime_output_override_lease_t
  override_name.clear();
  return true;
 }
+runtime_output_override_lease_t replace_runtime_physical_capture_output_if_lease(std::string name, runtime_output_override_lease_t expected) {
+ if (!pin || expected != current_lease) return 0;
+ return set_runtime_output_name_override_with_lease(std::move(name));
+}
 }
 namespace platf {
 using mem_type_e = int;
@@ -243,8 +250,10 @@ namespace display_device { enum class DeviceEnumerationDetail { Minimal }; }
 namespace display_helper_integration {
 struct device_t { std::string m_display_name, m_device_id; };
 bool enumeration_available = true;
+bool republish_pin = false;
 std::optional<std::vector<device_t>> enumerate_devices(display_device::DeviceEnumerationDetail) {
  if (!enumeration_available) return std::nullopt;
+ if (republish_pin) ++config::current_lease;
  return std::vector<device_t>{{"physical-pin", "physical-id"}, {"other-monitor", "other-id"}};
 }
 }
@@ -270,6 +279,9 @@ int main() {
   display_helper_integration::enumeration_available = false;
   assert(!worker.select_switch(0, process_preferred, 1, {}) && config::pin);
   display_helper_integration::enumeration_available = true;
+  display_helper_integration::republish_pin = true;
+  assert(!worker.select_switch(0, process_preferred, 1, {}) && config::pin);
+  display_helper_integration::republish_pin = false;
   assert(worker.select_switch(0, process_preferred, 1, {}) == "other-monitor");
   assert(!config::pin && config::override_name == "other-monitor");
  }
@@ -864,6 +876,13 @@ int main() {
  startup_elapsed = 0ms;
  creation_time = 0ms;
  physical_active = true;
+ selected_display_active = true;
+ creation_ok = false;
+ assert(run_with_desktop({no_frame, ready}) && last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
+ creation_ok = true;
+ assert(!run_with_desktop({no_frame, no_frame}) && !last_physical_fallback);
+ selected_display_active = false;
  second_physical_active = true;
  assert(run({ready}, true, false, false, true, std::nullopt, true, false, true));
  assert(last_physical_fallback && config::physical_pin == "physical-2");
@@ -1016,8 +1035,8 @@ struct Tree {
  void put(const char *name, int value) { numbers[name] = value; }
  void put(const char *name, const char *value) { strings[name] = value; }
 };
-int probes=0; bool may_change_seen=true, recovery_succeeded=true;
-bool recover_failed_capture_for_session(const std::shared_ptr<rtsp_stream::launch_session_t> &, audio::display_change_hold_t &, std::optional<std::string> &, std::optional<unsigned> &, bool may_change, bool, bool &, int *, bool, int *, bool *) { ++probes;may_change_seen=may_change;return recovery_succeeded; }
+int probes=0; bool may_change_seen=true, recovery_succeeded=true, capacity_rejected=false;
+bool recover_failed_capture_for_session(const std::shared_ptr<rtsp_stream::launch_session_t> &session, audio::display_change_hold_t &, std::optional<std::string> &, std::optional<unsigned> &, bool may_change, bool, bool &, int *, bool, int *, bool *) { ++probes;may_change_seen=may_change;session->normal_vdd_capacity_rejected=capacity_rejected;return recovery_succeeded; }
 void launch_call(bool input, Tree &tree) {
  auto launch_session=std::make_shared<rtsp_stream::launch_session_t>();launch_session->input_only=input;
  audio::display_change_hold_t request_audio_hold;
@@ -1047,6 +1066,13 @@ int main() {
   assert(response.numbers.size() == 2 && response.numbers.at("root.<xmlattr>.status_code") == 503);
   assert(response.strings.size() == 1);
   assert(response.strings.at("root.<xmlattr>.status_message") == "The requested display is unavailable for capture. Try again.");
+ }
+ capacity_rejected = true;
+ launch_call(false,launch);
+ resume_call(false,false,resume);
+ for (const auto &response : {launch, resume}) {
+  assert(response.numbers.at("root.<xmlattr>.status_code") == 409);
+  assert(response.strings.at("root.<xmlattr>.status_message") == "Virtual display client limit reached");
  }
 }
 '''
