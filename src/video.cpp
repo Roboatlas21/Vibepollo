@@ -3883,7 +3883,7 @@ namespace video {
             // Metadata was observed by this exact capture instance. Let it
             // advance that observation only after every old encoder released
             // its display reference, then republish it for encoder selection.
-            if (disp->commit_pending_capture_metadata()) {
+            if (!pending_switch_output && disp->commit_pending_capture_metadata()) {
               display_wp = disp;
               reinit_event.reset();
               continue;
@@ -6758,7 +6758,7 @@ namespace video {
         // Synchronous encoders share this thread, so destroying their sessions
         // is the equivalent of the async worker's display-reference barrier.
         synced_sessions.clear();
-        if (disp->commit_pending_capture_metadata()) {
+        if (!pending_switch_output && disp->commit_pending_capture_metadata()) {
           for (auto &ctx : synced_session_ctxs) {
             auto session = make_synced_session(disp, encoder, *img, *ctx);
             if (!session) return encode_e::error;

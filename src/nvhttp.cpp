@@ -1654,6 +1654,7 @@ namespace nvhttp {
       bool sampled = false;
       bool physical_capture_ready = false;
       bool display_apply_pending = false;
+      bool virtual_layout_applied = false;
       bool created_virtual_display = false;
       bool used = false;
 
@@ -2600,7 +2601,8 @@ namespace nvhttp {
         const bool retiring_virtual_monitor = !protected_peers &&
           std::any_of(session->virtual_display_guid_bytes.begin(), session->virtual_display_guid_bytes.end(),
                       [](auto byte) { return byte != 0; });
-        const bool needs_replacement = restore_pending || physical_fallback->display_apply_pending || retiring_virtual_monitor;
+        const bool needs_replacement = restore_pending || physical_fallback->display_apply_pending ||
+                                       physical_fallback->virtual_layout_applied || retiring_virtual_monitor;
         if (needs_replacement && !can_fall_back) return false;
         auto candidates = physical_fallback->candidates;
         auto replacement_topology = physical_fallback->topology;
@@ -2711,6 +2713,7 @@ namespace nvhttp {
             // after a failed write or timeout so the next attempt fences it too.
             physical_fallback->display_apply_pending = !layout_restored &&
               (physical_fallback->display_apply_pending || ticket.mutation_possible);
+            if (layout_restored) physical_fallback->virtual_layout_applied = false;
             if (probe_expired() || !layout_restored) continue;
           }
           const auto output = display_device::active_display_name_for_device_id(candidate);
@@ -2908,6 +2911,7 @@ namespace nvhttp {
           deadline
         );
         if (physical_fallback) {
+          physical_fallback->virtual_layout_applied |= session->display_config_preapplied;
           physical_fallback->display_apply_pending = !session->display_config_preapplied &&
             (physical_fallback->display_apply_pending || ticket.mutation_possible);
         }
@@ -6659,6 +6663,7 @@ namespace nvhttp {
             display_startup_cancelled,
             display_helper_integration::ApplyRetryPolicy::StreamStart,
             physical_fallback.virtual_deadline());
+          physical_fallback.virtual_layout_applied |= applied && launch_session->virtual_display;
           physical_fallback.display_apply_pending = !applied && ticket.mutation_possible;
           launch_session->display_config_preapplied = applied;
           if (!applied) {
@@ -7552,6 +7557,7 @@ namespace nvhttp {
             display_startup_cancelled,
             display_helper_integration::ApplyRetryPolicy::StreamStart,
             physical_fallback.virtual_deadline());
+          physical_fallback.virtual_layout_applied |= applied && launch_session->virtual_display;
           physical_fallback.display_apply_pending = !applied && ticket.mutation_possible;
           revert_display_configuration |= physical_fallback.display_apply_pending;
           if (!applied) {

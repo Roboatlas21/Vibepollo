@@ -657,6 +657,7 @@ bool lose_topology_after_sample = false, first_sample_stalls = false;
 bool recovery_at_capacity = false, recovery_catalog_rejected = false;
 bool lose_physical_after_sample = false;
 bool restore_physical_during_recovery = false;
+bool prior_virtual_layout_applied = false, clear_guid_on_failed_recovery = false;
 bool activate_monitor_after_sample = false;
 bool merge_live_clones_after_sample = false;
 bool split_saved_clones_after_sample = false;
@@ -917,6 +918,7 @@ void prepare_virtual_display_for_session(
  const bool transient_failure = creation_failures_remaining > 0;
  if (transient_failure) --creation_failures_remaining;
  s->virtual_display_failed = !creation_ok || transient_failure || capture_clock::now() >= last_recovery_deadline;
+ if (s->virtual_display_failed && clear_guid_on_failed_recovery) s->virtual_display_guid_bytes.fill(0);
  if (!s->virtual_display_failed) {
   if (delay_recovery_device) {
    s->virtual_display_guid_bytes[0] = 7;
@@ -987,6 +989,7 @@ int main() {
   if (attach_unknown_after_sample) display_helper_integration::desktop->back().push_back("unknown");
   if (lose_topology_after_sample) display_helper_integration::desktop.reset();
   fallback.display_apply_pending = display_apply_may_mutate;
+  fallback.virtual_layout_applied = prior_virtual_layout_applied;
   if (lose_physical_after_sample) physical_active = false;
   capture_clock::time += startup_elapsed;
   const auto result = recover_failed_capture_for_session(session, audio, output, hint, may_change, false, revert, &rearm, true, sample ? &fallback : nullptr, &encoder_failed, encoder_deferred);
@@ -1260,11 +1263,11 @@ int main() {
  creation_ok = true;
  assert(!run_with_desktop({capture_failed, capture_failed, capture_failed, capture_failed, capture_failed}, true) && !last_physical_fallback);
  assert(run_with_desktop({capture_failed, capture_failed, ready}, true) && last_physical_fallback);
- assert(std::count(calls.begin(), calls.end(), "physical_apply") == 1);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
  creation_time = 2500ms;
  physical_probe_times = {1500ms, 200ms};
  assert(run_with_desktop({capture_failed, capture_failed, ready}, true) && last_physical_fallback);
- assert(std::count(calls.begin(), calls.end(), "physical_apply") == 1);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
  creation_time = std::chrono::milliseconds(0);
  assert(run_with_desktop({capture_failed, ready}, true) && !last_physical_fallback);
  selected_display_active = false;
@@ -1477,10 +1480,22 @@ int main() {
  assert(std::count(calls.begin(), calls.end(), "create") >= 1);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
  lose_physical_after_sample = restore_physical_during_recovery = false;
+ const auto desktop_before_guid_loss = display_helper_integration::desktop;
+ display_helper_integration::desktop = display_helper_integration::topology_t{{"physical-2"}, {"selected-virtual"}};
+ config::video.virtual_display_fast_fallback = false;
+ pending_virtual_guid = prior_virtual_layout_applied = clear_guid_on_failed_recovery = true;
+ lose_physical_after_sample = true;
+ physical_active = true;
+ assert(run_with_desktop({ready}, true) && last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 1);
+ pending_virtual_guid = prior_virtual_layout_applied = clear_guid_on_failed_recovery = false;
+ display_helper_integration::desktop = desktop_before_guid_loss;
+ lose_physical_after_sample = false;
+ config::video.virtual_display_fast_fallback = true;
  assert(run_with_desktop({no_frame, ready}) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
  creation_ok = true;
- assert(run_with_desktop({no_frame, no_frame, ready}) && last_physical_fallback);
+ assert(!run_with_desktop({no_frame, no_frame}) && !last_physical_fallback); // Unknown baseline cannot replace a verified virtual layout.
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
  assert(!run_with_desktop({no_frame, no_frame, capture_failed}) && !last_physical_fallback);
  selected_display_active = false;
