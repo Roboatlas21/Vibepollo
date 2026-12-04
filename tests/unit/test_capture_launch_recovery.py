@@ -1125,6 +1125,19 @@ int main() {
  assert(!run_with_desktop({ready}, false, true) && last_encoder_failed);
  assert(std::count(calls.begin(), calls.end(), "create") == 0);
  display_helper_integration::desktop = desktop_before_encoder_timeout;
+ platf::dxgi::secure = true;
+ finish_probe_at_deadline = true;
+ startup_elapsed = std::chrono::milliseconds(4999);
+ assert(run_with_desktop({no_frame, ready}) && last_physical_fallback);
+ assert(config::physical_pin == "physical-2");
+ lose_physical_after_sample = true;
+ second_physical_active = false;
+ physical_active = true;
+ assert(run_with_desktop({no_frame}) && !last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "clear_hint") == 1);
+ lose_physical_after_sample = false;
+ physical_active = true;
+ platf::dxgi::secure = false;
  finish_probe_at_deadline = true;
  startup_elapsed = std::chrono::milliseconds(4999);
  assert(run_with_desktop({ready, ready}) && !last_physical_fallback);
@@ -1406,13 +1419,23 @@ int main() {
   platf::dxgi::secure = true;
   startup_elapsed = fast ? 5s : 8s;
   for (const auto result : {no_frame, capture_failed}) {
-   assert(run_with_desktop({result}) && !last_physical_fallback);
-   assert(video::first_probed_output == "selected-display" && config::output == "selected-virtual");
-   assert((calls == std::vector<std::string>{"capture"}));
+   if (fast) {
+    assert(run_with_desktop({result, ready}) && last_physical_fallback);
+    assert(config::physical_pin == "physical-2" && video::results.empty());
+   } else {
+    assert(run_with_desktop({result}) && !last_physical_fallback);
+    assert(video::first_probed_output == "selected-display" && config::output == "selected-virtual");
+    assert((calls == std::vector<std::string>{"capture"}));
+   }
   }
   cache_ok = false;
-  assert(run_with_desktop({no_frame, no_frame}, false, true) && !last_physical_fallback);
-  assert((calls == std::vector<std::string>{"capture", "encoder", "capture"}));
+  if (fast) {
+   assert(run_with_desktop({no_frame, no_frame, ready}, false, true) && last_physical_fallback);
+   assert(config::physical_pin == "physical-2" && video::results.empty());
+  } else {
+   assert(run_with_desktop({no_frame, no_frame}, false, true) && !last_physical_fallback);
+   assert((calls == std::vector<std::string>{"capture", "encoder", "capture"}));
+  }
   // Losing the exact target after capture but during deferred encoder validation
   // invalidates the lock-screen retry. Fast mode is out of time, slow mode can recover.
   lose_display_during_encoder = true;

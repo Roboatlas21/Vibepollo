@@ -2816,8 +2816,14 @@ namespace nvhttp {
           initial = probe_session_capture(encoder_deadline);
         }
       }
-      if (initial == ready || retry_locked_display) return true;
+      if (initial == ready) return true;
       const bool virtual_deadline_expired = virtual_requested && has_verified_physical && capture_clock::now() >= virtual_deadline;
+      if (retry_locked_display && virtual_deadline_expired) {
+        if (try_physical_fallback()) return true;
+        retry_locked_display = !physical_fallback->display_apply_pending &&
+          display_device::active_display_name_for_device_id(session->virtual_display_device_id) == probed_virtual_output;
+      }
+      if (retry_locked_display) return true;
       if (virtual_deadline_expired) {
         if (try_physical_fallback()) return true;
         if (capture_shutdown_requested() || capture_clock::now() >= physical_fallback->normal_deadline) return false;
