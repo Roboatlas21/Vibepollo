@@ -1080,7 +1080,10 @@ int main() {
  assert((display_helper_integration::applied_physical_topology == topology_t{{"physical-1"}, {"physical-2"}}));
  physical_active = false;
  config::video.output_name = "physical-1";
+ assert(run_with_desktop({ready}, true) && !last_physical_fallback);
+ creation_ok = false;
  assert(run_with_desktop({ready}, true) && config::physical_pin == "physical-1");
+ creation_ok = true;
  assert(second_physical_active && !physical_active);
  physical_active = true;
  second_physical_active = false;
@@ -1213,13 +1216,11 @@ int main() {
  physical_probe_times = {2000ms};
  assert(!run_with_desktop({ready}) && !config::physical_pin);
  assert(physical_probe_times.empty());
- // An early failed physical probe may be retried, but only with its unspent time.
- physical_probe_times = {400ms, 1500ms};
- assert(run({capture_failed, ready}, true, false, false, true, std::nullopt, true, false, true));
- assert(last_physical_fallback && physical_probe_times.empty());
- physical_probe_times = {400ms, 1600ms};
- assert(!run({capture_failed, ready}, true, false, false, true, std::nullopt, true, false, true));
+ // An inconclusive preflight gets one physical attempt after virtual recovery.
+ physical_probe_times = {400ms};
+ assert(!run({capture_failed}, true, false, false, true, std::nullopt, true, false, true));
  assert(!config::physical_pin && physical_probe_times.empty());
+ assert(std::count(calls.begin(), calls.end(), "physical_encoder") == 1);
  desktop_can_capture = creation_ok = true;
  display_helper_integration::desktop = original_topology;
  // Even with a working monitor, slow mode gives virtual recovery its own
@@ -1240,6 +1241,13 @@ int main() {
  startup_elapsed = 8s;
  assert(run_with_desktop({ready}) && !last_physical_fallback);
  assert(last_recovery_deadline == capture_clock::time_point{16s});
+ // An inconclusive physical sample must not bypass virtual recovery.
+ startup_elapsed = creation_time = 0ms;
+ desktop_encoder_ok = false;
+ assert(run({ready}, true, false, false, true, std::nullopt, true, false, true));
+ assert(!last_physical_fallback && std::count(calls.begin(), calls.end(), "create") == 1);
+ desktop_encoder_ok = true;
+ startup_elapsed = creation_time = 8s;
  // Only after recovery times out does the bounded physical probe start.
  creation_time = 8s;
  physical_probe_times = {400ms};
@@ -1373,8 +1381,8 @@ int main() {
  selected_display_active = false;
  second_physical_active = true;
  assert(run({ready}, true, false, false, true, std::nullopt, true, false, true));
- assert(last_physical_fallback && config::physical_pin == "physical-2");
- assert((calls == std::vector<std::string>{"clear_hint", "physical_encoder", "capture"}));
+ assert(!last_physical_fallback && std::count(calls.begin(), calls.end(), "create") == 1);
+ creation_ok = false;
  protected_peer = true;
  assert(run({ready}, true, false, false, true, std::nullopt, true, false, true));
  assert(last_physical_fallback && config::physical_pin == "physical-2");
@@ -1389,7 +1397,7 @@ int main() {
  assert(last_physical_fallback && std::count(calls.begin(), calls.end(), "physical_apply") == 0);
  assert(run_with_desktop({ready}, true) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
- topology_applied = true;
+ topology_applied = creation_ok = true;
  display_helper_integration::desktop = display_helper_integration::topology_t{{"physical-1", "selected-virtual"}};
  display_helper_integration::desktop->front().push_back("unknown");
  cache_ok = true;

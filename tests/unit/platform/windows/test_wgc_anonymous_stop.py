@@ -152,11 +152,12 @@ PipeResult drain_timed_out_read(bool completed, size_t &bytesRead){
  using enum PipeResult;
  auto _pipe=std::make_unique<int>(0), ctx=std::make_unique<int>(0);
  auto CancelIoEx=[](int*,int*) {};
- auto GetOverlappedResult=[&](int*,int*,DWORD *transferred,int){
+ constexpr int wait_for_completion = 1;
+ auto GetOverlappedResult=[&](int*,int*,DWORD *transferred,int wait){
+  check(wait == wait_for_completion,"timeout cleanup waits for completed or cancelled I/O");
   *transferred=completed?1:0;
   return completed;
  };
- constexpr int wait_for_completion = 1;
 // READ_TIMEOUT
 }
 std::unique_ptr<INamedPipe> make_pipe(std::shared_ptr<State> state,std::atomic_bool& stop){

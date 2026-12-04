@@ -2747,7 +2747,9 @@ namespace nvhttp {
       // Only RTSP has a separate physical fallback probe to handle setup failure.
       const bool virtual_startup_failed = virtual_requested &&
                                           ((physical_fallback && session->virtual_display_failed) || encoder_probe_failed);
-      if (virtual_startup_failed && !recover_virtual_first && try_physical_fallback()) {
+      const bool try_physical_first = !recover_virtual_first &&
+        (protected_peers || (physical_fallback && physical_fallback->physical_capture_ready));
+      if (virtual_startup_failed && try_physical_first && try_physical_fallback()) {
         return true;
       }
       if (capture_shutdown_requested()) return false;
@@ -2778,7 +2780,7 @@ namespace nvhttp {
         if (capture_shutdown_requested()) return false;
         if (failed || stop.token().stop_requested() || capture_clock::now() >= encoder_deadline) {
           if (startup_encoder_failed) *startup_encoder_failed = true;
-          if (!recover_virtual_first && try_physical_fallback()) return true;
+          if (try_physical_first && try_physical_fallback()) return true;
           initial = display_unavailable;
           retry_locked_display = false;
         } else if (probed_virtual_output &&
