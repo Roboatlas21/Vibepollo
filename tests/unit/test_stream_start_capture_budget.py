@@ -95,7 +95,8 @@ int main() {
   setup();
   publish(ApplyRetryPolicy::StreamStart, Clock::now()-1ms);
   reset_display(output,0,"display",{});
-  check(platf::attempts==2 && sleeps==std::vector{0ms,0ms},"expired budget must not extend retries or sleep");
+  check(platf::attempts==5 && sleeps==std::vector{300ms,400ms,500ms,600ms,700ms},
+        "a capture worker arriving after its APPLY budget expired still gets ordinary retries");
   setup();
   publish(ApplyRetryPolicy::StreamStart, Clock::now()-1ms);
   reset_display(output,0,"display",{},7);

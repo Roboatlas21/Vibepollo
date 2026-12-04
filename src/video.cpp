@@ -2970,19 +2970,16 @@ namespace video {
     int max_attempts = 2;
     std::chrono::milliseconds base_delay = 200ms;
 #ifdef _WIN32
-    // The extended ladder only exists for the window right after an APPLY, and a
-    // bounded stream start has to spend that window inside the same budget the
-    // client's first-video deadline uses. Outside the window nothing changes.
+    // Share a live APPLY budget during topology settling. If it expired before
+    // the capture worker reached this point, use the ordinary post-APPLY ladder.
     std::optional<std::chrono::steady_clock::time_point> settle_deadline;
     const auto ms_since_apply = display_helper_integration::ms_since_last_apply();
     if (ms_since_apply < 5000) {
       // A verified physical pin gets its normal retries after virtual startup ends.
       const auto stream_start_budget = required_adapter ? std::nullopt : display_helper_integration::remaining_stream_start_budget();
-      if (!stream_start_budget || *stream_start_budget > 0ms) {
-        max_attempts = 5;
-        base_delay = 300ms;
-      }
-      if (stream_start_budget) {
+      max_attempts = 5;
+      base_delay = 300ms;
+      if (stream_start_budget && *stream_start_budget > 0ms) {
         settle_deadline = std::chrono::steady_clock::now() + *stream_start_budget;
       }
     }

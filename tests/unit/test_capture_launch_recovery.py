@@ -453,6 +453,7 @@ bool activate_monitor_after_sample = false;
 bool merge_live_clones_after_sample = false;
 bool split_saved_clones_after_sample = false;
 bool finish_probe_at_deadline = false;
+bool expire_first_physical_apply = false;
 bool sampling_desktop = false;
 struct capture_clock : std::chrono::steady_clock {
  static inline time_point time;
@@ -594,6 +595,11 @@ bool apply(const DisplayApplyRequest &request, void *, const std::function<bool(
  last_physical_apply_deadline = deadline;
  applied_physical_topology = request.topology.topology;
  calls.push_back("physical_apply");
+ if (expire_first_physical_apply) {
+  expire_first_physical_apply = false;
+  capture_clock::time = deadline;
+  return false;
+ }
  return physical_active = topology_applied;
 }
 namespace helpers {
@@ -807,6 +813,9 @@ int main() {
  assert(!run_with_desktop({capture_failed}) && !config::physical_pin);
  second_physical_active = true;
  assert(run_with_desktop({capture_failed, ready}) && config::physical_pin == "physical-1");
+ expire_first_physical_apply = true;
+ assert(run_with_desktop({ready}, true) && config::physical_pin == "physical-1");
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
  second_physical_active = false;
  topology_applied = false; physical_active = true;
  assert(!run_with_desktop({}) && std::count(calls.begin(), calls.end(), "physical_apply") == 2);
@@ -817,7 +826,7 @@ int main() {
  restore_clears_on_disarm = true;
  restore_check_elapsed = std::chrono::milliseconds(1400);
  assert(run_with_desktop({ready}, true) && last_physical_fallback);
- assert(last_physical_apply_deadline == capture_clock::time_point{std::chrono::milliseconds(1700)});
+ assert(last_physical_apply_deadline == capture_clock::time_point{std::chrono::milliseconds(1550)});
  restore_clears_on_disarm = false;
  restoring = false;
  selected_display_active = true;

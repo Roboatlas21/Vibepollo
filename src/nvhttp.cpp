@@ -2576,33 +2576,33 @@ namespace nvhttp {
         auto remaining_candidates = candidates.size();
         for (const auto &candidate : candidates) {
           --remaining_candidates;
-          if (cancelled()) break;
-          if (!layout_restored) {
-            request.configuration->m_device_id = candidate;
-            layout_restored = display_helper_integration::apply(
-              request, nullptr, cancelled, display_helper_integration::ApplyRetryPolicy::StreamStart, deadline);
-            if (!layout_restored) continue;
-          }
-          const auto output = display_device::active_display_name_for_device_id(candidate);
-          if (!output || cancelled()) continue;
-          const auto adapter = platf::resolve_output_adapter(*output);
-          if (!adapter || cancelled()) continue;
-          const platf::adapter_id_t adapter_id {adapter.luid->HighPart, adapter.luid->LowPart};
           const auto remaining = deadline - capture_clock::now();
+          if (remaining <= capture_clock::duration::zero() || capture_shutdown_requested()) break;
           const auto reserve = remaining_candidates == 0 ? capture_clock::duration::zero() :
             std::min(remaining / 2, std::chrono::duration_cast<capture_clock::duration>(std::chrono::milliseconds(500)));
           const auto probe_deadline = deadline - reserve;
-          capture_deadline_stop_t stop(probe_deadline);
           const auto probe_expired = [&] {
             const bool expired = capture_clock::now() >= probe_deadline;
             physical_probe_timed_out |= expired;
-            return expired || stop.token().stop_requested() || capture_shutdown_requested();
+            return expired || capture_shutdown_requested();
           };
+          if (!layout_restored) {
+            request.configuration->m_device_id = candidate;
+            layout_restored = display_helper_integration::apply(
+              request, nullptr, cancelled, display_helper_integration::ApplyRetryPolicy::StreamStart, probe_deadline);
+            if (probe_expired() || !layout_restored) continue;
+          }
+          const auto output = display_device::active_display_name_for_device_id(candidate);
+          if (!output || probe_expired()) continue;
+          const auto adapter = platf::resolve_output_adapter(*output);
+          if (!adapter || probe_expired()) continue;
+          const platf::adapter_id_t adapter_id {adapter.luid->HighPart, adapter.luid->LowPart};
+          capture_deadline_stop_t stop(probe_deadline);
           const int encoder_result = video::probe_startup_encoder(stop.token(), adapter_id);
-          if (probe_expired() || encoder_result != 0) continue;
+          if (probe_expired() || stop.token().stop_requested() || encoder_result != 0) continue;
           physical_config.capture_output = *output;
           const auto result = video::probe_capture(physical_config, adapter_id, stop.token());
-          if (!probe_expired() && result == ready &&
+          if (!probe_expired() && !stop.token().stop_requested() && result == ready &&
               display_device::active_display_name_for_device_id(candidate) == output && !probe_expired()) {
             device_id = candidate;
             break;
