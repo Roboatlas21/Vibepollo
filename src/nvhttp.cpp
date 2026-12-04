@@ -2122,17 +2122,22 @@ namespace nvhttp {
           }
 
           if (proc::vDisplayDriverStatus.load(std::memory_order_acquire) != VDISPLAY::DRIVER_STATUS::OK) {
-            if (physical_fallback && physical_fallback->physical_capture_ready) {
+            const bool bounded_physical_startup = physical_fallback && physical_fallback->physical_capture_ready;
+            if (bounded_physical_startup && !capture_display_recovery) {
               // The driver is unavailable and capture on the desktop already
               // worked. Do not wait on a driver repair before trying it.
               disable_virtual_display_request();
               launch_session->virtual_display_failed = true;
               return;
             }
-            proc::initVDisplayDriver();
-            const auto driver_status = proc::vDisplayDriverStatus.load(std::memory_order_acquire);
-            if (driver_status != VDISPLAY::DRIVER_STATUS::OK) {
-              BOOST_LOG(warning) << "Selected virtual display driver unavailable (status=" << static_cast<int>(driver_status) << "). Continuing with best-effort virtual display creation.";
+            // With time left on the shared deadline, the exclusive retry can
+            // use the driver's stop-aware open/repair path during creation.
+            if (!bounded_physical_startup) {
+              proc::initVDisplayDriver();
+              const auto driver_status = proc::vDisplayDriverStatus.load(std::memory_order_acquire);
+              if (driver_status != VDISPLAY::DRIVER_STATUS::OK) {
+                BOOST_LOG(warning) << "Selected virtual display driver unavailable (status=" << static_cast<int>(driver_status) << "). Continuing with best-effort virtual display creation.";
+              }
             }
           }
 
@@ -2440,15 +2445,32 @@ namespace nvhttp {
         return result;
       };
       const bool protected_peers = !remote_display_topology::instance().protected_remote_monitor_client_ids().empty();
-      const bool can_fall_back = physical_fallback && !physical_fallback->candidates.empty() && !protected_peers;
+      const bool may_fall_back = physical_fallback && physical_fallback->sampled && !protected_peers;
+      const bool can_fall_back = may_fall_back && !physical_fallback->candidates.empty();
       bool physical_attempted = false;
       const auto try_physical_fallback = [&] {
-        if (!can_fall_back || physical_attempted) return false;
+        if (!may_fall_back || physical_attempted) return false;
+        // If virtual creation never succeeded, an active physical output can
+        // be checked directly even when the desktop snapshot was unavailable.
+        const bool probe_live_desktop = !can_fall_back && session->virtual_display_failed && !session->virtual_display;
+        if (!can_fall_back && !probe_live_desktop) return false;
         const auto deadline = capture_clock::now() + std::chrono::seconds(2);
         const auto cancelled = [deadline] {
           return capture_shutdown_requested() || capture_clock::now() >= deadline;
         };
         if (cancelled() || display_helper_integration::restore_in_progress(cancelled, deadline)) return false;
+        auto candidates = physical_fallback->candidates;
+        if (probe_live_desktop) {
+          if (const auto devices = display_helper_integration::enumerate_devices()) {
+            for (const auto &device : *devices) {
+              if (cancelled()) break;
+              if (device.m_display_name.empty()) continue;
+              const auto managed = VDISPLAY::is_any_managed_virtual_display_output(device.m_device_id);
+              if (managed == false) candidates.push_back(device.m_device_id);
+            }
+          }
+          if (candidates.empty()) return false;
+        }
         physical_attempted = true;
 
         if (retained_rearm) *retained_rearm = {};
@@ -2471,12 +2493,14 @@ namespace nvhttp {
         request.configuration.emplace();
         request.configuration->m_device_prep = display_device::SingleDisplayConfiguration::DevicePreparation::EnsureActive;
         request.topology.topology = physical_fallback->topology;
-        revert_display_configuration = true;
+        if (!probe_live_desktop) revert_display_configuration = true;
         std::string device_id;
         auto physical_config = capture_config;
         physical_config.capture_source = video::capture_source_e::exact_output;
-        bool layout_restored = false;
-        for (const auto &candidate : physical_fallback->candidates) {
+        bool layout_restored = probe_live_desktop;
+        auto remaining_candidates = candidates.size();
+        for (const auto &candidate : candidates) {
+          --remaining_candidates;
           if (cancelled()) break;
           if (!layout_restored) {
             request.configuration->m_device_id = candidate;
@@ -2489,11 +2513,14 @@ namespace nvhttp {
           const auto adapter = platf::resolve_output_adapter(*output);
           if (!adapter || cancelled()) continue;
           const platf::adapter_id_t adapter_id {adapter.luid->HighPart, adapter.luid->LowPart};
-          capture_deadline_stop_t stop(deadline);
-          if (video::probe_startup_encoder(stop.token(), adapter_id) || cancelled()) continue;
+          const auto remaining = deadline - capture_clock::now();
+          const auto reserve = remaining_candidates == 0 ? capture_clock::duration::zero() :
+            std::min(remaining / 2, std::chrono::duration_cast<capture_clock::duration>(std::chrono::milliseconds(500)));
+          capture_deadline_stop_t stop(deadline - reserve);
+          if (video::probe_startup_encoder(stop.token(), adapter_id) || stop.token().stop_requested() || cancelled()) continue;
           physical_config.capture_output = *output;
           if (video::probe_capture(physical_config, adapter_id, stop.token()) == ready &&
-              display_device::active_display_name_for_device_id(candidate) == output && !cancelled()) {
+              display_device::active_display_name_for_device_id(candidate) == output && !stop.token().stop_requested() && !cancelled()) {
             device_id = candidate;
             break;
           }

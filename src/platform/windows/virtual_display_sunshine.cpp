@@ -8314,7 +8314,15 @@ namespace VDISPLAY_SUNSHINE {
     if (cancel_recovery_monitor) {
       abort_recovery_monitor(guid_uuid);
     }
-    std::lock_guard<std::recursive_mutex> operation_lock(g_virtual_display_operation_mutex);
+    std::unique_lock operation_lock(g_virtual_display_operation_mutex, std::defer_lock);
+    if (cancel_recovery_monitor && stop_token.stop_possible()) {
+      while (!stop_token.stop_requested() && !operation_lock.try_lock()) {
+        if (wait_for_monitor_stop(stop_token, std::chrono::milliseconds(25))) return false;
+      }
+      if (stop_token.stop_requested()) return false;
+    } else {
+      operation_lock.lock();
+    }
     if (!ensure_virtual_display_process_ownership()) {
       BOOST_LOG(error) << "Virtual display removal refused because another process owns the recovery journal.";
       return false;
@@ -8352,7 +8360,7 @@ namespace VDISPLAY_SUNSHINE {
       return true;
     };
 
-    if (!ensure_handle()) {
+    if ((cancel_recovery_monitor && stop_token.stop_requested()) || !ensure_handle()) {
       return false;
     }
 

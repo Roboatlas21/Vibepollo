@@ -131,6 +131,7 @@ struct frame_record_t {
 struct ipc_session_t {
  bool initialized = true, reinit = false, swapped = false, stopped = false;
  int starts = 0, waits = 0;
+ int ready_on_wait = 0;
  capture_e result = capture_e::timeout;
  frame_record_t frame;
  D3D11_TEXTURE2D_DESC texture_desc {1920, 1080};
@@ -143,7 +144,9 @@ struct ipc_session_t {
  const frame_record_t *frame_record() const { return &frame; }
  bool peek_shared_texture_desc(D3D11_TEXTURE2D_DESC &desc) const { desc = texture_desc; return true; }
  capture_e wait_for_frame(std::chrono::milliseconds timeout) {
-  assert(timeout == std::chrono::milliseconds(250)); ++waits; return result;
+  assert(timeout == std::chrono::milliseconds(250));
+  ++waits;
+  return ready_on_wait && waits >= ready_on_wait ? capture_e::ok : result;
  }
 };
 ''' + function((root / 'src/platform/windows/display_wgc.cpp').read_text(), '  static bool probe_wgc_capture(') + r'''
@@ -159,6 +162,10 @@ int main() {
  session.reinit = true;
  assert(!probe_wgc_capture(&session, 1920, 1080, {}) && session.waits == 2);
  session.reinit = false;
+ std::stop_source late_frame;
+ session.frame.published = false;
+ session.ready_on_wait = 4;
+ assert(probe_wgc_capture(&session, 1920, 1080, late_frame.get_token()) && session.waits == 4);
  std::stop_source cancellation;
  session.stop_during_initialize = &cancellation;
  assert(!probe_wgc_capture(&session, 1920, 1080, cancellation.get_token()) && session.stopped);
@@ -369,6 +376,12 @@ enum class DisplayApplyAction { Apply };
 using topology_t = std::vector<std::vector<std::string>>;
 std::optional<topology_t> desktop = topology_t{{"physical-1", "selected-virtual"}, {"other-vdd"}, {"physical-2"}};
 auto capture_current_topology() { return desktop; }
+struct device_t { std::string m_device_id, m_display_name; };
+std::optional<std::vector<device_t>> enumerate_devices() {
+ std::vector<device_t> outputs{{"selected-virtual", "selected-display"}, {"unknown", "unclassified"}};
+ if (physical_active) outputs.push_back({"physical-2", "physical-name-2"});
+ return outputs;
+}
 struct DisplayApplyRequest {
  DisplayApplyAction action;
  std::optional<display_device::SingleDisplayConfiguration> configuration;
@@ -433,7 +446,7 @@ int main() {
  audio::display_change_hold_t audio;
  bool last_preapplied = false, last_physical_fallback = false;
  unsigned last_identity_token = 0;
- auto run = [&](std::vector<video::capture_probe_result_e> results, bool may_change = true, bool input = false, bool secondary = false, bool use_pin = true, std::optional<std::string> virtual_id = std::nullopt, bool sample = false, bool encoder_failed = false) {
+ auto run = [&](std::vector<video::capture_probe_result_e> results, bool may_change = true, bool input = false, bool secondary = false, bool use_pin = true, std::optional<std::string> virtual_id = std::nullopt, bool sample = false, bool encoder_failed = false, bool virtual_creation_failed = false) {
   calls.clear(); video::results = std::move(results); config::physical_pin.reset();
   auto session = std::make_shared<rtsp_stream::launch_session_t>();
   session->input_only = input; session->secondary_game_client = secondary;
@@ -445,6 +458,7 @@ int main() {
    output = *virtual_id;
    config::output = output;
   }
+  session->virtual_display_failed = virtual_creation_failed;
   std::optional<unsigned> hint = 7;
   bool revert = false;
   VDISPLAY::policy::retained_resume_recovery_rearm_t rearm;
@@ -455,7 +469,7 @@ int main() {
   if (sample) fallback.remember_desktop(*session);
   capture_clock::time += startup_elapsed;
   const auto result = recover_failed_capture_for_session(session, audio, output, hint, may_change, false, revert, &rearm, true, sample ? &fallback : nullptr, &encoder_failed);
-  if (session->capture_display_recovery) { assert(revert && !rearm.pending()); }
+  if (session->capture_display_recovery) { assert((revert || fallback.used) && !rearm.pending()); }
   if (fallback.used) {
    assert(!session->virtual_display && session->virtual_display_failed && output);
    assert(config::physical_pin == output && !hint && !encoder_failed);
@@ -568,6 +582,10 @@ int main() {
  assert(last_recovery_deadline == capture_clock::time_point{16s});
  startup_elapsed = 0ms;
  creation_time = 0ms;
+ physical_active = true;
+ assert(run({ready}, true, false, false, true, std::nullopt, true, false, true));
+ assert(last_physical_fallback && config::physical_pin == "physical-2");
+ assert((calls == std::vector<std::string>{"clear_hint", "physical_encoder", "capture"}));
  display_helper_integration::desktop = display_helper_integration::topology_t{{"physical-1", "selected-virtual"}};
  display_helper_integration::desktop->front().push_back("unknown");
  cache_ok = true;

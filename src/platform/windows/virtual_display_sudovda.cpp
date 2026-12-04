@@ -4467,13 +4467,19 @@ namespace VDISPLAY_SUDOVDA {
     (void) hdr_requested;
     constexpr int kMaxInitializationAttempts = 3;
     const auto requested_uuid = guid_to_uuid(guid);
+    const auto open_driver = [&] {
+      if (open_vdisplay_device_with_status(stop_token, allow_reinstall) != DRIVER_STATUS::OK) return false;
+      if (!stop_token.stop_possible() || start_ping_thread_impl(proc::onVDisplayWatchdogFailed, stop_token)) return true;
+      proc::onVDisplayWatchdogFailed();
+      return false;
+    };
 
     for (int attempt = 1; attempt <= kMaxInitializationAttempts; ++attempt) {
       if (stop_token.stop_requested()) {
         return std::nullopt;
       }
       if (SUDOVDA_DRIVER_HANDLE == INVALID_HANDLE_VALUE) {
-        if (open_vdisplay_device_with_status(stop_token, allow_reinstall) != DRIVER_STATUS::OK) {
+        if (!open_driver()) {
           BOOST_LOG(warning) << "Unable to open SudoVDA driver handle for virtual display creation.";
           return std::nullopt;
         }
@@ -4519,7 +4525,7 @@ namespace VDISPLAY_SUDOVDA {
           return std::nullopt;
         }
 
-        if (open_vdisplay_device_with_status(stop_token, allow_reinstall) != DRIVER_STATUS::OK) {
+        if (!open_driver()) {
           BOOST_LOG(warning) << "Failed to re-open SudoVDA driver after recovery.";
           return std::nullopt;
         }
@@ -4745,7 +4751,15 @@ namespace VDISPLAY_SUDOVDA {
     if (cancel_recovery_monitor) {
       abort_recovery_monitor(guid_uuid);
     }
-    std::lock_guard<std::recursive_mutex> operation_lock(g_virtual_display_operation_mutex);
+    std::unique_lock operation_lock(g_virtual_display_operation_mutex, std::defer_lock);
+    if (cancel_recovery_monitor && stop_token.stop_possible()) {
+      while (!stop_token.stop_requested() && !operation_lock.try_lock()) {
+        if (wait_for_monitor_stop(stop_token, std::chrono::milliseconds(25))) return false;
+      }
+      if (stop_token.stop_requested()) return false;
+    } else {
+      operation_lock.lock();
+    }
     // Resolve only this GUID's published identity. A driver-owned probe may
     // not have one yet; falling back to another virtual display would make
     // cleanup wait on an unrelated desktop target.
@@ -4794,7 +4808,7 @@ namespace VDISPLAY_SUDOVDA {
       return {removed, error_code};
     };
 
-    if (!ensure_handle()) {
+    if ((cancel_recovery_monitor && stop_token.stop_requested()) || !ensure_handle()) {
       return false;
     }
 

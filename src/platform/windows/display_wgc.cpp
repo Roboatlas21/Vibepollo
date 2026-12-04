@@ -278,11 +278,15 @@ namespace platf::dxgi {
     std::uint64_t frame_id = 0;
     std::uint64_t frame_qpc = 0;
     const bool published = frame && frame->read(frame_id, frame_qpc) && frame_id != 0;
-    if ((!published && session->wait_for_frame(std::chrono::milliseconds(250)) != capture_e::ok) || !healthy()) {
-      return false;
-    }
     D3D11_TEXTURE2D_DESC desc {};
-    return session->peek_shared_texture_desc(desc) && desc.Width == width && desc.Height == height;
+    if (!session->peek_shared_texture_desc(desc) || desc.Width != width || desc.Height != height) return false;
+    if (published) return healthy();
+    while (healthy()) {
+      const auto result = session->wait_for_frame(std::chrono::milliseconds(250));
+      if (result == capture_e::ok) return healthy();
+      if (result != capture_e::timeout || !stop.stop_possible()) break;
+    }
+    return false;
   }
 
   bool display_wgc_ipc_vram_t::probe_capture_ready(std::stop_token stop) {
