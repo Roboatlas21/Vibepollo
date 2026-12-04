@@ -393,7 +393,7 @@ namespace VDISPLAY_SUDOVDA {
       g_watchdog_fail_cb = fail_cb;
     }
 
-    void dispatch_watchdog_fail_cb(std::shared_ptr<const std::function<void()>> fail_cb) {
+    void dispatch_watchdog_fail_cb(std::shared_ptr<const std::function<void()>> fail_cb, std::uint64_t handle_generation) {
       if (!fail_cb || !*fail_cb) {
         return;
       }
@@ -406,7 +406,7 @@ namespace VDISPLAY_SUDOVDA {
 
       if (!watchdog_failure_callbacks().start(
             "watchdog-failure",
-            [fail_cb = std::move(fail_cb)](std::stop_token stop_token) {
+            [fail_cb = std::move(fail_cb), handle_generation](std::stop_token stop_token) {
               const auto clear_pending = [] {
                 g_watchdog_failure_callback_pending.store(false, std::memory_order_release);
               };
@@ -416,6 +416,12 @@ namespace VDISPLAY_SUDOVDA {
               }
               auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(true, [&] { return stop_token.stop_requested(); });
               if (!borrowed_output_mutation) { clear_pending(); return; }
+              std::lock_guard operation_lock(g_virtual_display_operation_mutex);
+              if (stop_token.stop_requested() || g_watchdog_stop_requested.load(std::memory_order_acquire) ||
+                  handle_generation != g_driver_handle_generation) {
+                clear_pending();
+                return;
+              }
               try {
                 if (*fail_cb) {
                   (*fail_cb)();
@@ -3554,7 +3560,8 @@ namespace VDISPLAY_SUDOVDA {
     const auto sleep_duration = std::chrono::milliseconds(interval_ms);
 
     // The startup token bounds setup. The open driver owns the running watchdog.
-    std::thread ping_thread([sleep_duration, failure_cb = std::move(failure_cb), ping_handle] {
+    std::thread ping_thread([sleep_duration, failure_cb = std::move(failure_cb), ping_handle,
+                             handle_generation = g_driver_handle_generation] {
       auto close_ping_handle = [ping_handle]() {
         if (ping_handle != INVALID_HANDLE_VALUE) {
           CloseHandle(ping_handle);
@@ -3602,7 +3609,7 @@ namespace VDISPLAY_SUDOVDA {
           if (fail_count > 3) {
             close_ping_handle();
             BOOST_LOG(error) << "SudoVDA watchdog ping failed repeatedly; dispatching failure recovery.";
-            dispatch_watchdog_fail_cb(failure_cb);
+            dispatch_watchdog_fail_cb(failure_cb, handle_generation);
             return;
           }
         } else {

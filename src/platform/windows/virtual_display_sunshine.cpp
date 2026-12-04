@@ -7301,6 +7301,13 @@ namespace VDISPLAY_SUNSHINE {
         sunshine_driver::CreateTemporaryDisplayOwnedRequest owned_request {};
         owned_request.display = create_request;
         owned_request.owner_capability = *owner_capability;
+        if (stop_token.stop_requested()) {
+          // This branch wrote a prepared marker without acquiring a driver lease.
+          if (!erase_virtual_display_recovery_entry(recovery_entries, requested_uuid)) {
+            BOOST_LOG(warning) << "Unable to discard unused virtual display recovery marker for guid=" << requested_uuid.string() << '.';
+          }
+          return std::nullopt;
+        }
         create_result = client.create_temporary_display_owned(owned_request);
       }
       if (!create_result.ok()) {

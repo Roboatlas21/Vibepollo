@@ -2632,6 +2632,10 @@ namespace nvhttp {
         return true;
       }
       if (capture_shutdown_requested()) return false;
+      if (virtual_startup_failed && encoder_probe_failed) {
+        *startup_encoder_failed = session->virtual_display && capture_clock::now() < virtual_deadline &&
+                                  display_device::active_display_name_for_device_id(session->virtual_display_device_id).has_value();
+      }
       const auto initial = virtual_startup_failed ? display_unavailable :
                              (encoder_probe_failed ? encoder_unavailable : probe_session_capture(virtual_deadline));
       if (capture_shutdown_requested()) return false;
@@ -2739,9 +2743,15 @@ namespace nvhttp {
         // The virtual display can select another render adapter. Never carry the
         // synthetic encoder result from the failed physical target into it.
         if (cancelled()) return false;
+        if (startup_encoder_failed) *startup_encoder_failed = false;
         if (!video::has_successful_encoder_probe()) {
           capture_deadline_stop_t stop(deadline);
-          if ((physical_fallback ? video::probe_startup_encoder(stop.token()) : video::probe_encoders()) || cancelled()) {
+          const bool encoder_failed = (physical_fallback ? video::probe_startup_encoder(stop.token()) : video::probe_encoders()) != 0;
+          if (cancelled()) return false;
+          if (encoder_failed) {
+            if (startup_encoder_failed) {
+              *startup_encoder_failed = display_device::active_display_name_for_device_id(session->virtual_display_device_id).has_value();
+            }
             return false;
           }
         }
@@ -6552,11 +6562,14 @@ namespace nvhttp {
             nullptr, true, &physical_fallback, &encoder_probe_failed)) {
         tree.put("root.gamesession", 0);
         tree.put("root.<xmlattr>.status_code", launch_session->normal_vdd_capacity_rejected ? 409 : 503);
-        tree.put("root.<xmlattr>.status_message", "The requested display is unavailable for capture. Try again.");
+        tree.put("root.<xmlattr>.status_message", encoder_probe_failed && !launch_session->normal_vdd_capacity_rejected ?
+          "Failed to initialize a video encoder on the selected adapter." : "The requested display is unavailable for capture. Try again.");
         return;
       }
       if (physical_fallback.used) {
         virtual_display_fallback_message = "The virtual display is unavailable; streaming the existing physical display instead.";
+      } else if (launch_session->virtual_display && !launch_session->virtual_display_failed) {
+        virtual_display_fallback_message.clear();
       }
 #endif
       if (encoder_probe_failed && !is_input_only) {
@@ -7447,11 +7460,14 @@ namespace nvhttp {
             revert_display_configuration, &retained_resume_recovery_rearm, true, &physical_fallback, &encoder_probe_failed)) {
         tree.put("root.resume", 0);
         tree.put("root.<xmlattr>.status_code", launch_session->normal_vdd_capacity_rejected ? 409 : 503);
-        tree.put("root.<xmlattr>.status_message", "The requested display is unavailable for capture. Try again.");
+        tree.put("root.<xmlattr>.status_message", encoder_probe_failed && !launch_session->normal_vdd_capacity_rejected ?
+          "Failed to initialize a video encoder on the selected adapter." : "The requested display is unavailable for capture. Try again.");
         return;
       }
       if (physical_fallback.used) {
         virtual_display_fallback_message = "The virtual display is unavailable; streaming the existing physical display instead.";
+      } else if (launch_session->virtual_display && !launch_session->virtual_display_failed) {
+        virtual_display_fallback_message.clear();
       }
 #endif
       if (encoder_probe_failed && !launch_session->input_only) {

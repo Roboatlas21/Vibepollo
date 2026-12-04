@@ -219,10 +219,21 @@ manual_switch = common + r'''
 using namespace std::literals;
 namespace boost { bool iequals(const std::string &a, const std::string &b) { return a == b; } }
 namespace config {
+using runtime_output_override_lease_t = std::uint64_t;
 std::optional<std::string> pin = "physical-id";
 std::string override_name;
+runtime_output_override_lease_t current_lease = 0;
 auto runtime_physical_capture_output() { return pin; }
-void set_runtime_output_name_override(std::string name) { override_name = std::move(name); pin.reset(); }
+runtime_output_override_lease_t set_runtime_output_name_override_with_lease(std::string name) {
+ override_name = std::move(name);
+ pin.reset();
+ return ++current_lease;
+}
+bool clear_runtime_output_name_override_if_lease(runtime_output_override_lease_t lease) {
+ if (lease == 0 || lease != current_lease) return false;
+ override_name.clear();
+ return true;
+}
 }
 namespace platf {
 using mem_type_e = int;
@@ -241,24 +252,35 @@ namespace video::policy {
 ''' + function((root / 'src/video_policy.cpp').read_text(), '  std::optional<std::string> select_manual_display_output(') + r'''
 }
 struct capture_worker {
-''' + (function((root / 'src/video.cpp').read_text(), '    std::optional<std::string> select_switch(')
+ config::runtime_output_override_lease_t manual_output_lease {};
+''' + function((root / 'src/video.cpp').read_text(), '    ~private_capture_t()').replace('~private_capture_t', '~capture_worker') + '\n' + (function((root / 'src/video.cpp').read_text(), '    std::optional<std::string> select_switch(')
        .replace('policy::', 'video::policy::')
        .replace('capture_recovery::', 'video::capture_recovery::')
        .replace('time_point deadline', 'time_point deadline [[maybe_unused]]')) + r'''
 };
 int main() {
  using enum video::policy::capture_selection_e;
- capture_worker worker;
- const std::vector<std::string> pinned{"physical-pin"};
- assert(!worker.select_switch(0, process_preferred, -1, pinned) && config::pin);
- assert(!worker.select_switch(0, exact_output, 1, pinned) && config::pin);
- assert(!worker.select_switch(0, process_preferred, 0, pinned) && config::pin);
- assert(!worker.select_switch(0, process_preferred, 0, {}) && config::pin);
- display_helper_integration::enumeration_available = false;
- assert(!worker.select_switch(0, process_preferred, 1, {}) && config::pin);
- display_helper_integration::enumeration_available = true;
- assert(worker.select_switch(0, process_preferred, 1, {}) == "other-monitor");
- assert(!config::pin && config::override_name == "other-monitor");
+ {
+  capture_worker worker;
+  const std::vector<std::string> pinned{"physical-pin"};
+  assert(!worker.select_switch(0, process_preferred, -1, pinned) && config::pin);
+  assert(!worker.select_switch(0, exact_output, 1, pinned) && config::pin);
+  assert(!worker.select_switch(0, process_preferred, 0, pinned) && config::pin);
+  assert(!worker.select_switch(0, process_preferred, 0, {}) && config::pin);
+  display_helper_integration::enumeration_available = false;
+  assert(!worker.select_switch(0, process_preferred, 1, {}) && config::pin);
+  display_helper_integration::enumeration_available = true;
+  assert(worker.select_switch(0, process_preferred, 1, {}) == "other-monitor");
+  assert(!config::pin && config::override_name == "other-monitor");
+ }
+ assert(config::override_name.empty());
+ {
+  config::pin = "physical-id";
+  capture_worker previous;
+  assert(previous.select_switch(0, process_preferred, 1, {}) == "other-monitor");
+  config::set_runtime_output_name_override_with_lease("next-session");
+ }
+ assert(config::override_name == "next-session");
 }
 '''
 
@@ -604,7 +626,7 @@ bool run(const char *, bool restore) { assert(restore); ++cleanups; return true;
 int main() {
  using enum video::capture_probe_result_e;
  audio::display_change_hold_t audio;
- bool last_preapplied = false, last_physical_fallback = false;
+ bool last_preapplied = false, last_physical_fallback = false, last_encoder_failed = false;
  unsigned last_identity_token = 0;
  auto run = [&](std::vector<video::capture_probe_result_e> results, bool may_change = true, bool input = false, bool secondary = false, bool use_pin = true, std::optional<std::string> virtual_id = std::nullopt, bool sample = false, bool encoder_failed = false, bool virtual_creation_failed = false) {
   calls.clear(); video::results = std::move(results); config::physical_pin.reset();
@@ -641,6 +663,7 @@ int main() {
    assert(config::physical_pin == output && !hint && !encoder_failed);
   }
   last_physical_fallback = fallback.used;
+  last_encoder_failed = encoder_failed;
   last_preapplied = session->display_config_preapplied;
   last_identity_token = session->normal_vdd_identity_token;
   return result;
@@ -698,6 +721,10 @@ int main() {
  assert(!run({display_unavailable, display_unavailable}));
  assert(calls.back() == "capture" && !last_preapplied); apply_ok = true;
  cache_ok = false; encoder_ok = false; assert(!run({display_unavailable})); assert(calls.back() == "encoder");
+ assert(!run({}, true, false, false, true, "selected-virtual", true, true) && last_encoder_failed);
+ selected_display_active = recovery_display_active = false;
+ assert(!run({}, true, false, false, true, "selected-virtual", true, true) && !last_encoder_failed);
+ selected_display_active = recovery_display_active = true;
  encoder_ok = true; assert(run({display_unavailable, ready}));
  assert(std::count(calls.begin(), calls.end(), "encoder") == 1);
  config::video.output_name = "physical-name-2";

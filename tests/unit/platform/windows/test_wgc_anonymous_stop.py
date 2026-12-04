@@ -61,12 +61,9 @@ template<size_t N> void wcsncpy_s(wchar_t (&out)[N], const wchar_t* in, int){std
 struct TestClock {
  using time_point=std::chrono::steady_clock::time_point;
  using duration=std::chrono::steady_clock::duration;
- static inline auto origin=std::chrono::steady_clock::now();
  static inline std::atomic<duration::rep> elapsed_sleeps{0};
- static inline bool controlled=false;
  static time_point now(){
-  const auto elapsed=duration(elapsed_sleeps.load());
-  return time_point(controlled?elapsed:(std::chrono::steady_clock::now()-origin)*100+elapsed);
+  return time_point(duration(elapsed_sleeps.load()));
  }
  static void sleep_for(duration delay){elapsed_sleeps.fetch_add(delay.count());}
 };
@@ -87,7 +84,10 @@ struct State {
  void operation(int here,int timeout){
   ++calls;
   if(here==phase&&!entered_once){entered_once=true;entered.set_value();resume.wait();}
-  if(timeout>0)std::this_thread::sleep_for(std::chrono::microseconds(timeout*10));
+  if(timeout>0){
+   if(phase>=0)std::this_thread::sleep_for(std::chrono::microseconds(timeout*10));
+   TestClock::sleep_for(std::chrono::milliseconds(timeout));
+  }
  }
 };
 class NativePipe:public INamedPipe {
@@ -186,13 +186,12 @@ int main(){
  check(slow->connections==3&&delayed->is_connected(),"slow connection survives bounded polling");
  auto unavailable=std::make_shared<State>();unavailable->immediate_connect_failure=true;
  auto missing=make_pipe(unavailable,live);
- TestClock::controlled=true;TestClock::elapsed_sleeps=0;
+ TestClock::elapsed_sleeps=0;
  missing->wait_for_client_connection(200);
  const std::vector expected{TestClock::time_point{},TestClock::time_point{50ms},
                             TestClock::time_point{100ms},TestClock::time_point{150ms}};
  check(!missing->is_connected()&&unavailable->attempts==expected&&TestClock::now()==TestClock::time_point{200ms},
        "immediate errors are retried every 50 ms and stop at the deadline");
- TestClock::controlled=false;TestClock::elapsed_sleeps=0;
  auto slow_data=std::make_shared<State>();slow_data->data_connect_after=3;auto delayed_data=make_pipe(slow_data,live);
  delayed_data->wait_for_client_connection(5000);
  check(slow_data->data_connections==3&&slow_data->largest_data_wait<=50&&slow_data->disconnects==1,

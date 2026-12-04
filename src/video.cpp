@@ -3225,6 +3225,13 @@ namespace video {
         output(source == capture_source_e::active_output ? config::exclusive_private_capture_output() : std::nullopt),
         running(std::move(running)) {}
 
+#ifdef _WIN32
+    ~private_capture_t() {
+      (void) config::clear_runtime_output_name_override_if_lease(manual_output_lease);
+    }
+    config::runtime_output_override_lease_t manual_output_lease {};
+#endif
+
     const std::optional<std::string> output;
     std::optional<std::string> manual_output;
     std::function<bool()> running;
@@ -3251,7 +3258,7 @@ namespace video {
             [](const auto &device) -> const std::string & { return device.m_device_id; }
           );
           if (chosen_id && !boost::iequals(*chosen_id, *pin)) {
-            config::set_runtime_output_name_override(*chosen);
+            manual_output_lease = config::set_runtime_output_name_override_with_lease(*chosen);
             return chosen;
           }
           return std::nullopt;
