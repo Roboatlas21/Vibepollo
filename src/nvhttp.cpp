@@ -7,6 +7,7 @@
 
 // standard includes
 #include <algorithm>
+#include <condition_variable>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -1587,6 +1588,136 @@ namespace nvhttp {
       };
     }
 
+    using capture_clock = std::chrono::steady_clock;
+    constexpr auto kVirtualDisplayFallbackBudget = std::chrono::seconds(5);
+
+    class capture_deadline_stop_t {
+    public:
+      explicit capture_deadline_stop_t(capture_clock::time_point deadline):
+          source_(deadline == capture_clock::time_point::max() ? std::stop_source {std::nostopstate} : std::stop_source {}) {
+        if (deadline <= capture_clock::now()) {
+          source_.request_stop();
+        } else if (source_.stop_possible()) {
+          timer_ = std::jthread([deadline, source = source_](std::stop_token stop) mutable {
+            std::condition_variable_any cv;
+            std::mutex mutex;
+            std::unique_lock lock(mutex);
+            cv.wait_until(lock, stop, deadline, [] { return false; });
+            if (!stop.stop_requested()) {
+              source.request_stop();
+            }
+          });
+        }
+      }
+
+      std::stop_token token() const {
+        return source_.get_token();
+      }
+
+    private:
+      std::stop_source source_;
+      std::jthread timer_;
+    };
+
+    video::config_t session_capture_probe_config(const rtsp_stream::launch_session_t &session) {
+      video::config_t capture_config {};
+      capture_config.width = std::max(1, session.width);
+      capture_config.height = std::max(1, session.height);
+      const auto refresh_millihz = framegen::normalize_refresh_millihz(std::max(1, session.fps));
+      capture_config.framerate = std::max(1, framegen::rounded_fps_from_millihz(refresh_millihz));
+      capture_config.framerateX100 = static_cast<int>(refresh_millihz / 10);
+      capture_config.dynamicRange = rtsp_stream::hdr_capture_required(session, config::video) ? 1 : 0;
+      return capture_config;
+    }
+
+    std::optional<std::string> probe_physical_capture_output(
+      video::config_t capture_config,
+      const std::vector<std::vector<std::string>> &topology,
+      const std::string &preferred,
+      std::optional<std::stop_token> backend_probe = std::nullopt,
+      const bool validate_encoder = false
+    ) {
+      std::vector<std::pair<std::string, std::string>> outputs;
+      for (const auto &group : topology) {
+        for (const auto &id : group) {
+          if (VDISPLAY::is_virtual_display_output(id) || VDISPLAY::is_sunshine_virtual_display_output(id)) {
+            continue;
+          }
+          if (auto name = display_device::active_display_name_for_device_id(id)) {
+            outputs.emplace_back(id, std::move(*name));
+          }
+        }
+      }
+      const auto preferred_output = std::find_if(outputs.begin(), outputs.end(), [&](const auto &output) {
+        return boost::iequals(output.first, preferred) || boost::iequals(output.second, preferred);
+      });
+      if (preferred_output != outputs.end()) {
+        std::iter_swap(outputs.begin(), preferred_output);
+      }
+      capture_config.capture_source = video::capture_source_e::exact_output;
+      for (const auto &[id, name] : outputs) {
+        if (backend_probe && backend_probe->stop_requested()) {
+          break;
+        }
+        const auto previous = config::runtime_output_name_override();
+        if (validate_encoder) {
+          config::set_runtime_output_name_override(id);
+          if (!video::has_successful_encoder_probe() && video::probe_encoders()) {
+            config::set_runtime_output_name_override(previous);
+            continue;
+          }
+        }
+        capture_config.capture_output = name;
+        const bool ready = video::probe_capture(capture_config, backend_probe) == video::capture_probe_result_e::ready &&
+                           display_device::active_display_name_for_device_id(id) == name;
+        if (validate_encoder) {
+          config::set_runtime_output_name_override(previous);
+        }
+        if (ready) {
+          return id;
+        }
+      }
+      return std::nullopt;
+    }
+
+    struct rtsp_capture_startup_t {
+      capture_clock::time_point started;
+      std::vector<std::vector<std::string>> physical_topology;
+      std::optional<std::string> physical_output;
+      std::function<void()> pending_recovery_monitor;
+
+      capture_clock::time_point deadline() const {
+        return physical_output ? started + kVirtualDisplayFallbackBudget :
+                                 started + display_helper_integration::kStreamStartApplyVerificationTimeout;
+      }
+    };
+
+    rtsp_capture_startup_t begin_rtsp_capture_startup(
+      const rtsp_stream::launch_session_t &session,
+      const bool may_change_display
+    ) {
+      rtsp_capture_startup_t startup {capture_clock::now(), {}, std::nullopt, {}};
+      if (!may_change_display || session.input_only || session.requested_resolution_only) {
+        return startup;
+      }
+      const auto virtual_mode = session.virtual_display_mode_override.value_or(config::video.virtual_display_mode);
+      if (virtual_mode == config::video_t::virtual_display_mode_e::disabled &&
+          !proc::display_policy::virtual_display_override(session).value_or(false) &&
+          !(session.app_metadata && session.app_metadata->virtual_screen) &&
+          !VDISPLAY::is_virtual_display_selection(config::video.output_name) &&
+          !make_rtsp_framegen_policy(session, false).requires_virtual_display) {
+        return startup;
+      }
+      if (auto topology = display_helper_integration::capture_physical_topology()) {
+        startup.physical_topology = std::move(*topology);
+        capture_deadline_stop_t probe_stop(startup.started + kVirtualDisplayFallbackBudget);
+        startup.physical_output = probe_physical_capture_output(
+          session_capture_probe_config(session), startup.physical_topology, config::video.output_name, probe_stop.token()
+        );
+      }
+      return startup;
+    }
+
     void prepare_virtual_display_for_session(
       const std::shared_ptr<rtsp_stream::launch_session_t> &launch_session,
       audio::display_change_hold_t &request_audio_hold,
@@ -1602,7 +1733,9 @@ namespace nvhttp {
       const bool preserve_owned_peers = false,
       const bool include_identity_log_fields = true,
       const bool capture_display_recovery = false,
-      const bool reserve_normal_identity = true
+      const bool reserve_normal_identity = true,
+      std::stop_token stop_token = std::stop_token(),
+      std::function<void()> *pending_recovery_monitor = nullptr
     ) {
       request_audio_hold.capture_if_empty_and_attach(launch_session->audio_context_guard);
 
@@ -1974,7 +2107,9 @@ namespace nvhttp {
               << platf::adapter_resolution_status_name(intended_adapter.status) << ").";
           }
 
-          if (proc::vDisplayDriverStatus.load(std::memory_order_acquire) != VDISPLAY::DRIVER_STATUS::OK) {
+          // Timed creation opens the transport through the cancellable backend.
+          if (!stop_token.stop_possible() &&
+              proc::vDisplayDriverStatus.load(std::memory_order_acquire) != VDISPLAY::DRIVER_STATUS::OK) {
             proc::initVDisplayDriver();
             const auto driver_status = proc::vDisplayDriverStatus.load(std::memory_order_acquire);
             if (driver_status != VDISPLAY::DRIVER_STATUS::OK) {
@@ -2097,7 +2232,9 @@ namespace nvhttp {
               launch_session->pre_virtual_display_refresh_rates = std::move(rates);
             }
           }
-          VDISPLAY::setWatchdogFeedingEnabled(true);
+          if (!stop_token.stop_possible()) {
+            VDISPLAY::setWatchdogFeedingEnabled(true);
+          }
           const char *hdr_profile = launch_session->hdr_profile ? launch_session->hdr_profile->c_str() : nullptr;
           auto display_info = VDISPLAY::createVirtualDisplay(
             display_uuid_source.c_str(),
@@ -2114,7 +2251,8 @@ namespace nvhttp {
             false,
             !shared_mode,
             preserve_owned_peers || !remote_display_topology::instance().protected_remote_monitor_client_ids().empty(),
-            launch_session->requested_resolution_only
+            launch_session->requested_resolution_only,
+            stop_token
           );
           if (display_info) {
             launch_session->virtual_display = true;
@@ -2161,11 +2299,22 @@ namespace nvhttp {
               display_helper_integration::helpers::make_display_request_session_snapshot(*launch_session)
             );
             recovery_params.confirmed_active_at_schedule = display_info->confirmed_active;
-            schedule_rtsp_virtual_display_recovery_monitor(
-              std::move(recovery_session),
-              std::move(recovery_params),
-              include_identity_log_fields
-            );
+            auto schedule_recovery = [recovery_session = std::move(recovery_session),
+                                      recovery_params = std::move(recovery_params),
+                                      enable_watchdog_on_admission = stop_token.stop_possible(),
+                                      include_identity_log_fields]() mutable {
+              if (enable_watchdog_on_admission) {
+                VDISPLAY::setWatchdogFeedingEnabled(true);
+              }
+              schedule_rtsp_virtual_display_recovery_monitor(
+                std::move(recovery_session), std::move(recovery_params), include_identity_log_fields
+              );
+            };
+            if (pending_recovery_monitor) {
+              *pending_recovery_monitor = std::move(schedule_recovery);
+            } else {
+              schedule_recovery();
+            }
           } else {
             disable_virtual_display_request();
             launch_session->virtual_display = false;
@@ -2240,18 +2389,14 @@ namespace nvhttp {
       const bool include_identity_log_fields,
       bool &revert_display_configuration,
       VDISPLAY::policy::retained_resume_recovery_rearm_t *retained_rearm = nullptr,
-      const bool reserve_normal_identity = true
+      const bool reserve_normal_identity = true,
+      rtsp_capture_startup_t *startup = nullptr
     ) {
       if (session->input_only || session->secondary_game_client || !may_change_display || has_stream_session_activity()) {
         return true;
       }
-      video::config_t capture_config {};
-      capture_config.width = std::max(1, session->width);
-      capture_config.height = std::max(1, session->height);
-      const auto refresh_millihz = framegen::normalize_refresh_millihz(std::max(1, session->fps));
-      capture_config.framerate = std::max(1, framegen::rounded_fps_from_millihz(refresh_millihz));
-      capture_config.framerateX100 = static_cast<int>(refresh_millihz / 10);
-      capture_config.dynamicRange = rtsp_stream::hdr_capture_required(*session, config::video) ? 1 : 0;
+      using enum video::capture_probe_result_e;
+      auto capture_config = session_capture_probe_config(*session);
       // The normal selector can fall back to another monitor when a configured
       // display is absent. Test that display directly when there is no session pin.
       if (!config::runtime_output_name_override() &&
@@ -2260,7 +2405,7 @@ namespace nvhttp {
         capture_config.capture_source = video::capture_source_e::exact_output;
         capture_config.capture_output = config::video.output_name;
       }
-      auto probe_session_capture = [&] {
+      auto probe_session_capture = [&](std::optional<std::stop_token> backend_probe = std::nullopt) {
         if (!session->virtual_display) {
           return video::probe_capture(capture_config);
         }
@@ -2269,116 +2414,212 @@ namespace nvhttp {
         // session's virtual display is still missing from the Windows topology.
         const auto output = display_device::active_display_name_for_device_id(session->virtual_display_device_id);
         if (!output) {
-          return video::capture_probe_result_e::display_unavailable;
+          return display_unavailable;
         }
         auto virtual_capture_config = capture_config;
         virtual_capture_config.capture_source = video::capture_source_e::exact_output;
         virtual_capture_config.capture_output = *output;
-        const auto result = video::probe_capture(virtual_capture_config);
-        if (result == video::capture_probe_result_e::capture_failed &&
-            display_device::active_display_name_for_device_id(session->virtual_display_device_id) != output) {
-          // WGC can report a generic failure if its output disappears during open.
-          return video::capture_probe_result_e::display_unavailable;
+        const auto result = video::probe_capture(virtual_capture_config, backend_probe);
+        if (display_device::active_display_name_for_device_id(session->virtual_display_device_id) != output) {
+          // Windows can withdraw or rename the output while an open reports success.
+          return display_unavailable;
         }
         return result;
       };
-      const auto initial = probe_session_capture();
-      if (initial != video::capture_probe_result_e::display_unavailable) {
-        // Preserve locked-desktop and transient backend recovery. Encoder
-        // failures are handled by the independent encoder-validation path.
+      auto cancel_virtual_recovery = [&] {
+        if (retained_rearm) {
+          *retained_rearm = {};
+        }
+        if (startup) {
+          startup->pending_recovery_monitor = {};
+        }
+        if (std::any_of(session->virtual_display_guid_bytes.begin(), session->virtual_display_guid_bytes.end(), [](const auto byte) {
+              return byte != 0;
+            })) {
+          GUID guid {};
+          std::memcpy(&guid, session->virtual_display_guid_bytes.data(), sizeof(guid));
+          VDISPLAY::cancel_virtual_display_recovery_monitor(guid);
+        }
+      };
+      auto clear_adapter_hint = [&] {
+        if (pending_adapter_hint) {
+          (void) video::clear_pending_virtual_display_adapter_hint(*pending_adapter_hint);
+          pending_adapter_hint.reset();
+        }
+      };
+      const bool protected_peers = !remote_display_topology::instance().protected_remote_monitor_client_ids().empty();
+      const bool can_fall_back = startup && !session->requested_resolution_only;
+      const auto try_physical_fallback = [&] {
+        if (!can_fall_back) {
+          return false;
+        }
+        clear_adapter_hint();
+        const auto preferred = startup->physical_output.value_or(config::video.output_name);
+        if (!protected_peers && startup->physical_output &&
+            !display_device::active_display_name_for_device_id(*startup->physical_output)) {
+          // The attempted exclusive layout may have deactivated the desktop.
+          cancel_virtual_recovery();
+          display_helper_integration::DisplayTopologyDefinition physical_topology;
+          physical_topology.topology = startup->physical_topology;
+          (void) display_helper_integration::apply_remote_composed_topology(physical_topology);
+        }
+        const auto topology = display_helper_integration::capture_physical_topology();
+        if (!topology) {
+          return false;
+        }
+        capture_deadline_stop_t probe_stop(capture_clock::now() + std::chrono::seconds(1));
+        auto output = probe_physical_capture_output(capture_config, *topology, preferred, probe_stop.token(), true);
+        if (!output) {
+          return false;
+        }
+        cancel_virtual_recovery();
+        if (session->normal_vdd_identity_newly_reserved) {
+          remote_display_topology::instance().rollback_normal_game_identity(
+            session->client_uuid, session->normal_vdd_identity_token
+          );
+          session->normal_vdd_identity_newly_reserved = false;
+          session->normal_vdd_identity_token = 0;
+        }
+        session->virtual_display = false;
+        session->virtual_display_failed = true;
+        session->capture_display_recovery = false;
+        session->client_requests_virtual_display = false;
+        session->client_virtual_display_override = false;
+        session->virtual_display_mode_override = config::video_t::virtual_display_mode_e::disabled;
+        session->virtual_display_preparation_override = false;
+        session->display_preparation_client_virtual_override.reset();
+        session->virtual_display_layout_override.reset();
+        session->dd_config_option_override.reset();
+        session->virtual_display_device_id.clear();
+        session->virtual_display_ready_since.reset();
+        session->virtual_display_hdr_enabled.reset();
+        apply_rtsp_framegen_refresh_policy(*session, false, include_identity_log_fields);
+        session->physical_fallback_output = *output;
+        session->output_name_override = *output;
+        config::set_runtime_output_name_override(*output);
+        pending_output_override = std::move(output);
+        BOOST_LOG(warning) << "The requested display is unavailable for capture; streaming the existing physical display instead.";
+        return true;
+      };
+
+      const auto fall_back_at_deadline = [&] {
+        if (!can_fall_back || !startup->physical_output ||
+            !(session->virtual_display || session->virtual_display_failed) ||
+            capture_clock::now() < startup->deadline()) {
+          return false;
+        }
+        if (try_physical_fallback()) {
+          return true;
+        }
+        // The desktop has stopped being a viable alternative.
+        startup->physical_output.reset();
+        return false;
+      };
+      if (fall_back_at_deadline() ||
+          (can_fall_back && session->virtual_display_failed && try_physical_fallback())) {
         return true;
       }
-      if (!remote_display_topology::instance().protected_remote_monitor_client_ids().empty()) {
-        return false;
+      const auto initial = [&] {
+        if (!startup || !session->virtual_display) {
+          return probe_session_capture();
+        }
+        capture_deadline_stop_t probe_stop(startup->deadline());
+        return probe_session_capture(probe_stop.token());
+      }();
+      if (fall_back_at_deadline()) {
+        return true;
+      }
+      if (initial == capture_failed && session->virtual_display && try_physical_fallback()) {
+        return true;
+      }
+      if (initial == ready || initial == capture_failed ||
+          (initial == encoder_unavailable && (!can_fall_back || !session->virtual_display))) {
+        // Keep the existing runtime retry for generic secure-desktop/backend errors.
+        return true;
+      }
+      if (protected_peers) {
+        return try_physical_fallback();
       }
 
-      BOOST_LOG(warning) << "Capture initialization failed because its display is unavailable; retrying with a session-owned exclusive virtual display.";
-      revert_display_configuration = true;
-      session->capture_display_recovery = true;
-      if (retained_rearm) {
-        *retained_rearm = {};
-      }
-      if (std::any_of(session->virtual_display_guid_bytes.begin(), session->virtual_display_guid_bytes.end(), [](const auto byte) {
-            return byte != 0;
-          })) {
-        GUID previous_guid {};
-        std::memcpy(&previous_guid, session->virtual_display_guid_bytes.data(), sizeof(previous_guid));
-        VDISPLAY::cancel_virtual_display_recovery_monitor(previous_guid);
-      }
-      session->output_name_override.reset();
-      session->virtual_display = true;
-      session->client_requests_virtual_display = true;
-      session->client_virtual_display_override = true;
-      session->virtual_display_mode_override = config::video_t::virtual_display_mode_e::per_client;
-      session->virtual_display_layout_override = config::video_t::virtual_display_layout_e::exclusive;
-      session->dd_config_option_override = config::video_t::dd_t::config_option_e::ensure_only_display;
-      session->virtual_display_preparation_override = true;
-      session->display_preparation_client_virtual_override = true;
-      session->display_config_preapplied = false;
-      config::set_runtime_output_name_override(std::nullopt);
-      pending_output_override.reset();
-      if (pending_adapter_hint) {
-        (void) video::clear_pending_virtual_display_adapter_hint(*pending_adapter_hint);
-        pending_adapter_hint.reset();
-      }
-      // Recovery is attempted once, after a real failed open, with one bounded
-      // budget of its own even if normal display preparation already timed out.
-      const auto deadline = std::chrono::steady_clock::now() +
-                            display_helper_integration::kStreamStartApplyVerificationTimeout;
-      const auto cancelled = [deadline] {
-        const auto shutdown = mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr;
-        return (shutdown && shutdown->peek()) || std::chrono::steady_clock::now() >= deadline;
+      auto recover_virtual = [&] {
+        BOOST_LOG(warning) << "Capture initialization failed because its display is unavailable; retrying with a session-owned exclusive virtual display.";
+        revert_display_configuration = true;
+        session->capture_display_recovery = true;
+        cancel_virtual_recovery();
+        session->output_name_override.reset();
+        session->virtual_display = true;
+        session->client_requests_virtual_display = true;
+        session->client_virtual_display_override = true;
+        session->virtual_display_mode_override = config::video_t::virtual_display_mode_e::per_client;
+        session->virtual_display_layout_override = config::video_t::virtual_display_layout_e::exclusive;
+        session->dd_config_option_override = config::video_t::dd_t::config_option_e::ensure_only_display;
+        session->virtual_display_preparation_override = true;
+        session->display_preparation_client_virtual_override = true;
+        session->display_config_preapplied = false;
+        config::set_runtime_output_name_override(std::nullopt);
+        pending_output_override.reset();
+        clear_adapter_hint();
+        const auto deadline = can_fall_back && startup->physical_output ? startup->deadline() :
+          capture_clock::now() + display_helper_integration::kStreamStartApplyVerificationTimeout;
+        capture_deadline_stop_t recovery_stop(startup ? deadline : capture_clock::time_point::max());
+        const auto cancelled = [deadline] {
+          const auto shutdown = mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr;
+          return (shutdown && shutdown->peek()) || capture_clock::now() >= deadline;
+        };
+        const auto disarm = make_stream_start_restore_disarm(cancelled, deadline);
+        prepare_virtual_display_for_session(
+          session,
+          audio_hold,
+          true,
+          true,
+          false,
+          pending_output_override,
+          pending_adapter_hint,
+          nullptr,
+          disarm,
+          cancelled,
+          deadline,
+          false,
+          include_identity_log_fields,
+          true,
+          reserve_normal_identity,
+          recovery_stop.token(),
+          startup ? &startup->pending_recovery_monitor : nullptr
+        );
+        if (cancelled() || session->virtual_display_device_id.empty() || session->virtual_display_failed || !session->virtual_display || session->normal_vdd_capacity_rejected || !session->virtual_display_catalog_error.empty()) {
+          return false;
+        }
+        auto request = display_helper_integration::helpers::build_request_from_session(
+          config::video,
+          *session,
+          include_identity_log_fields
+        );
+        if (!request) {
+          return false;
+        }
+        session->display_config_preapplied = display_helper_integration::apply(
+          *request,
+          nullptr,
+          cancelled,
+          display_helper_integration::ApplyRetryPolicy::StreamStart,
+          deadline
+        );
+        if (!session->display_config_preapplied) {
+          BOOST_LOG(warning) << "Exclusive display setup was not confirmed; checking capture on the recovery display before failing.";
+        }
+        // The virtual display can select another render adapter. Never carry the
+        // synthetic encoder result from the failed physical target into it.
+        if (!video::has_successful_encoder_probe() && video::probe_encoders(recovery_stop.token())) {
+          return false;
+        }
+        // A delayed or deferred APPLY still needs a capture check on the recovered output.
+        const auto retry = startup ? probe_session_capture(recovery_stop.token()) : probe_session_capture();
+        // Secure-desktop/IPC failures retain the normal runtime retry behavior;
+        // only another display failure (or a missing encoder) rejects recovery.
+        return !(can_fall_back && startup->physical_output && cancelled()) &&
+               (retry == ready || retry == capture_failed);
       };
-      const auto disarm = make_stream_start_restore_disarm(cancelled, deadline);
-      prepare_virtual_display_for_session(
-        session,
-        audio_hold,
-        true,
-        true,
-        false,
-        pending_output_override,
-        pending_adapter_hint,
-        nullptr,
-        disarm,
-        cancelled,
-        deadline,
-        false,
-        include_identity_log_fields,
-        true,
-        reserve_normal_identity
-      );
-      if (cancelled() || session->virtual_display_device_id.empty() || session->virtual_display_failed || !session->virtual_display || session->normal_vdd_capacity_rejected || !session->virtual_display_catalog_error.empty()) {
-        return false;
-      }
-      auto request = display_helper_integration::helpers::build_request_from_session(
-        config::video,
-        *session,
-        include_identity_log_fields
-      );
-      if (!request) {
-        return false;
-      }
-      session->display_config_preapplied = display_helper_integration::apply(
-        *request,
-        nullptr,
-        cancelled,
-        display_helper_integration::ApplyRetryPolicy::StreamStart,
-        deadline
-      );
-      if (!session->display_config_preapplied) {
-        BOOST_LOG(warning) << "Exclusive display setup was not confirmed; checking capture on the recovery display before failing.";
-      }
-      // The virtual display can select another render adapter. Never carry the
-      // synthetic encoder result from the failed physical target into it.
-      if (!video::has_successful_encoder_probe() && video::probe_encoders()) {
-        return false;
-      }
-      // A delayed or deferred APPLY still needs a capture check on the recovered output.
-      const auto retry = probe_session_capture();
-      // Secure-desktop/IPC failures retain the normal runtime retry behavior;
-      // only another display failure (or a missing encoder) rejects recovery.
-      return retry == video::capture_probe_result_e::ready ||
-             retry == video::capture_probe_result_e::capture_failed;
+      return recover_virtual() || try_physical_fallback();
     }
 
   }  // namespace
@@ -5892,10 +6133,13 @@ namespace nvhttp {
       if (no_active_sessions) {
         config::record_active_adapter_config();
       }
+      [[maybe_unused]] const bool allow_display_changes = true;
+      auto launch_session = make_launch_session_from_snapshot(host_audio, is_input_only, args, verified_client, &request_client_identity, request, true, dispatch::include_request_identity_log_fields(trace_id));
 #ifdef _WIN32
-      const auto display_startup_deadline =
-        std::chrono::steady_clock::now() +
-        display_helper_integration::kStreamStartApplyVerificationTimeout;
+      auto capture_startup = begin_rtsp_capture_startup(*launch_session, no_active_sessions);
+      const auto display_startup_deadline = capture_startup.deadline();
+      capture_deadline_stop_t display_creation_stop(capture_startup.physical_output ?
+        display_startup_deadline : capture_clock::time_point::max());
       const auto display_startup_cancelled = [display_startup_deadline] {
         const auto shutdown_event = mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr;
         return (shutdown_event && shutdown_event->peek()) ||
@@ -5908,8 +6152,6 @@ namespace nvhttp {
       // Recover stale restore IPC before any other session display work.
       request_audio_hold.before(disarm_startup_restore);
 #endif
-      [[maybe_unused]] const bool allow_display_changes = true;
-      auto launch_session = make_launch_session_from_snapshot(host_audio, is_input_only, args, verified_client, &request_client_identity, request, true, dispatch::include_request_identity_log_fields(trace_id));
   #ifndef _WIN32
     if (launch_session->requested_resolution_only) {
       tree.put("root.<xmlattr>.status_code", 503);
@@ -5955,7 +6197,8 @@ namespace nvhttp {
           return;
         }
 
-        if (!launch_session->virtual_display_catalog_error.empty() || !launch_session->virtual_display) {
+        if (!launch_session->virtual_display_catalog_error.empty() ||
+            (!launch_session->virtual_display && !launch_session->physical_fallback_output)) {
           return;
         }
 
@@ -5986,7 +6229,11 @@ namespace nvhttp {
         display_startup_cancelled,
         display_startup_deadline,
         false,
-        dispatch::include_request_identity_log_fields(trace_id)
+        dispatch::include_request_identity_log_fields(trace_id),
+        false,
+        true,
+        display_creation_stop.token(),
+        &capture_startup.pending_recovery_monitor
       );
       if (requested_app && !launch_session->normal_vdd_capacity_rejected && launch_session->virtual_display_catalog_error.empty()) {
         // The stream can still start on the existing display, so never refuse
@@ -6132,7 +6379,7 @@ namespace nvhttp {
 #ifdef _WIN32
       bool encoder_probe_failed = false;
       if (!video::has_successful_encoder_probe()) {
-        encoder_probe_failed = video::probe_encoders();
+        encoder_probe_failed = video::probe_encoders(display_creation_stop.token());
       } else {
         BOOST_LOG(debug) << "Launch encoder probe skipped (matching selected-GPU cache).";
       }
@@ -6149,6 +6396,28 @@ namespace nvhttp {
         return;
       }
 #endif
+#ifdef _WIN32
+      if (!launch_session->input_only &&
+          !recover_failed_capture_for_session(
+            launch_session, request_audio_hold, pending_output_override, pending_adapter_hint,
+            true, dispatch::include_request_identity_log_fields(trace_id),
+            revert_display_configuration, nullptr, true, &capture_startup
+          )) {
+        tree.put("root.gamesession", 0);
+        tree.put("root.<xmlattr>.status_code", launch_session->normal_vdd_capacity_rejected ? 409 : 503);
+        tree.put("root.<xmlattr>.status_message", "The requested display is unavailable for capture. Try again.");
+        return;
+      }
+      if (launch_session->physical_fallback_output) {
+        encoder_probe_failed = false;
+        if (virtual_display_fallback_message.empty()) {
+          virtual_display_fallback_message = "The virtual display is unavailable; streaming the existing physical display instead.";
+        }
+      } else if (launch_session->capture_display_recovery && launch_session->virtual_display) {
+        encoder_probe_failed = !video::has_successful_encoder_probe();
+        virtual_display_fallback_message.clear();
+      }
+#endif
       if (encoder_probe_failed && !is_input_only) {
         const std::string status_message = "Failed to initialize a video encoder on the selected adapter.";
         BOOST_LOG(error) << status_message;
@@ -6158,14 +6427,7 @@ namespace nvhttp {
 
         return;
       }
-#ifdef _WIN32
-      if (!launch_session->input_only && !recover_failed_capture_for_session(launch_session, request_audio_hold, pending_output_override, pending_adapter_hint, true, dispatch::include_request_identity_log_fields(trace_id), revert_display_configuration)) {
-        tree.put("root.gamesession", 0);
-        tree.put("root.<xmlattr>.status_code", launch_session->normal_vdd_capacity_rejected ? 409 : 503);
-        tree.put("root.<xmlattr>.status_message", "The requested display is unavailable for capture. Try again.");
-        return;
-      }
-#endif
+
     }
 
       no_active_sessions = !has_stream_session_activity();
@@ -6302,6 +6564,11 @@ namespace nvhttp {
         tree.put("root.gamesession", 0);
         return;
       }
+#ifdef _WIN32
+      if (capture_startup.pending_recovery_monitor) {
+        capture_startup.pending_recovery_monitor();
+      }
+#endif
 #if defined(_WIN32) || defined(__linux__)
       virtual_display_teardown_guard.disable();
 #endif
@@ -6727,9 +6994,10 @@ namespace nvhttp {
     }
 
 #ifdef _WIN32
-    const auto display_startup_deadline =
-      std::chrono::steady_clock::now() +
-      display_helper_integration::kStreamStartApplyVerificationTimeout;
+    auto capture_startup = begin_rtsp_capture_startup(*launch_session, no_active_sessions && !joining_existing_game_output);
+    const auto display_startup_deadline = capture_startup.deadline();
+    capture_deadline_stop_t display_creation_stop(capture_startup.physical_output ?
+      display_startup_deadline : capture_clock::time_point::max());
     const auto display_startup_cancelled = [display_startup_deadline] {
       const auto shutdown_event = mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr;
       return (shutdown_event && shutdown_event->peek()) ||
@@ -6787,7 +7055,8 @@ namespace nvhttp {
         return;
       }
 
-      if (!launch_session->virtual_display_catalog_error.empty() || !launch_session->virtual_display) {
+      if (!launch_session->virtual_display_catalog_error.empty() ||
+          (!launch_session->virtual_display && !launch_session->physical_fallback_output)) {
         return;
       }
 
@@ -6826,7 +7095,11 @@ namespace nvhttp {
         display_startup_cancelled,
         display_startup_deadline,
         retained_resume_owner_eligible,
-        dispatch::include_request_identity_log_fields(trace_id)
+        dispatch::include_request_identity_log_fields(trace_id),
+        false,
+        true,
+        display_creation_stop.token(),
+        &capture_startup.pending_recovery_monitor
       );
     }
     if (!joining_existing_game_output && !launch_session->normal_vdd_capacity_rejected && launch_session->virtual_display_catalog_error.empty()) {
@@ -7009,7 +7282,7 @@ namespace nvhttp {
 #ifdef _WIN32
       bool encoder_probe_failed = false;
       if (!video::has_successful_encoder_probe()) {
-        encoder_probe_failed = video::probe_encoders();
+        encoder_probe_failed = video::probe_encoders(display_creation_stop.token());
       } else {
         BOOST_LOG(debug) << "Resume encoder probe skipped (matching selected-GPU cache).";
       }
@@ -7026,6 +7299,28 @@ namespace nvhttp {
         return;
       }
 #endif
+#ifdef _WIN32
+      if (!launch_session->input_only &&
+          !recover_failed_capture_for_session(
+            launch_session, request_audio_hold, pending_output_override, pending_adapter_hint,
+            !joining_existing_game_output, dispatch::include_request_identity_log_fields(trace_id),
+            revert_display_configuration, &retained_resume_recovery_rearm, true, &capture_startup
+          )) {
+        tree.put("root.resume", 0);
+        tree.put("root.<xmlattr>.status_code", launch_session->normal_vdd_capacity_rejected ? 409 : 503);
+        tree.put("root.<xmlattr>.status_message", "The requested display is unavailable for capture. Try again.");
+        return;
+      }
+      if (launch_session->physical_fallback_output) {
+        encoder_probe_failed = false;
+        if (virtual_display_fallback_message.empty()) {
+          virtual_display_fallback_message = "The virtual display is unavailable; streaming the existing physical display instead.";
+        }
+      } else if (launch_session->capture_display_recovery && launch_session->virtual_display) {
+        encoder_probe_failed = !video::has_successful_encoder_probe();
+        virtual_display_fallback_message.clear();
+      }
+#endif
       if (encoder_probe_failed && !launch_session->input_only) {
         const std::string status_message = "Failed to initialize a video encoder on the selected adapter.";
         tree.put("root.resume", 0);
@@ -7034,14 +7329,7 @@ namespace nvhttp {
 
         return;
       }
-#ifdef _WIN32
-      if (!launch_session->input_only && !recover_failed_capture_for_session(launch_session, request_audio_hold, pending_output_override, pending_adapter_hint, !joining_existing_game_output, dispatch::include_request_identity_log_fields(trace_id), revert_display_configuration, &retained_resume_recovery_rearm)) {
-        tree.put("root.resume", 0);
-        tree.put("root.<xmlattr>.status_code", launch_session->normal_vdd_capacity_rejected ? 409 : 503);
-        tree.put("root.<xmlattr>.status_message", "The requested display is unavailable for capture. Try again.");
-        return;
-      }
-#endif
+
     }
 
     auto encryption_mode = net::encryption_mode_for_address(request->remote_endpoint().address());
@@ -7099,6 +7387,9 @@ namespace nvhttp {
       return;
     }
 #ifdef _WIN32
+    if (capture_startup.pending_recovery_monitor) {
+      capture_startup.pending_recovery_monitor();
+    }
     if (retained_recovery_pending) {
       // The handler owns stream_lifecycle_mutex() from before the old capture
       // finishes through pending RTSP publication and this recovery handoff.

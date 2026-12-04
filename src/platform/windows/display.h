@@ -233,6 +233,7 @@ namespace platf::dxgi {
     std::optional<input_geometry_snapshot_t> input_geometry_snapshot() const override;
     // A teardown notification only; derived implementations must not block.
     virtual void request_capture_stop() noexcept {}
+    virtual bool probe_capture_ready(std::stop_token) { return true; }
 
     std::optional<adapter_id_t> capture_adapter_id() const override;
 
@@ -491,6 +492,7 @@ namespace platf::dxgi {
      */
     ~display_wgc_ipc_vram_t() override;
     void request_capture_stop() noexcept override;
+    bool probe_capture_ready(std::stop_token stop_token) override;
 
     /**
      * @brief Factory method to create a WGC IPC VRAM display instance or fallback.
@@ -594,6 +596,7 @@ namespace platf::dxgi {
      */
     ~display_wgc_ipc_ram_t() override;
     void request_capture_stop() noexcept override;
+    bool probe_capture_ready(std::stop_token stop_token) override;
 
     /**
      * @brief Factory method to create a WGC IPC RAM display instance or fallback.

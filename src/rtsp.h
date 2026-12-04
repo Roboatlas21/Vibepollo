@@ -75,6 +75,8 @@ namespace rtsp_stream {
     // The exact topology-owned capture target for Remote Monitor. Empty means
     // no target was verified and must never fall back to a physical display.
     std::optional<std::string> remote_capture_output;
+    // Stable physical output selected by Windows launch/resume fallback.
+    std::optional<std::string> physical_fallback_output;
     std::string rtsp_source_address;
 
     crypto::aes_t gcm_key;

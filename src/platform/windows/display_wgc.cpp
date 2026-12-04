@@ -264,6 +264,20 @@ namespace platf::dxgi {
     }
   }
 
+  static bool probe_wgc_capture(ipc_session_t *session, std::stop_token stop_token) {
+    if (!session) {
+      return false;
+    }
+    const std::stop_callback stop {stop_token, [session] { session->request_stop(); }};
+    session->initialize_if_needed();
+    return session->is_initialized() &&
+           session->wait_for_frame(std::chrono::milliseconds(250)) == capture_e::ok;
+  }
+
+  bool display_wgc_ipc_vram_t::probe_capture_ready(std::stop_token stop_token) {
+    return probe_wgc_capture(_ipc_session.get(), stop_token);
+  }
+
   int display_wgc_ipc_vram_t::init(
     const ::video::config_t &config,
     const std::string &display_name,
@@ -652,6 +666,10 @@ namespace platf::dxgi {
     if (_ipc_session) {
       _ipc_session->request_stop();
     }
+  }
+
+  bool display_wgc_ipc_ram_t::probe_capture_ready(std::stop_token stop_token) {
+    return probe_wgc_capture(_ipc_session.get(), stop_token);
   }
 
   int display_wgc_ipc_ram_t::init(

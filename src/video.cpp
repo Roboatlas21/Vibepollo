@@ -7414,7 +7414,13 @@ namespace video {
   }
 
 #ifdef _WIN32
-  capture_probe_result_e probe_capture(const config_t &config) {
+  capture_probe_result_e probe_capture(
+    const config_t &config,
+    std::optional<std::stop_token> backend_probe
+  ) {
+    if (backend_probe && backend_probe->stop_requested()) {
+      return capture_probe_result_e::source_not_ready;
+    }
     std::lock_guard<std::mutex> lock(encoder_probe_mutex);
     if (!chosen_encoder) {
       return capture_probe_result_e::encoder_unavailable;
@@ -7445,6 +7451,12 @@ namespace video {
     // as a live capture instance or retain its backend across RTSP admission.
     auto display = platf::display(type, outputs[selected], config);
     if (display) {
+      if (backend_probe) {
+        const auto windows_display = std::dynamic_pointer_cast<platf::dxgi::display_base_t>(display);
+        if (windows_display && !windows_display->probe_capture_ready(*backend_probe)) {
+          return capture_probe_result_e::source_not_ready;
+        }
+      }
       return capture_probe_result_e::ready;
     }
     return platf::dxgi::capture_initialization_display_unavailable ?
@@ -8289,6 +8301,17 @@ namespace video {
   int probe_encoders() {
     return probe_encoders_impl(nullptr).value_or(-1);
   }
+
+#ifdef _WIN32
+  int probe_encoders(std::stop_token stop_token) {
+    if (!stop_token.stop_possible()) {
+      return probe_encoders();
+    }
+    safe::signal_t cancelled;
+    const std::stop_callback stop {stop_token, [&] { cancelled.raise(true); }};
+    return probe_encoders_impl(&cancelled).value_or(-1);
+  }
+#endif
 
   // Linux only declaration
   typedef int (*vaapi_init_avcodec_hardware_input_buffer_fn)(platf::avcodec_encode_device_t *encode_device, AVBufferRef **hw_device_buf);

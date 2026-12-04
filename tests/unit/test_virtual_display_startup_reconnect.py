@@ -827,6 +827,9 @@ def target_entry():
     nvhttp = (args.nvhttp_source or root / 'src/nvhttp.cpp').read_text()
     classification = statement(nvhttp, 'bool is_input_only = config::input.enable_input_only_mode')
     begin = nvhttp.index('const auto display_startup_deadline =', nvhttp.index(classification))
+    has_capture_startup = 'const auto display_startup_deadline = capture_startup.deadline();' in nvhttp
+    if has_capture_startup:
+        begin = nvhttp.rindex('[[maybe_unused]] const bool allow_display_changes', 0, begin)
     end = nvhttp.index('request_audio_hold.attach(launch_session->audio_context_guard);', begin)
     entry = nvhttp[begin:end + len('request_audio_hold.attach(launch_session->audio_context_guard);')]
     prepare = statement(nvhttp, 'prepare_virtual_display_for_session(', end)
@@ -839,7 +842,9 @@ def target_entry():
     preapply = nvhttp[apply_begin:apply_end] + '\n#endif\n}\n'
     body = admission(False).split('int main() {', 1)[0]
     body += r"""
+#ifndef _WIN32
 #define _WIN32
+#endif
 namespace config {
   struct Input { bool enable_input_only_mode = true; } input;
   int video = 0;
@@ -860,8 +865,6 @@ bool entry_input_only = false;
 namespace dispatch { bool include_request_identity_log_fields(int) { return true; } }
 std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session_from_snapshot(
   int, bool input_only, int, int, const int *, int, bool, bool) {
-  require(reset_calls == 1 || shutting_down || fake_now >= entry_deadline,
-          "ordinary session construction bypassed unconditional production preflight");
   auto session = std::make_shared<rtsp_stream::launch_session_t>();
   session->input_only = input_only;
   return session;
@@ -879,6 +882,17 @@ namespace display_helper_integration {
     ++apply_calls; apply_deadline = deadline; return true;
   }
 }
+using capture_clock = std::chrono::steady_clock;
+struct capture_startup_t {
+  std::optional<std::string> physical_output;
+  std::function<void()> pending_recovery_monitor;
+  Time deadline() const { return fake_now + display_helper_integration::kStreamStartApplyVerificationTimeout; }
+};
+capture_startup_t begin_rtsp_capture_startup(const rtsp_stream::launch_session_t &, bool) { return {}; }
+struct capture_deadline_stop_t {
+  explicit capture_deadline_stop_t(Time) {}
+  int token() const { return 0; }
+};
 void prepare_virtual_display_for_session(
   const std::shared_ptr<rtsp_stream::launch_session_t> &,
   audio::display_change_hold_t &, bool, bool,
@@ -886,7 +900,10 @@ void prepare_virtual_display_for_session(
   std::optional<video::encoder_probe_adapter_hint_lease_t> &,
   VDISPLAY::policy::retained_resume_recovery_rearm_t *,
   const std::function<void()> &disarm_startup_restore,
-  const std::function<bool()> &display_startup_cancelled, Time display_startup_deadline, bool, bool) {
+  const std::function<bool()> &display_startup_cancelled, Time display_startup_deadline, bool, bool,
+  bool = false, bool = true, int = 0, std::function<void()> * = nullptr) {
+  require(reset_calls == 1 || shutting_down || fake_now >= display_startup_deadline,
+          "ordinary display preparation bypassed unconditional production preflight");
   entry_deadline = display_startup_deadline;
   auto disable_virtual_display_request = [] { ++disabled_requests; };
 """ + input_guard + r"""
@@ -902,8 +919,7 @@ void production_ordinary_launch_entry(int appid, const std::string &appuuid_str)
 """ + classification + r"""
   entry_input_only = is_input_only;
   entry_deadline = fake_now + display_helper_integration::kStreamStartApplyVerificationTimeout;
-#ifdef _WIN32
-""" + entry.replace('std::chrono::steady_clock::now()', 'clock_now()') + r"""
+""" + ('' if has_capture_startup else '#ifdef _WIN32\n') + entry.replace('std::chrono::steady_clock::now()', 'clock_now()') + r"""
   std::optional<std::string> pending_output_override;
   std::optional<video::encoder_probe_adapter_hint_lease_t> pending_adapter_hint;
 """ + prepare + preapply + r"""

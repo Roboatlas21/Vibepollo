@@ -18,6 +18,7 @@
 #include <atomic>
 #include <optional>
 #include <functional>
+#include <stop_token>
 #include <string>
 
 extern "C" {
@@ -522,12 +523,17 @@ namespace video {
     ready,
     display_unavailable,
     capture_failed,
+    source_not_ready,
     encoder_unavailable,
   };
 
   // Opens the real capture backend without encoding. Only a display-specific
   // initialization failure authorizes session-owned display recovery.
-  capture_probe_result_e probe_capture(const config_t &config);
+  capture_probe_result_e probe_capture(
+    const config_t &config,
+    std::optional<std::stop_token> backend_probe = std::nullopt
+  );
+  int probe_encoders(std::stop_token stop_token);
 #endif
 
   bool validate_encoder(
