@@ -58,7 +58,24 @@ bool prefer_virtual = true;
 std::optional<std::string> virtual_output = "virtual";
 bool should_prefer_virtual_display() { return prefer_virtual; }
 auto active_virtual_display_dxgi_name() { return virtual_output; }
-namespace config { std::string get_active_output_name() { return "virtual"; } }
+namespace config {
+  std::optional<std::string> target;
+  bool physical_pin = false;
+  auto runtime_output_name_override() { return target; }
+  auto runtime_physical_capture_output() { return physical_pin ? target : std::nullopt; }
+  std::string get_active_output_name() { return "virtual"; }
+}
+namespace platf::dxgi { bool secure = false; bool is_secure_desktop_active() { return secure; } }
+namespace VDISPLAY {
+  std::optional<bool> is_any_managed_virtual_display_output(const std::string &id) { return id == "vdd-id"; }
+}
+namespace display_device {
+  std::optional<std::string> attached;
+  auto active_display_name_for_device_id(const std::string &id) {
+    if (id != "vdd-id") throw "unexpected capture target";
+    return attached;
+  }
+}
 namespace boost {
   bool iequals(const std::string &a, const std::string &b) {
     return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
@@ -121,7 +138,26 @@ int main() {
   advance(4);
   check(!ensure_virtual_display_ready(names, index), "unresolved timeout cannot approve physical capture");
 
-  // Preference changes (including lock-screen policy) release a pending wait.
+  // Winlogon normally prefers an available physical monitor. An attached
+  // session VDD still owns capture even when duplication enumeration omits it.
+  prefer_virtual = false;
+  config::target = "vdd-id";
+  platf::dxgi::secure = true;
+  display_device::attached = "virtual";
+  check(ensure_virtual_display_ready(names, index) && names.at(index) == "virtual", "locked VDD opens by device ID");
+  check(ensure_virtual_display_ready(names, index) && names.size() == 2, "retry keeps one entry");
+  index = 0;
+  check(ensure_virtual_display_ready(names, index, false) && index == 0, "locked exact-output session is unchanged");
+  display_device::attached.reset();
+  check(!ensure_virtual_display_ready(names, index), "withdrawn VDD cannot authorize the other monitor");
+  config::target = "physical-id";
+  config::physical_pin = true;
+  check(ensure_virtual_display_ready(names, index) && index == 0, "locked physical pin remains physical");
+  config::physical_pin = platf::dxgi::secure = false;
+  config::target.reset();
+  names = {"physical"};
+
+  // Preference changes release a pending wait.
   prefer_virtual = false;
   check(ensure_virtual_display_ready(names, index) && index == 0, "physical preference ends wait");
   prefer_virtual = true;

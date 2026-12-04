@@ -37,7 +37,7 @@ namespace proc::display_policy {
    *         built-in desktop or its screen exists.
    */
   inline std::string builtin_virtual_display_fallback(const std::string_view app_uuid, const bool created, const config::video_t &video) {
-    if (app_uuid != VIRTUAL_DISPLAY_UUID || created || !video.virtual_display_fallback_to_physical) return {};
+    if (app_uuid != VIRTUAL_DISPLAY_UUID || created) return {};
     // Creation also fails while another stream is ending or a display restore
     // is running, so do not present a driver repair as the only cause.
     return video.dd.use_sunshine_virtual_display_driver ?

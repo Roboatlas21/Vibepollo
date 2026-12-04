@@ -570,7 +570,7 @@ namespace config {
 struct video_t {
  enum class virtual_display_mode_e { disabled, per_client };
  virtual_display_mode_e virtual_display_mode = virtual_display_mode_e::disabled;
- bool virtual_display_fallback_to_physical = true;
+ bool virtual_display_fast_fallback = true;
  std::string output_name;
  enum class virtual_display_layout_e { extended, exclusive };
  struct dd_t { enum class config_option_e { verify_only, ensure_only_display }; };
@@ -584,10 +584,11 @@ void set_runtime_physical_capture_output(std::string id) { physical_pin = output
 namespace rtsp_stream {
 struct launch_session_t {
  bool input_only = false, secondary_game_client = false, requested_resolution_only = false;
- int width = 1920, height = 1080, fps = 60000;
+ int width = 3840, height = 2160, fps = 60000;
  std::array<unsigned char, 16> virtual_display_guid_bytes {};
  bool capture_display_recovery = false, normal_vdd_identity_newly_reserved = false;
- std::string client_uuid = "client"; unsigned normal_vdd_identity_token = 0;
+ std::string client_uuid = "client", client_name = "test"; unsigned normal_vdd_identity_token = 0;
+ std::optional<std::string> hdr_profile = "test-hdr";
  std::string virtual_display_device_id;
  std::optional<int> virtual_display_ready_since;
  std::optional<bool> virtual_display_hdr_enabled;
@@ -601,7 +602,7 @@ struct launch_session_t {
  bool virtual_display_failed = false, normal_vdd_capacity_rejected = false;
  std::string virtual_display_catalog_error;
 };
-bool hdr_capture_required(const launch_session_t &, const config::video_t &) { return false; }
+bool hdr_capture_required(const launch_session_t &, const config::video_t &) { return true; }
 }
 namespace audio { struct display_change_hold_t {}; }
 namespace mail {
@@ -686,10 +687,17 @@ struct remote_display_topology {
  auto protected_remote_monitor_client_ids() { return protected_peer ? std::vector<int>{1} : std::vector<int>{}; }
 };
 std::vector<std::string> calls;
+namespace VDISPLAY {
+void applyHdrProfileToOutput(const char *, const char *, const char *id) {
+ assert(config::physical_pin == id && calls.back() == "capture");
+ calls.push_back("physical_hdr");
+}
+}
 bool creation_ok = true, apply_ok = true, cache_ok = true, encoder_ok = true;
 bool pending_virtual_guid = false, delay_recovery_device = false;
 void apply_rtsp_framegen_refresh_policy(rtsp_stream::launch_session_t &, bool, bool) {}
 namespace platf {
+namespace dxgi { bool secure = false; bool is_secure_desktop_active() { return secure; } }
 std::string to_utf8(const std::wstring &text) { return {text.begin(), text.end()}; }
 struct fake_luid { int HighPart; unsigned LowPart; };
 struct fake_adapter {
@@ -707,7 +715,9 @@ std::optional<std::string> first_probed_output;
 capture_probe_result_e probe_capture(const config_t &config, std::optional<platf::adapter_id_t> adapter = std::nullopt,
                                     std::optional<std::stop_token> stop = std::nullopt) {
  assert(config.framerate == 60 && config.framerateX100 == 6000);
+ assert(config.width == 3840 && config.height == 2160 && config.dynamicRange == 1);
  if (sampling_desktop) {
+  assert(::config::video.virtual_display_fast_fallback);
   assert(stop && adapter && config.capture_source == capture_source_e::exact_output);
   if (first_sample_stalls && config.capture_output == "physical-name-2") {
    capture_clock::time = readiness_deadline;
@@ -1158,31 +1168,84 @@ int main() {
  assert(!run_with_desktop({}) && calls.empty());
  protected_peer = false;
  creation_ok = true; physical_active = true; cache_ok = true;
- // With fallback disabled a working monitor must not shorten virtual recovery
- // or satisfy an unavailable virtual target, even after outright creation failure.
- config::video.virtual_display_fallback_to_physical = false;
+ // Even with a working monitor, slow mode gives virtual recovery its own
+ // full window after startup. Reproduce a successful 12.6-second startup.
+ config::video.virtual_display_fast_fallback = false;
+ rtsp_physical_fallback_t slow {capture_clock::now() + 8s};
+ slow.sampled = true;
+ rtsp_stream::launch_session_t failed_creation {};
+ failed_creation.virtual_display_failed = true;
+ calls.clear();
+ assert(!probe_rtsp_startup_encoder(failed_creation, slow) && calls.empty());
  startup_elapsed = 7s;
  creation_time = 5600ms;
  assert(run_with_desktop({ready}) && !last_physical_fallback);
  assert(last_recovery_deadline == capture_clock::time_point{15s});
  assert(capture_clock::now() == capture_clock::time_point{12600ms} && !config::physical_pin);
- startup_elapsed = 0ms;
- creation_time = 0ms;
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
+ startup_elapsed = 8s;
+ assert(run_with_desktop({ready}) && !last_physical_fallback);
+ assert(last_recovery_deadline == capture_clock::time_point{16s});
+ // Only after recovery times out does the bounded physical probe start.
+ creation_time = 8s;
+ physical_probe_times = {400ms};
+ assert(run_with_desktop({ready}) && last_physical_fallback);
+ assert(capture_clock::now() == capture_clock::time_point{16400ms});
+ assert(std::find(calls.begin(), calls.end(), "create") < std::find(calls.begin(), calls.end(), "physical_encoder"));
+ assert(calls.back() == "physical_hdr");
+ physical_probe_times = {2000ms};
+ assert(!run_with_desktop({ready}) && !last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "physical_hdr") == 0);
+ startup_elapsed = creation_time = 0ms;
+ // Failed creation and encoder probes must not jump straight to physical.
+ assert(run({ready}, true, false, false, true, std::nullopt, true, false, true));
+ assert(!last_physical_fallback && config::output == "virtual");
+ assert(run_with_desktop({ready}, true) && !last_physical_fallback && !last_encoder_failed);
+ selected_display_active = true;
+ cache_ok = false;
+ next_encoder_elapsed = 8s;
+ assert(run_with_desktop({ready, ready}, false, true) && !last_physical_fallback && !last_encoder_failed);
+ assert(std::count(calls.begin(), calls.end(), "create") == 1);
+ cache_ok = true;
+ assert(run_with_desktop({no_frame, no_frame, ready}) && last_physical_fallback);
+ assert(std::find(calls.begin(), calls.end(), "apply") < std::find(calls.begin(), calls.end(), "physical_encoder"));
+ selected_display_active = false;
  creation_ok = false;
- assert(!run({}, true, false, false, true, std::nullopt, true, false, true));
- assert(!last_physical_fallback && !config::physical_pin && calls.back() == "create");
+ assert(run({ready}, true, false, false, true, std::nullopt, true, false, true));
+ assert(last_physical_fallback && config::physical_pin == "physical-2");
+ assert(std::find(calls.begin(), calls.end(), "create") < std::find(calls.begin(), calls.end(), "physical_encoder"));
  protected_peer = true;
- assert(!run({}, true, false, false, true, std::nullopt, true, false, true) && calls.empty());
+ assert(run({ready}, true, false, false, true, std::nullopt, true, false, true));
+ assert(last_physical_fallback && std::count(calls.begin(), calls.end(), "physical_apply") == 0);
+ assert(std::count(calls.begin(), calls.end(), "physical_hdr") == 0);
  protected_peer = false;
  creation_ok = true;
- assert(run({ready}, true, false, false, true, std::nullopt, true, false, true));
- assert(!last_physical_fallback && !config::physical_pin);
  selected_display_active = true;
- assert(!run_with_desktop({capture_failed, capture_failed}) && !last_physical_fallback);
- assert(run_with_desktop({ready}) && calls.size() == 1);
+ assert(run_with_desktop({capture_failed}) && !last_physical_fallback && calls.size() == 1);
  assert(run({ready}) && calls.size() == 1); // An explicit physical stream still works.
+ for (bool fast : {false, true}) {
+  config::video.virtual_display_fast_fallback = fast;
+  platf::dxgi::secure = true;
+  startup_elapsed = fast ? 5s : 8s;
+  for (const auto result : {no_frame, capture_failed}) {
+   assert(run_with_desktop({result}) && !last_physical_fallback);
+   assert(video::first_probed_output == "selected-display" && config::output == "selected-virtual");
+   assert((calls == std::vector<std::string>{"capture"}));
+  }
+  cache_ok = false;
+  assert(run_with_desktop({no_frame}, false, true) && !last_physical_fallback);
+  assert((calls == std::vector<std::string>{"capture", "encoder"}));
+  encoder_ok = false;
+  assert(!run_with_desktop({no_frame}, false, true) && last_encoder_failed);
+  encoder_ok = cache_ok = true;
+  startup_elapsed = 0ms;
+  lose_display_during_open = true;
+  assert(run_with_desktop({no_frame, ready}) && !last_physical_fallback);
+  assert(std::count(calls.begin(), calls.end(), "create") == 1);
+  selected_display_active = true;
+  lose_display_during_open = platf::dxgi::secure = false;
+ }
  selected_display_active = false;
- config::video.virtual_display_fallback_to_physical = true;
  creation_time = 4500ms;
  assert(run_with_desktop({ready}) && !last_physical_fallback);
  assert(last_recovery_deadline == capture_clock::time_point{5s});

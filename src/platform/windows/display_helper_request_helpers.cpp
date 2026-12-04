@@ -903,6 +903,12 @@ namespace display_helper_integration::helpers {
     const rtsp_stream::launch_session_t &session,
     const bool include_request_detail_log_fields
   ) {
+    // A failed RTSP creation still has a virtual recovery attempt. Avoid
+    // configuring the physical desktop before that attempt has run.
+    if (session.virtual_display_request_resolved && session.virtual_display_failed &&
+        !session.capture_display_recovery && !video_config.virtual_display_fast_fallback) {
+      return std::nullopt;
+    }
     const auto effective_config_option =
       proc::display_policy::effective_preparation(video_config.dd.configuration_option, session, false, true);
     const auto policy = request_policy::evaluate({
@@ -914,14 +920,11 @@ namespace display_helper_integration::helpers {
       .layout = static_cast<request_policy::VirtualDisplayLayout>(session.virtual_display_layout_override.value_or(video_config.virtual_display_layout)),
       .virtual_display = session.virtual_display,
       .virtual_display_failed = session.virtual_display_failed,
-      .allow_physical_fallback = !session.virtual_display_request_resolved || video_config.virtual_display_fallback_to_physical,
       .physical_output_override = session_has_physical_output_override(session),
       .target_device_id = session.virtual_display_device_id,
     });
     if (!policy.dispatch) {
-      if (session.virtual_display_failed && !video_config.virtual_display_fallback_to_physical) {
-        BOOST_LOG(info) << "Display helper: waiting for virtual display recovery with physical fallback disabled.";
-      } else if (session.virtual_display && session.virtual_display_device_id.empty()) {
+      if (session.virtual_display && session.virtual_display_device_id.empty()) {
         BOOST_LOG(warning) << "Display helper: virtual display target identity is not ready; deferring display configuration changes.";
       } else {
         BOOST_LOG(info) << "Display helper: display automation is disabled; using capture target only.";

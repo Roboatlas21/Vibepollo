@@ -457,7 +457,7 @@ test('server command rows round-trip for the Vibepollo editor', () => {
 });
 
 test('Windows offers physical fallback beside both streaming display selectors', () => {
-  const key = 'virtual_display_fallback_to_physical';
+  const key = 'virtual_display_fast_fallback';
   assert.equal(settingsDefaults[key], true);
   const groups = settingsCategories.flatMap((category) => category.groups);
   for (const id of ['everyday_display', 'display_virtual']) {

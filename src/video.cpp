@@ -76,6 +76,7 @@ extern "C" {
   #include "src/platform/windows/display.h"
   #include "src/platform/windows/display_helper_integration.h"
   #include "src/platform/windows/display_vram.h"
+  #include "src/platform/windows/ipc/misc_utils.h"
   #include "src/platform/windows/misc.h"
   #include "src/platform/windows/rtx_hdr_runtime.h"
   #include "src/platform/windows/virtual_display.h"
@@ -310,6 +311,25 @@ namespace video {
 #ifdef _WIN32
       static thread_local std::chrono::steady_clock::time_point wait_start {};
       static thread_local std::string pending_virtual_name;
+
+      // Duplication enumeration can omit an attached VDD on the secure desktop.
+      // Keep opening the session's exact device through the normal DXGI path.
+      if (allow_process_display_preference && platf::dxgi::is_secure_desktop_active()) {
+        const auto target = config::runtime_output_name_override();
+        if (target && !target->empty() && !config::runtime_physical_capture_output() &&
+            VDISPLAY::is_any_managed_virtual_display_output(*target) == true) {
+          wait_start = {};
+          pending_virtual_name.clear();
+          const auto output = display_device::active_display_name_for_device_id(*target);
+          if (!output) return false;
+          const auto match = std::find_if(display_names.begin(), display_names.end(), [&](const auto &name) {
+            return boost::iequals(name, *output);
+          });
+          display_index = static_cast<int>(std::distance(display_names.begin(), match));
+          if (match == display_names.end()) display_names.push_back(*output);
+          return true;
+        }
+      }
 
       if (display_names.empty()) {
         display_index = 0;

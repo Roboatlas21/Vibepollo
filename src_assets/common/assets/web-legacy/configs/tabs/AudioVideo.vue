@@ -382,8 +382,8 @@ function selectVirtualDisplayLayout(v: unknown) {
             </n-radio-group>
             <Checkbox
               v-if="platform === 'windows'"
-              id="virtual_display_fallback_to_physical"
-              v-model="config.virtual_display_fallback_to_physical"
+              id="virtual_display_fast_fallback"
+              v-model="config.virtual_display_fast_fallback"
               locale-prefix="config"
               default="true"
             />
