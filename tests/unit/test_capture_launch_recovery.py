@@ -220,6 +220,7 @@ int main() {
 '''
 
 manual_switch = common + r'''
+#include <future>
 #include "src/capture_recovery.h"
 #include "src/video_policy.h"
 #ifndef _WIN32
@@ -328,6 +329,15 @@ int main() {
  assert(config::pin == "other-id" && proc::proc._runtime_output_override_lease);
  assert(config::clear_runtime_output_name_override_if_lease(*proc::proc._runtime_output_override_lease));
  assert(!config::pin);
+ config::pin = "physical-id";
+ std::unique_lock lock(nvhttp::stream_lifecycle_mutex());
+ auto blocked_switch = std::async(std::launch::async, [] {
+  capture_worker worker;
+  return worker.select_switch(0, process_preferred, 1, {});
+ });
+ const bool returned = blocked_switch.wait_for(1s) == std::future_status::ready;
+ lock.unlock();
+ assert(returned && !blocked_switch.get() && config::pin == "physical-id");
 }
 '''
 
@@ -493,6 +503,7 @@ bool merge_live_clones_after_sample = false;
 bool split_saved_clones_after_sample = false;
 bool finish_probe_at_deadline = false;
 bool expire_first_physical_apply = false;
+bool physical_apply_may_have_written = false;
 bool sampling_desktop = false;
 struct capture_clock : std::chrono::steady_clock {
  static inline time_point time;
@@ -646,7 +657,7 @@ bool disarm_pending_restore(const std::function<bool()> &cancelled, std::chrono:
  restoring = false;
  return true;
 }
-bool apply(const DisplayApplyRequest &request, void *, const std::function<bool()> &, ApplyRetryPolicy, std::chrono::steady_clock::time_point deadline) {
+bool apply(const DisplayApplyRequest &request, ApplyVerificationTicket *ticket, const std::function<bool()> &, ApplyRetryPolicy, std::chrono::steady_clock::time_point deadline) {
  assert(request.configuration->m_device_id == "physical-2" || request.configuration->m_device_id == "physical-1");
  assert(request.configuration->m_device_prep == display_device::SingleDisplayConfiguration::DevicePreparation::EnsureActive);
  last_physical_apply_deadline = deadline;
@@ -655,6 +666,10 @@ bool apply(const DisplayApplyRequest &request, void *, const std::function<bool(
  if (expire_first_physical_apply) {
   expire_first_physical_apply = false;
   capture_clock::time = deadline;
+  if (physical_apply_may_have_written) {
+   ticket->mutation_possible = true;
+   desktop = request.topology.topology;
+  }
   return false;
  }
  return physical_active = topology_applied;
@@ -888,6 +903,13 @@ int main() {
  assert(run_with_desktop({ready}, true) && config::physical_pin == "physical-1");
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
  second_physical_active = false;
+ const auto desktop_before_timed_apply = display_helper_integration::desktop;
+ display_helper_integration::desktop = topology_t{{"physical-2", "selected-virtual"}};
+ expire_first_physical_apply = physical_apply_may_have_written = true;
+ assert(run_with_desktop({ready}, true) && config::physical_pin == "physical-2");
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
+ physical_apply_may_have_written = false;
+ display_helper_integration::desktop = desktop_before_timed_apply;
  topology_applied = false; physical_active = true;
  assert(!run_with_desktop({}) && std::count(calls.begin(), calls.end(), "physical_apply") == 2);
  topology_applied = true; physical_active = true; encoder_ok = false;

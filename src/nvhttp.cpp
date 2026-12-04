@@ -2611,8 +2611,13 @@ namespace nvhttp {
           };
           if (!layout_restored) {
             request.configuration->m_device_id = candidate;
+            display_helper_integration::ApplyVerificationTicket ticket;
             layout_restored = display_helper_integration::apply(
-              request, nullptr, cancelled, display_helper_integration::ApplyRetryPolicy::StreamStart, probe_deadline);
+              request, &ticket, cancelled, display_helper_integration::ApplyRetryPolicy::StreamStart, probe_deadline);
+            // A verified replacement fences old requests. Preserve uncertainty
+            // after a failed write or timeout so the next attempt fences it too.
+            physical_fallback->display_apply_pending = !layout_restored &&
+              (physical_fallback->display_apply_pending || ticket.mutation_possible);
             if (probe_expired() || !layout_restored) continue;
           }
           const auto output = display_device::active_display_name_for_device_id(candidate);
