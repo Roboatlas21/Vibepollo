@@ -1658,9 +1658,10 @@ namespace nvhttp {
         }
       }
 
-      static capture_clock::time_point snapshot_deadline(capture_clock::time_point normal) {
-        // Leave the last second of the short virtual window for the desktop sample.
-        return std::min(normal, normal - display_helper_integration::kStreamStartApplyVerificationTimeout + std::chrono::seconds(4));
+      static capture_clock::time_point restore_deadline(bool preparing_display) {
+        // Keep the existing four-second cap on the one preflight reconnect attempt.
+        const auto budget = display_helper_integration::kStreamStartApplyVerificationTimeout;
+        return capture_clock::now() + (preparing_display ? std::min(budget, std::chrono::seconds(4)) : budget);
       }
 
       capture_clock::time_point physical_host_deadline() const {
@@ -1685,7 +1686,8 @@ namespace nvhttp {
       }
 
       bool can_sample_desktop(const rtsp_stream::launch_session_t &session) const {
-        return !sampled && !session.input_only && !session.secondary_game_client && !session.requested_resolution_only &&
+        return config::video.virtual_display_fallback_to_physical && !sampled &&
+               !session.input_only && !session.secondary_game_client && !session.requested_resolution_only &&
                remote_display_topology::instance().protected_remote_monitor_client_ids().empty();
       }
 
@@ -2408,7 +2410,7 @@ namespace nvhttp {
               physical_fallback->remember_desktop(*launch_session);
             }
             if (!virtual_display_mutation_allowed || (sample_before_creation && restore_blocks_creation())) {
-              BOOST_LOG(warning) << "Display helper: virtual display creation deferred because physical display restoration is still in progress; using physical fallback for this session.";
+              BOOST_LOG(warning) << "Display helper: virtual display creation deferred because physical display restoration is still in progress.";
               launch_session->virtual_display = false;
               launch_session->virtual_display_failed = true;
               launch_session->virtual_display_guid_bytes.fill(0);
@@ -2445,8 +2447,10 @@ namespace nvhttp {
       bool *startup_encoder_failed = nullptr,
       bool startup_encoder_deferred = false
     ) {
+      const bool virtual_requested = session->virtual_display || session->virtual_display_failed;
+      const bool require_virtual = physical_fallback && virtual_requested && !config::video.virtual_display_fallback_to_physical;
       if (session->input_only || session->secondary_game_client || !may_change_display || has_stream_session_activity()) {
-        return true;
+        return !require_virtual || !session->virtual_display_failed;
       }
       using enum video::capture_probe_result_e;
       auto capture_config = make_rtsp_capture_probe_config(*session);
@@ -2516,6 +2520,7 @@ namespace nvhttp {
       // helper timeout would consume the remaining launch and recovery window.
       auto physical_budget = std::chrono::duration_cast<capture_clock::duration>(std::chrono::seconds(2));
       const auto try_physical_fallback = [&] {
+        if (!config::video.virtual_display_fallback_to_physical) return false;
         // With protected peers, use only the current desktop after virtual
         // creation fails before a layout request is pending.
         const bool probe_without_layout_change = protected_peers && physical_fallback &&
@@ -2698,7 +2703,6 @@ namespace nvhttp {
       };
       const auto virtual_deadline = physical_fallback ? physical_fallback->virtual_deadline() : capture_clock::time_point::max();
       const bool encoder_probe_failed = startup_encoder_failed && *startup_encoder_failed;
-      const bool virtual_requested = session->virtual_display || session->virtual_display_failed;
       // Only RTSP has a separate physical fallback probe to handle setup failure.
       const bool virtual_startup_failed = virtual_requested &&
                                           ((physical_fallback && session->virtual_display_failed) || encoder_probe_failed);
@@ -2741,7 +2745,8 @@ namespace nvhttp {
         if (capture_shutdown_requested() || capture_clock::now() >= physical_fallback->normal_deadline) return false;
         physical_fallback->physical_capture_ready = false;
       }
-      if (initial != display_unavailable && initial != no_frame && !physical_attempted && !short_deadline_expired) {
+      if (initial != display_unavailable && initial != no_frame && !physical_attempted && !short_deadline_expired &&
+          !(require_virtual && initial == capture_failed)) {
         // Preserve locked-desktop and transient backend recovery. Encoder
         // failures are handled by the independent encoder-validation path.
         return true;
@@ -2854,9 +2859,9 @@ namespace nvhttp {
         }
         // A delayed or deferred APPLY still needs a capture check on the recovered output.
         const auto retry = probe_session_capture(deadline);
-        // Ordinary secure-desktop/IPC failures can still use runtime retry.
-        // After a failed physical probe require a verified frame from recovery.
-        if (!capture_shutdown_requested() && (retry == ready || (!cancelled() && retry == capture_failed && !physical_attempted))) {
+        // Require a verified frame for virtual-only sessions and after a physical probe failed.
+        const bool allow_runtime_retry = !require_virtual && !physical_attempted && retry == capture_failed && !cancelled();
+        if (!capture_shutdown_requested() && (retry == ready || allow_runtime_retry)) {
           if (startup_encoder_failed) *startup_encoder_failed = false;
           return true;
         }
@@ -6387,18 +6392,9 @@ namespace nvhttp {
         config::record_active_adapter_config();
       }
 #ifdef _WIN32
-      const auto display_startup_deadline =
-        std::chrono::steady_clock::now() +
-        display_helper_integration::kStreamStartApplyVerificationTimeout;
-      const auto display_startup_cancelled = [display_startup_deadline] {
-        const auto shutdown_event = mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr;
-        return (shutdown_event && shutdown_event->peek()) ||
-               std::chrono::steady_clock::now() >= display_startup_deadline;
-      };
       const auto disarm_startup_restore = make_stream_start_restore_disarm(
-        display_startup_cancelled,
-        no_active_sessions && !is_input_only ?
-          rtsp_physical_fallback_t::snapshot_deadline(display_startup_deadline) : display_startup_deadline
+        capture_shutdown_requested,
+        rtsp_physical_fallback_t::restore_deadline(no_active_sessions && !is_input_only)
       );
       // Recover stale restore IPC before any other session display work.
       request_audio_hold.before(disarm_startup_restore);
@@ -6435,6 +6431,15 @@ namespace nvhttp {
 #endif
 
 #ifdef _WIN32
+      // Start the shared setup and recovery clock after the previous restore preflight.
+      const auto display_startup_deadline =
+        std::chrono::steady_clock::now() +
+        display_helper_integration::kStreamStartApplyVerificationTimeout;
+      const auto display_startup_cancelled = [display_startup_deadline] {
+        const auto shutdown_event = mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr;
+        return (shutdown_event && shutdown_event->peek()) ||
+               std::chrono::steady_clock::now() >= display_startup_deadline;
+      };
       rtsp_physical_fallback_t physical_fallback {display_startup_deadline};
       std::optional<video::encoder_probe_adapter_hint_lease_t> pending_adapter_hint;
       auto pending_adapter_hint_guard = util::fail_guard([&] {
@@ -6488,8 +6493,7 @@ namespace nvhttp {
         false, true, &physical_fallback
       );
       if (requested_app && !launch_session->normal_vdd_capacity_rejected && launch_session->virtual_display_catalog_error.empty()) {
-        // The stream can still start on the existing display, so never refuse
-        // it here. Log why and warn the client once the stream is admitted.
+        // Report a permitted fallback only if the stream is admitted.
         const auto fallback = proc::display_policy::builtin_virtual_display_fallback(
           requested_app->uuid, launch_session->virtual_display && !launch_session->virtual_display_failed, config::video);
         if (!fallback.empty()) {
@@ -6572,7 +6576,7 @@ namespace nvhttp {
         );
         launch_session->display_config_preapply_attempted = true;
         if (!request) {
-          BOOST_LOG(warning) << "Display helper: no display configuration request; using the existing display.";
+          BOOST_LOG(warning) << "Display helper: no display configuration request. Checking capture readiness.";
         }
 
         if (request) {
@@ -6588,7 +6592,7 @@ namespace nvhttp {
           physical_fallback.display_apply_pending = ticket.mutation_possible;
           launch_session->display_config_preapplied = applied;
           if (!applied) {
-            BOOST_LOG(warning) << "Display helper: display setup did not complete; continuing stream startup with the existing display.";
+            BOOST_LOG(warning) << "Display helper: display setup did not complete. Checking capture readiness before launch.";
           }
         }
 
@@ -6596,6 +6600,7 @@ namespace nvhttp {
         const auto physical_hdr_profile_policy = display_helper_integration::request_policy::evaluate({
           .virtual_display = launch_session->virtual_display,
           .virtual_display_failed = launch_session->virtual_display_failed,
+          .allow_physical_fallback = config::video.virtual_display_fallback_to_physical,
           .hdr_profile_selected = launch_session->hdr_profile && !launch_session->hdr_profile->empty(),
         });
         if (physical_hdr_profile_policy.apply_hdr_profile_to_physical) {
@@ -7244,18 +7249,9 @@ namespace nvhttp {
     }
 
 #ifdef _WIN32
-    const auto display_startup_deadline =
-      std::chrono::steady_clock::now() +
-      display_helper_integration::kStreamStartApplyVerificationTimeout;
-    const auto display_startup_cancelled = [display_startup_deadline] {
-      const auto shutdown_event = mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr;
-      return (shutdown_event && shutdown_event->peek()) ||
-             std::chrono::steady_clock::now() >= display_startup_deadline;
-    };
     const auto disarm_startup_restore = make_stream_start_restore_disarm(
-      display_startup_cancelled,
-      allow_session_display_changes && !launch_session->input_only ?
-        rtsp_physical_fallback_t::snapshot_deadline(display_startup_deadline) : display_startup_deadline
+      capture_shutdown_requested,
+      rtsp_physical_fallback_t::restore_deadline(allow_session_display_changes && !launch_session->input_only)
     );
     if (allow_session_display_changes) {
       // The admission path also uses this attempt for on-demand recreation.
@@ -7293,6 +7289,15 @@ namespace nvhttp {
 #endif
 
 #ifdef _WIN32
+    // Start the shared setup and recovery clock after the previous restore preflight.
+    const auto display_startup_deadline =
+      std::chrono::steady_clock::now() +
+      display_helper_integration::kStreamStartApplyVerificationTimeout;
+    const auto display_startup_cancelled = [display_startup_deadline] {
+      const auto shutdown_event = mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr;
+      return (shutdown_event && shutdown_event->peek()) ||
+             std::chrono::steady_clock::now() >= display_startup_deadline;
+    };
     rtsp_physical_fallback_t physical_fallback {display_startup_deadline};
     std::optional<video::encoder_probe_adapter_hint_lease_t> pending_adapter_hint;
     auto pending_adapter_hint_guard = util::fail_guard([&] {
@@ -7353,8 +7358,7 @@ namespace nvhttp {
     }
     if (!joining_existing_game_output && !launch_session->normal_vdd_capacity_rejected && launch_session->virtual_display_catalog_error.empty()) {
       if (const auto app = proc::proc.resolve_app(current_appid)) {
-        // The stream can still start on the existing display, so never refuse
-        // it here. Log why and warn the client once the stream is admitted.
+        // Report a permitted fallback only if the stream is admitted.
         const auto fallback = proc::display_policy::builtin_virtual_display_fallback(
           app->uuid, launch_session->virtual_display && !launch_session->virtual_display_failed, config::video);
         if (!fallback.empty()) {
@@ -7462,7 +7466,7 @@ namespace nvhttp {
           dispatch::include_request_identity_log_fields(trace_id)
         );
         if (!request) {
-          BOOST_LOG(warning) << "Display helper: no display configuration request; using the existing display.";
+          BOOST_LOG(warning) << "Display helper: no display configuration request. Checking capture readiness.";
         }
 
         if (request) {
@@ -7476,7 +7480,7 @@ namespace nvhttp {
             physical_fallback.virtual_deadline());
           physical_fallback.display_apply_pending = ticket.mutation_possible;
           if (!applied) {
-            BOOST_LOG(warning) << "Display helper: display setup did not complete; continuing stream resume with the existing display.";
+            BOOST_LOG(warning) << "Display helper: display setup did not complete. Checking capture readiness before resume.";
           }
         }
 
@@ -7484,6 +7488,7 @@ namespace nvhttp {
         const auto physical_hdr_profile_policy = display_helper_integration::request_policy::evaluate({
           .virtual_display = launch_session->virtual_display,
           .virtual_display_failed = launch_session->virtual_display_failed,
+          .allow_physical_fallback = config::video.virtual_display_fallback_to_physical,
           .hdr_profile_selected = launch_session->hdr_profile && !launch_session->hdr_profile->empty(),
         });
         if (physical_hdr_profile_policy.apply_hdr_profile_to_physical) {

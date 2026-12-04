@@ -38,6 +38,7 @@ namespace display_helper_integration::request_policy {
     VirtualDisplayLayout layout {VirtualDisplayLayout::Exclusive};
     bool virtual_display = false;
     bool virtual_display_failed = false;
+    bool allow_physical_fallback = true;
     bool physical_output_override = false;
     bool hdr_profile_selected = false;
     bool rtx_hdr_source_enabled = false;

@@ -380,6 +380,13 @@ function selectVirtualDisplayLayout(v: unknown) {
                 {{ $t('config.virtual_display_mode_shared') }}
               </n-radio>
             </n-radio-group>
+            <Checkbox
+              v-if="platform === 'windows'"
+              id="virtual_display_fallback_to_physical"
+              v-model="config.virtual_display_fallback_to_physical"
+              locale-prefix="config"
+              default="true"
+            />
             <transition name="fade">
               <div
                 v-if="virtualDisplayMode === 'shared'"

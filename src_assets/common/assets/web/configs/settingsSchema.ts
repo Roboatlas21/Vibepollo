@@ -347,12 +347,16 @@ const integrationPath = (
   ...extra,
 });
 
-const everydayDisplayFields = (): SettingsField[] => [
+const streamingDisplayFields = (): SettingsField[] => [
   select('virtual_display_mode', virtualDisplayOptions, {
     labelKey: 'ui.settings.fields.virtual_display_mode.label',
     descriptionKey: 'ui.settings.fields.virtual_display_mode.description',
     recommended: true,
   }),
+  boolean('virtual_display_fallback_to_physical', { platform: 'windows' }),
+];
+
+const everydayDisplayFields = (): SettingsField[] => [
   select(
     'dd_configuration_option',
     [
@@ -521,12 +525,11 @@ export const settingsCategories: SettingsCategory[] = [
         link: '/settings?category=display',
         linkLabelKey: 'ui.settings.links.displays',
         fields: [
-          everydayDisplayFields()[0],
+          ...streamingDisplayFields(),
           virtualDisplayCustomizationFields()[0],
           ...everydayDisplayFields().filter(
             (field) =>
               ![
-                'virtual_display_mode',
                 'dd_configuration_option',
                 'dd_hdr_request_override',
               ].includes(field.key),
@@ -688,7 +691,7 @@ export const settingsCategories: SettingsCategory[] = [
     groups: [
       {
         id: 'display_virtual',
-        fields: [...everydayDisplayFields(), ...virtualDisplayCustomizationFields()],
+        fields: [...streamingDisplayFields(), ...everydayDisplayFields(), ...virtualDisplayCustomizationFields()],
       },
       {
         id: 'display_remote_monitor',
@@ -1167,6 +1170,7 @@ export const settingsDefaults: Record<string, unknown> = {
   ...extendedDefaults,
   gamepad: 'auto',
   virtual_display_mode: 'per_client',
+  virtual_display_fallback_to_physical: true,
   virtual_display_layout: 'exclusive',
   virtual_display_keep_while_paused: true,
   virtual_display_max_clients: 4,

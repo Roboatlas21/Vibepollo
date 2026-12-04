@@ -570,6 +570,7 @@ namespace config {
 struct video_t {
  enum class virtual_display_mode_e { disabled, per_client };
  virtual_display_mode_e virtual_display_mode = virtual_display_mode_e::disabled;
+ bool virtual_display_fallback_to_physical = true;
  std::string output_name;
  enum class virtual_display_layout_e { extended, exclusive };
  struct dd_t { enum class config_option_e { verify_only, ensure_only_display }; };
@@ -1133,7 +1134,12 @@ int main() {
  assert(!run_with_desktop({capture_failed}, true) && !last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 1);
  using namespace std::chrono_literals;
- assert(rtsp_physical_fallback_t::snapshot_deadline(capture_clock::time_point{8s}) == capture_clock::time_point{4s});
+ capture_clock::time = {};
+ assert(rtsp_physical_fallback_t::restore_deadline(true) == capture_clock::time_point{4s});
+ capture_clock::time += 3s; // Time spent clearing the old restore precedes virtual setup.
+ rtsp_physical_fallback_t after_restore {capture_clock::now() + display_helper_integration::kStreamStartApplyVerificationTimeout};
+ after_restore.physical_capture_ready = true;
+ assert(after_restore.virtual_deadline() == capture_clock::time_point{8s});
  physical_probe_times = {1500ms, 200ms};
  assert(run_with_desktop({capture_failed, ready}, true) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
@@ -1152,6 +1158,31 @@ int main() {
  assert(!run_with_desktop({}) && calls.empty());
  protected_peer = false;
  creation_ok = true; physical_active = true; cache_ok = true;
+ // With fallback disabled a working monitor must not shorten virtual recovery
+ // or satisfy an unavailable virtual target, even after outright creation failure.
+ config::video.virtual_display_fallback_to_physical = false;
+ startup_elapsed = 7s;
+ creation_time = 5600ms;
+ assert(run_with_desktop({ready}) && !last_physical_fallback);
+ assert(last_recovery_deadline == capture_clock::time_point{15s});
+ assert(capture_clock::now() == capture_clock::time_point{12600ms} && !config::physical_pin);
+ startup_elapsed = 0ms;
+ creation_time = 0ms;
+ creation_ok = false;
+ assert(!run({}, true, false, false, true, std::nullopt, true, false, true));
+ assert(!last_physical_fallback && !config::physical_pin && calls.back() == "create");
+ protected_peer = true;
+ assert(!run({}, true, false, false, true, std::nullopt, true, false, true) && calls.empty());
+ protected_peer = false;
+ creation_ok = true;
+ assert(run({ready}, true, false, false, true, std::nullopt, true, false, true));
+ assert(!last_physical_fallback && !config::physical_pin);
+ selected_display_active = true;
+ assert(!run_with_desktop({capture_failed, capture_failed}) && !last_physical_fallback);
+ assert(run_with_desktop({ready}) && calls.size() == 1);
+ assert(run({ready}) && calls.size() == 1); // An explicit physical stream still works.
+ selected_display_active = false;
+ config::video.virtual_display_fallback_to_physical = true;
  creation_time = 4500ms;
  assert(run_with_desktop({ready}) && !last_physical_fallback);
  assert(last_recovery_deadline == capture_clock::time_point{5s});

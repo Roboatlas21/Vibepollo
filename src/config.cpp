@@ -933,6 +933,7 @@ namespace config {
 
     video_t::virtual_display_mode_e::per_client,  // virtual_display_mode
     video_t::virtual_display_layout_e::exclusive,  // virtual_display_layout
+    true,  // virtual_display_fallback_to_physical
     true,  // virtual_display_keep_while_paused
 
     4,  // virtual_display_max_clients
@@ -1968,6 +1969,7 @@ namespace config {
     }
 #endif
     generic_f(vars, "virtual_display_layout", video.virtual_display_layout, virtual_display_layout_from_view);
+    bool_f(vars, "virtual_display_fallback_to_physical", video.virtual_display_fallback_to_physical);
     bool_f(vars, "virtual_display_keep_while_paused", video.virtual_display_keep_while_paused);
     int_between_f(vars, "virtual_display_max_clients", video.virtual_display_max_clients, {1, 8});
     bool_f(vars, "remote_monitor_mute_audio", video.remote_monitor_mute_audio);

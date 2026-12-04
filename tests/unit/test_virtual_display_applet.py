@@ -95,6 +95,9 @@ int main() {
   assert(fallback.find(bundled ? "Vibepollo" : "SudoVDA")!=std::string::npos);
   assert(fallback.find("streaming the existing display")!=std::string::npos);
   assert(proc::display_policy::builtin_virtual_display_fallback(VIRTUAL_DISPLAY_UUID,true,config::video).empty());
+  config::video.virtual_display_fallback_to_physical = false;
+  assert(proc::display_policy::builtin_virtual_display_fallback(VIRTUAL_DISPLAY_UUID,false,config::video).empty());
+  config::video.virtual_display_fallback_to_physical = true;
   assert(proc::display_policy::builtin_virtual_display_fallback("game",false,config::video).empty());
   assert(proc::display_policy::virtual_display_unavailable_warning=="virtual_display_unavailable");
  }

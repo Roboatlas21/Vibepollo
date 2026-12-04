@@ -134,7 +134,10 @@ def admission(preflight=False):
         # New comments differ, so find the actual .before boundary relative to
         # the corresponding production cancellation predicate instead.
         predicate_start = nvhttp.index(startup_predicates[index])
-        before = statement(nvhttp, 'request_audio_hold.before(', predicate_start)
+        preflight_start = nvhttp.rfind('const auto disarm_startup_restore =', 0, predicate_start)
+        assert preflight_start >= 0
+        before = statement(nvhttp, 'request_audio_hold.before(', preflight_start)
+        assert nvhttp.index(before, preflight_start) < predicate_start
         apply_start = nvhttp.index('auto request = display_helper_integration::helpers::build_request_from_session', predicate_start)
         preapply_start = nvhttp.rfind('disarm_startup_restore();', predicate_start, apply_start)
         if preapply_start >= 0:
@@ -868,9 +871,11 @@ def target_entry():
     """
     nvhttp = (args.nvhttp_source or root / 'src/nvhttp.cpp').read_text()
     classification = statement(nvhttp, 'bool is_input_only = config::input.enable_input_only_mode')
-    begin = nvhttp.index('const auto display_startup_deadline =', nvhttp.index(classification))
+    begin = nvhttp.index('const auto disarm_startup_restore =', nvhttp.index(classification))
     end = nvhttp.index('request_audio_hold.attach(launch_session->audio_context_guard);', begin)
     entry = nvhttp[begin:end + len('request_audio_hold.attach(launch_session->audio_context_guard);')]
+    clock_start = nvhttp.index('const auto display_startup_deadline =', end)
+    entry += '\n' + nvhttp[clock_start:nvhttp.index('rtsp_physical_fallback_t physical_fallback', clock_start)]
     prepare = statement(nvhttp, 'prepare_virtual_display_for_session(', end)
     input_match = re.search(r'if \([^)]*is_input_only[^)]*\) \{', nvhttp[nvhttp.index('void prepare_virtual_display_for_session('):])
     input_begin = nvhttp.index('void prepare_virtual_display_for_session(') + input_match.start()
@@ -902,10 +907,11 @@ namespace rtsp_stream {
 struct rtsp_physical_fallback_t {
   Time deadline;
   bool display_apply_pending = false;
-  static Time snapshot_deadline(Time deadline) { return deadline; }
+  static Time restore_deadline(bool) { return fake_now + 2s; }
   Time virtual_deadline() const { return deadline; }
   void remember_desktop(const rtsp_stream::launch_session_t &) {}
 };
+bool capture_shutdown_requested() { return shutting_down; }
 int disabled_requests = 0, creation_mutations = 0, preapply_requests = 0, apply_calls = 0;
 Time entry_deadline {}, apply_deadline {};
 bool entry_input_only = false;
@@ -941,6 +947,8 @@ void prepare_virtual_display_for_session(
   const std::function<void()> &disarm_startup_restore,
   const std::function<bool()> &display_startup_cancelled, Time display_startup_deadline, bool, bool,
   bool, bool, rtsp_physical_fallback_t *) {
+  require(display_startup_deadline == fake_now + display_helper_integration::kStreamStartApplyVerificationTimeout,
+          "the previous session's restore consumed the new session's display setup time");
   entry_deadline = display_startup_deadline;
   auto disable_virtual_display_request = [] { ++disabled_requests; };
 """ + input_guard + r"""
