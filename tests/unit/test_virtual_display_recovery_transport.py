@@ -69,6 +69,10 @@ production_ping_start = extract_function(
     "static bool start_ping_thread_impl(\n    std::function<void()> failCb,",
 )
 production_dispatch_watchdog = extract_function(SOURCE, "bool dispatch_watchdog_fail_cb(")
+production_dispatch_sudovda = extract_function(
+    (ROOT / "src/platform/windows/virtual_display_sudovda.cpp").read_text(),
+    "bool dispatch_watchdog_fail_cb(",
+).replace("dispatch_watchdog_fail_cb", "dispatch_sudovda_watchdog_fail_cb")
 production_start_ping = extract_function(SOURCE, "bool startPingThread(std::function<void()> failCb) {")
 production_open = extract_function(
     SOURCE,
@@ -328,6 +332,8 @@ namespace VDISPLAY_SUNSHINE {
   auto &watchdog_failure_callbacks() { return failure_callbacks; }
   void closeVDisplayDevice();
 ''' + production_dispatch_watchdog + r'''
+  auto &g_watchdog_generation = g_watchdog_instance_generation;
+''' + production_dispatch_sudovda + r'''
 
   struct Lease { std::uint64_t lease_id = 1; };
   struct LeaseTracker { std::vector<Lease> all() const { return lease_owned.load() ? std::vector<Lease>{{}} : std::vector<Lease>{}; } };
@@ -622,6 +628,29 @@ namespace VDISPLAY_SUNSHINE {
     check(failures_handled == 1 && !control_transport_snapshot(), "current-generation failure closes the local transport and invokes its handler");
   }
 
+  void test_watchdog_failure_claim(bool sudovda) {
+    reset_fixture();
+    g_watchdog_stop_requested.store(false);
+    g_watchdog_failure_callback_pending.store(false);
+    const auto dispatch = sudovda ? dispatch_sudovda_watchdog_fail_cb : dispatch_watchdog_fail_cb;
+    int handled = 0;
+    const auto initial_epoch = g_watchdog_feed_recovery_epoch.load();
+    const auto fail = std::make_shared<const std::function<void()>>([&] {
+      ++handled;
+      check(g_watchdog_feed_recovery_epoch.load() == initial_epoch + 2,
+            "recovery claims the failure episode before closing its driver");
+    });
+    check(dispatch(fail, g_watchdog_instance_generation), "failure callback queues before a successful feed");
+    g_watchdog_feed_recovery_epoch.fetch_add(1);
+    failure_callbacks.pending({});
+    check(handled == 0 && !g_watchdog_stop_requested.load(),
+          "successful feed wins against queued recovery");
+    check(dispatch(fail, g_watchdog_instance_generation), "a later failure can queue recovery");
+    failure_callbacks.pending({});
+    check(handled == 1, "recovery claims an unchanged failure episode once");
+    failure_callbacks.pending = {};
+  }
+
   void test_watchdog_ignores_unauthorized_or_stale_failure(bool deny_mutation) {
     reset_fixture();
     replace_control_transport(std::make_unique<Transport>(Transport {1, true, true, 0}));
@@ -837,6 +866,8 @@ namespace VDISPLAY_SUNSHINE {
     test_replacement_failure_retains_existing_feeder();
     test_cancel_after_control_open_does_not_publish_transport();
     test_replacement_watchdog_rejects_superseded_failure();
+    test_watchdog_failure_claim(false);
+    test_watchdog_failure_claim(true);
     test_watchdog_ignores_unauthorized_or_stale_failure(true);
     test_watchdog_ignores_unauthorized_or_stale_failure(false);
     test_unhealthy_recovery_reopens_and_recreates_for_stale_provenance();

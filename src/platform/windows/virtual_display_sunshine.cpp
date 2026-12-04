@@ -473,8 +473,13 @@ namespace VDISPLAY_SUNSHINE {
               if (!borrowed_output_mutation) { clear_pending(); return; }
               std::lock_guard lifecycle_lock(g_watchdog_lifecycle_mutex);
               if (stop_token.stop_requested() || g_watchdog_stop_requested.load(std::memory_order_acquire) ||
-                  generation != g_watchdog_instance_generation ||
-                  recovery_epoch != g_watchdog_feed_recovery_epoch.load(std::memory_order_acquire)) {
+                  generation != g_watchdog_instance_generation) {
+                clear_pending();
+                return;
+              }
+              auto expected_epoch = recovery_epoch;
+              if (!g_watchdog_feed_recovery_epoch.compare_exchange_strong(
+                    expected_epoch, recovery_epoch + 1, std::memory_order_acq_rel)) {
                 clear_pending();
                 return;
               }
