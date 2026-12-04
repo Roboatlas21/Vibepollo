@@ -78,8 +78,9 @@ namespace display_helper_integration {
 
   // Clear any deferred APPLY request (used when sessions end).
   void clear_pending_apply();
+  // Idle game admission has exclusive display ownership. Retire old virtual
+  // setup requests before admitting physical capture, including paused work.
   bool clear_pending_virtual_apply(
-    std::uint32_t session_id,
     const std::function<bool()> &cancelled,
     std::chrono::steady_clock::time_point deadline
   );

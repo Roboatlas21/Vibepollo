@@ -6,6 +6,7 @@
 #include "src/display_device.h"
 #include "src/logging.h"
 #include "src/process.h"
+#include "src/platform/windows/capture_initialization.h"
 #include "src/platform/windows/display_helper_coordinator.h"
 #include "src/platform/windows/misc.h"
 
@@ -663,7 +664,7 @@ namespace VDISPLAY_SUDOVDA {
 
 namespace {
   bool use_sunshine_driver() {
-    return config::video.dd.use_sunshine_virtual_display_driver;
+    return platf::dxgi::capture_initialization_video_settings(config::video).dd.use_sunshine_virtual_display_driver;
   }
 }  // namespace
 

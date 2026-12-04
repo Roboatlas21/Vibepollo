@@ -499,7 +499,7 @@ namespace video {
       // Encoder validation uses synthetic surfaces too: resolving its adapter
       // must remain observational. Real capture owns display recovery.
       display_device::DisplayRecoveryBehaviorGuard skip_recovery(display_device::DisplayRecoveryBehavior::Skip);
-      const bool needs_output_identity = pinned_physical_output || materialize_capture_output ||
+      const bool needs_output_identity = materialize_capture_output ||
                                          (!pending_virtual_display_adapter_hint && !adapter_is_configured);
       const auto automatic_capture_output = [shutdown](
                                               const std::optional<platf::adapter_id_t> &required_adapter = std::nullopt
@@ -532,10 +532,11 @@ namespace video {
         return output_adapter && platf::adapter_luid_equal(*output_adapter.luid, adapter_luid);
       };
 
-      if (pinned_physical_output && mapped_output_is_active) {
-        if (const auto adapter = platf::resolve_output_adapter(mapped_output)) {
+      if (pinned_physical_output) {
+        const auto pinned_name = display_device::active_display_name_for_device_id(*pinned_physical_output);
+        if (const auto adapter = pinned_name ? platf::resolve_output_adapter(*pinned_name) : platf::adapter_resolution_t {}) {
           return probe_target_t {
-            .display_name = mapped_output,
+            .display_name = *pinned_name,
             .required_adapter = adapter_id_from_luid(*adapter.luid),
             .adapter_identity = probe_adapter_identity_t {
               .identity = luid_cache_identity(*adapter.luid),
@@ -5349,7 +5350,11 @@ namespace video {
   }
 #endif
 
-  bool destroy_encode_session_bounded(std::unique_ptr<encode_session_t> &session, std::string_view reason) {
+  bool destroy_encode_session_bounded(
+    std::unique_ptr<encode_session_t> &session,
+    std::string_view reason,
+    const initialization_cancel_t &cancelled = {}
+  ) {
     if (!session) {
       return true;
     }
@@ -5401,8 +5406,8 @@ namespace video {
         std::lock_guard lock {encode_session_teardown_mutex};
         owned_session.reset();
       },
-      5s);
-    if (!completed) {
+      5s, cancelled);
+    if (!completed && (!cancelled || !cancelled())) {
       BOOST_LOG(error) << "Encoder " << reason << " teardown exceeded 5 seconds; abandoning that session"sv;
     }
     return completed;
@@ -7503,7 +7508,9 @@ namespace video {
             return;
           }
 #endif
-          destroy_encode_session_bounded(session, "probe"sv);
+          destroy_encode_session_bounded(
+            session, "probe"sv, shutdown ? initialization_cancel_t {cancelled} : nullptr
+          );
         });
 
         if (shutdown && shutdown->peek()) {

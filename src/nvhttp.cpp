@@ -88,6 +88,7 @@
   #include "platform/windows/display_target_borrow.h"
   #include "platform/windows/display_helper_request_policy.h"
   #include "platform/windows/display_helper_request_helpers.h"
+  #include "platform/windows/capture_initialization.h"
   #include "platform/windows/misc.h"
   #include "platform/windows/virtual_display.h"
   #include "platform/windows/virtual_display_cleanup.h"
@@ -611,6 +612,10 @@ namespace nvhttp {
       remote_display_topology::instance().set_runtime_callbacks({
         .create_or_reclaim = [](const std::string &client_uuid, const std::string &client_label, const remote_display_topology::mode_t &mode) {
           if (!VDISPLAY::ensure_driver_is_ready()) return false;
+          if (proc::vDisplayDriverStatus.load(std::memory_order_acquire) == VDISPLAY::DRIVER_STATUS::WATCHDOG_FAILED) {
+            proc::initVDisplayDriver();
+            if (proc::vDisplayDriverStatus.load(std::memory_order_acquire) != VDISPLAY::DRIVER_STATUS::OK) return false;
+          }
           const auto stable_uuid = VDISPLAY::virtualDisplayUuidFromStableId(client_uuid);
           GUID guid {};
           std::memcpy(&guid, stable_uuid.b8, sizeof(guid));
@@ -1652,6 +1657,59 @@ namespace nvhttp {
       return capture_config;
     }
 
+    std::atomic_flag capture_display_query_active {};
+
+    template<class Query>
+    auto query_capture_display(Query query, std::stop_token stop) -> std::invoke_result_t<Query, std::stop_token> {
+      using result_t = std::invoke_result_t<Query, std::stop_token>;
+      if (!stop.stop_possible()) {
+        return query(stop);
+      }
+      if (stop.stop_requested() || capture_display_query_active.test_and_set(std::memory_order_acquire)) {
+        return {};
+      }
+      auto release_gate = util::fail_guard([] { capture_display_query_active.clear(std::memory_order_release); });
+      std::packaged_task<result_t()> task([
+        query = std::move(query), stop, video_settings = config::video, log_level = config::sunshine.min_log_level
+      ] {
+        auto release = util::fail_guard([] { capture_display_query_active.clear(std::memory_order_release); });
+        const platf::dxgi::capture_probe_settings_t settings {video_settings, log_level};
+        const auto previous = std::exchange(platf::dxgi::capture_probe_settings, &settings);
+        auto restore_settings = util::fail_guard([previous] { platf::dxgi::capture_probe_settings = previous; });
+        return stop.stop_requested() ? result_t {} : query(stop);
+      });
+      auto result = task.get_future();
+      std::thread worker;
+      try {
+        worker = std::thread(std::move(task));
+      } catch (const std::system_error &) {
+        return {};
+      }
+      release_gate.disable();
+      while (!stop.stop_requested()) {
+        if (result.wait_for(std::chrono::milliseconds(25)) == std::future_status::ready) {
+          worker.join();
+          try {
+            return stop.stop_requested() ? result_t {} : result.get();
+          } catch (...) {
+            return {};
+          }
+        }
+      }
+      worker.detach();
+      return {};
+    }
+
+    auto probe_physical_topology(std::stop_token stop) {
+      return query_capture_display([](std::stop_token) { return display_helper_integration::capture_physical_topology(); }, stop);
+    }
+
+    auto probe_active_display_name(std::string device_id, std::stop_token stop) {
+      return query_capture_display([device_id = std::move(device_id)](std::stop_token) {
+        return display_device::active_display_name_for_device_id(device_id);
+      }, stop);
+    }
+
     std::optional<std::string> probe_physical_capture_output(
       video::config_t capture_config,
       const std::vector<std::vector<std::string>> &topology,
@@ -1659,39 +1717,47 @@ namespace nvhttp {
       std::optional<std::stop_token> backend_probe = std::nullopt,
       const bool validate_encoder = false
     ) {
-      std::vector<std::pair<std::string, std::string>> outputs;
-      for (const auto &group : topology) {
-        for (const auto &id : group) {
-          if (VDISPLAY::is_virtual_display_output(id) || VDISPLAY::is_sunshine_virtual_display_output(id)) {
-            continue;
-          }
-          if (auto name = display_device::active_display_name_for_device_id(id)) {
-            outputs.emplace_back(id, std::move(*name));
+      const auto stop = backend_probe.value_or(std::stop_token {});
+      using outputs_t = std::vector<std::pair<std::string, std::string>>;
+      auto outputs = query_capture_display([topology](std::stop_token query_stop) -> std::optional<outputs_t> {
+        outputs_t candidates;
+        for (const auto &group : topology) {
+          for (const auto &id : group) {
+            if (query_stop.stop_requested()) return std::nullopt;
+            if (VDISPLAY::is_virtual_display_output(id) || VDISPLAY::is_sunshine_virtual_display_output(id)) {
+              continue;
+            }
+            if (query_stop.stop_requested()) return std::nullopt;
+            if (auto name = display_device::active_display_name_for_device_id(id)) {
+              candidates.emplace_back(id, std::move(*name));
+            }
           }
         }
-      }
-      const auto preferred_output = std::find_if(outputs.begin(), outputs.end(), [&](const auto &output) {
+        return candidates;
+      }, stop);
+      if (!outputs) return std::nullopt;
+      const auto preferred_output = std::find_if(outputs->begin(), outputs->end(), [&](const auto &output) {
         return boost::iequals(output.first, preferred) || boost::iequals(output.second, preferred);
       });
-      if (preferred_output != outputs.end()) {
-        std::iter_swap(outputs.begin(), preferred_output);
+      if (preferred_output != outputs->end()) {
+        std::iter_swap(outputs->begin(), preferred_output);
       }
       capture_config.capture_source = video::capture_source_e::exact_output;
-      for (const auto &[id, name] : outputs) {
-        if (backend_probe && backend_probe->stop_requested()) {
+      for (const auto &[id, name] : *outputs) {
+        if (stop.stop_requested()) {
           break;
         }
         std::optional<platf::adapter_id_t> required_adapter;
         if (validate_encoder) {
-          const auto output_adapter = platf::resolve_output_adapter(name);
-          if (!output_adapter) {
-            continue;
-          }
-          required_adapter = platf::adapter_id_t {
-            .high_part = output_adapter.luid->HighPart,
-            .low_part = output_adapter.luid->LowPart,
-          };
-          if (video::probe_encoders(backend_probe.value_or(std::stop_token {}), required_adapter)) {
+          required_adapter = query_capture_display([name](std::stop_token) -> std::optional<platf::adapter_id_t> {
+            const auto output_adapter = platf::resolve_output_adapter(name);
+            if (!output_adapter) return std::nullopt;
+            return platf::adapter_id_t {
+              .high_part = output_adapter.luid->HighPart,
+              .low_part = output_adapter.luid->LowPart,
+            };
+          }, stop);
+          if (!required_adapter || video::probe_encoders(stop, required_adapter)) {
             continue;
           }
         }
@@ -1699,7 +1765,7 @@ namespace nvhttp {
         std::optional<platf::adapter_id_t> capture_adapter;
         const bool ready = video::probe_capture(capture_config, backend_probe, true, &capture_adapter) == video::capture_probe_result_e::ready &&
                            (!required_adapter || capture_adapter == required_adapter) &&
-                           display_device::active_display_name_for_device_id(id) == name;
+                           probe_active_display_name(id, stop) == name;
         if (ready) {
           return id;
         }
@@ -1721,6 +1787,33 @@ namespace nvhttp {
       }
     };
 
+    void snapshot_rtsp_physical_baseline(
+      rtsp_capture_startup_t &startup,
+      const rtsp_stream::launch_session_t &session
+    ) {
+      // Classifying physical outputs can enumerate inactive devices. Preserve
+      // the desktop before that query can activate a connected dummy plug.
+      const auto deadline = startup.started + kVirtualDisplayFallbackBudget;
+      if (capture_shutdown_requested() || capture_clock::now() >= deadline) {
+        return;
+      }
+      startup.snapshot_attempted = display_helper_integration::snapshot_current_display_state(
+        capture_shutdown_requested, deadline, true
+      );
+      if (!startup.snapshot_attempted) {
+        BOOST_LOG(warning) << "Display helper snapshot before capture preflight was not accepted.";
+        return;
+      }
+      capture_deadline_stop_t probe_stop(deadline);
+      const auto stop = probe_stop.token();
+      if (auto topology = probe_physical_topology(stop)) {
+        startup.physical_topology = std::move(*topology);
+        startup.physical_output = probe_physical_capture_output(
+          session_capture_probe_config(session), startup.physical_topology, config::video.output_name, stop
+        );
+      }
+    }
+
     rtsp_capture_startup_t begin_rtsp_capture_startup(
       const rtsp_stream::launch_session_t &session,
       const bool may_change_display,
@@ -1741,27 +1834,7 @@ namespace nvhttp {
           !make_rtsp_framegen_policy(session, false).requires_virtual_display) {
         return startup;
       }
-      // Classifying physical outputs can enumerate inactive devices. Preserve
-      // the desktop before that query can activate a connected dummy plug.
-      const auto deadline = started + kVirtualDisplayFallbackBudget;
-      startup.snapshot_attempted = display_helper_integration::snapshot_current_display_state(
-        capture_shutdown_requested, deadline, true
-      );
-      if (!startup.snapshot_attempted) {
-        BOOST_LOG(warning) << "Display helper snapshot before capture preflight was not accepted.";
-        return startup;
-      }
-      if (!capture_shutdown_requested() && capture_clock::now() < deadline) {
-        auto topology = display_helper_integration::capture_physical_topology();
-        if (!topology) {
-          return startup;
-        }
-        startup.physical_topology = std::move(*topology);
-        capture_deadline_stop_t probe_stop(deadline);
-        startup.physical_output = probe_physical_capture_output(
-          session_capture_probe_config(session), startup.physical_topology, config::video.output_name, probe_stop.token()
-        );
-      }
+      snapshot_rtsp_physical_baseline(startup, session);
       return startup;
     }
 
@@ -2248,7 +2321,7 @@ namespace nvhttp {
             // stream creation path removes that probe before it creates the session
             // display, so never carry any existing virtual identity into the stream
             // baseline. The request helper adds exactly the new session display.
-            auto topology_snapshot = display_helper_integration::capture_physical_topology();
+            auto topology_snapshot = probe_physical_topology(stop_token);
             if (topology_snapshot) {
               launch_session->virtual_display_topology_snapshot = *topology_snapshot;
             } else {
@@ -2466,7 +2539,9 @@ namespace nvhttp {
 
         // A normal capture probe can succeed on the physical desktop while the
         // session's virtual display is still missing from the Windows topology.
-        const auto output = display_device::active_display_name_for_device_id(session->virtual_display_device_id);
+        const auto stop = backend_probe.value_or(std::stop_token {});
+        const auto output = probe_active_display_name(session->virtual_display_device_id, stop);
+        if (stop.stop_requested()) return source_not_ready;
         if (!output) {
           return display_unavailable;
         }
@@ -2474,7 +2549,9 @@ namespace nvhttp {
         virtual_capture_config.capture_source = video::capture_source_e::exact_output;
         virtual_capture_config.capture_output = *output;
         const auto result = video::probe_capture(virtual_capture_config, backend_probe);
-        if (display_device::active_display_name_for_device_id(session->virtual_display_device_id) != output) {
+        const auto current_output = probe_active_display_name(session->virtual_display_device_id, stop);
+        if (stop.stop_requested()) return source_not_ready;
+        if (current_output != output) {
           // Windows can withdraw or rename the output while an open reports success.
           return display_unavailable;
         }
@@ -2518,8 +2595,9 @@ namespace nvhttp {
         }
         const auto deadline = *physical_fallback_deadline;
         capture_deadline_stop_t probe_stop(deadline);
+        const auto stop = probe_stop.token();
         const auto cancelled = [&] {
-          return capture_shutdown_requested() || capture_clock::now() >= deadline || probe_stop.token().stop_requested();
+          return capture_shutdown_requested() || capture_clock::now() >= deadline || stop.stop_requested();
         };
         clear_adapter_hint();
         if (startup->virtual_apply_attempted && (protected_peers || !startup->physical_output)) {
@@ -2527,12 +2605,13 @@ namespace nvhttp {
           // finish the previous virtual APPLY after we admit physical capture.
           return false;
         }
-        if (!display_helper_integration::clear_pending_virtual_apply(session->id, cancelled, deadline) || cancelled()) {
+        if (!display_helper_integration::clear_pending_virtual_apply(cancelled, deadline) || cancelled()) {
           return false;
         }
         if (!protected_peers && startup->physical_output &&
             (startup->virtual_apply_attempted ||
-             !display_device::active_display_name_for_device_id(*startup->physical_output))) {
+             !probe_active_display_name(*startup->physical_output, stop))) {
+          if (cancelled()) return false;
           // A verified replacement APPLY supersedes the earlier virtual
           // transaction once the helper's active mutation has settled.
           fallback_changed_topology = true;
@@ -2543,13 +2622,13 @@ namespace nvhttp {
           }
           startup->virtual_apply_attempted = false;
         }
-        const auto topology = display_helper_integration::capture_physical_topology();
+        const auto topology = probe_physical_topology(stop);
         if (!topology || cancelled()) {
           return false;
         }
         recheck_virtual_encoder = true;
         const auto preferred = startup->physical_output.value_or(config::video.output_name);
-        auto output = probe_physical_capture_output(capture_config, *topology, preferred, probe_stop.token(), true);
+        auto output = probe_physical_capture_output(capture_config, *topology, preferred, stop, true);
         if (!output || cancelled()) {
           return false;
         }
@@ -2637,6 +2716,10 @@ namespace nvhttp {
       }
 
       auto recover_virtual = [&] {
+        if (can_fall_back && !startup->physical_output && !startup->snapshot_attempted &&
+            !startup->virtual_apply_attempted && !fallback_changed_topology) {
+          snapshot_rtsp_physical_baseline(*startup, *session);
+        }
         const auto deadline = startup ? startup->deadline() :
           capture_clock::now() + display_helper_integration::kStreamStartApplyVerificationTimeout;
         if (capture_shutdown_requested() || capture_clock::now() >= deadline) {

@@ -320,7 +320,8 @@ namespace {
     const std::function<bool()> &cancellation_predicate = {},
     std::chrono::steady_clock::time_point operation_deadline =
       std::chrono::steady_clock::time_point::max(),
-    bool shutdown_class_caller = false);
+    bool shutdown_class_caller = false,
+    bool require_v2_engine = false);
   const char *virtual_layout_to_string(const display_helper_integration::VirtualDisplayArrangement layout);
 
   bool helper_process_running(
@@ -1574,7 +1575,8 @@ namespace {
     bool force_enable,
     const std::function<bool()> &cancellation_predicate,
     const std::chrono::steady_clock::time_point operation_deadline,
-    const bool shutdown_class_caller) {
+    const bool shutdown_class_caller,
+    const bool require_v2_engine) {
     if (!force_enable && !dd_feature_enabled()) {
       return false;
     }
@@ -1593,6 +1595,11 @@ namespace {
       return false;
     }
     const bool legacy_engine = use_legacy_helper_engine();
+    if (require_v2_engine && legacy_engine) {
+      // A legacy instance cannot acknowledge a saved snapshot. Matching and
+      // starting a helper below are both constrained to the requested engine.
+      return false;
+    }
     // Already started? Verify liveness to avoid stale or wedged state
     if (HANDLE h = helper_proc().get_process_handle(); h != nullptr) {
       BOOST_LOG(debug) << "Display helper: checking existing process handle...";
@@ -3013,7 +3020,9 @@ namespace display_helper_integration {
           false,
           false,
           cancellation_predicate,
-          operation_deadline)) {
+          operation_deadline,
+          false,
+          require_saved_snapshot)) {
       BOOST_LOG(info) << "Display helper unavailable; cannot snapshot current display state.";
       return false;
     }
@@ -3225,7 +3234,6 @@ namespace display_helper_integration {
   }
 
   bool clear_pending_virtual_apply(
-    std::uint32_t session_id,
     const std::function<bool()> &cancelled,
     std::chrono::steady_clock::time_point deadline
   ) {
@@ -3235,7 +3243,7 @@ namespace display_helper_integration {
     }
     std::lock_guard state_lock(pending_apply_mutex());
     auto &pending = pending_apply_state();
-    if (pending && pending->has_session && pending->session_id == session_id &&
+    if (pending && pending->has_session &&
         (pending->session_snapshot.virtual_display ||
          pending->request.session_overrides.virtual_display_override.value_or(false))) {
       pending.reset();
@@ -3555,7 +3563,11 @@ namespace display_helper_integration {
     request.configuration->m_device_id = device_id;
     request.configuration->m_device_prep = display_device::SingleDisplayConfiguration::DevicePreparation::EnsureActive;
     request.topology.topology = topology;
-    return apply(request, nullptr, cancelled, ApplyRetryPolicy::StreamStart, deadline);
+    if (!apply(request, nullptr, cancelled, ApplyRetryPolicy::StreamStart, deadline)) {
+      return false;
+    }
+    note_successful_apply();
+    return true;
   }
 
   // The display library's null HDR state conflates unsupported and failed
