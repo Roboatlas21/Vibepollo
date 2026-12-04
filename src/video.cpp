@@ -7270,7 +7270,11 @@ namespace video {
       return {};
     }
     auto release_on_error = util::fail_guard([&initialization_active] { initialization_active.clear(std::memory_order_release); });
-    auto handoff = std::make_shared<amf::lifecycle::worker_handoff_t<std::unique_ptr<encode_session_t>>>();
+    using handed_off_session_t = std::unique_ptr<encode_session_t, decltype([](encode_session_t *session) {
+      std::lock_guard lock {encode_session_teardown_mutex};
+      delete session;
+    })>;
+    auto handoff = std::make_shared<amf::lifecycle::worker_handoff_t<handed_off_session_t>>();
     std::stop_source abandon;
     const auto avcodec_settings = snapshot_avcodec_settings(encoder, capture_config);
     const auto nvenc_settings = config::video.nv;
@@ -7297,7 +7301,9 @@ namespace video {
         } catch (...) {
           BOOST_LOG(warning) << "Video probe encoder initialization failed.";
         }
-        handoff->publish(std::move(session));
+        // A rejected candidate is destroyed by the producing thread. Keep
+        // that teardown serialized with ordinary capture and probe cleanup.
+        handoff->publish(handed_off_session_t {session.release()});
       });
     } catch (const std::system_error &) {
       return {};
@@ -7310,7 +7316,7 @@ namespace video {
       return {};
     }
     worker.join();
-    return std::move(*result);
+    return std::unique_ptr<encode_session_t> {result->release()};
   }
 #endif
 

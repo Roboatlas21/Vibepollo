@@ -1590,6 +1590,7 @@ namespace nvhttp {
 
     using capture_clock = std::chrono::steady_clock;
     constexpr auto kVirtualDisplayFallbackBudget = std::chrono::seconds(5);
+    constexpr auto kPhysicalCaptureProbeBudget = std::chrono::seconds(1);
 
     bool capture_shutdown_requested() {
       const auto shutdown = mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr;
@@ -2506,7 +2507,7 @@ namespace nvhttp {
           return false;
         }
         physical_attempted = true;
-        const auto deadline = capture_clock::now() + std::chrono::seconds(1);
+        const auto deadline = capture_clock::now() + kPhysicalCaptureProbeBudget;
         capture_deadline_stop_t probe_stop(deadline);
         const auto cancelled = [&] {
           return capture_shutdown_requested() || capture_clock::now() >= deadline || probe_stop.token().stop_requested();
@@ -2594,7 +2595,11 @@ namespace nvhttp {
         if (!startup) {
           return probe_session_capture();
         }
-        capture_deadline_stop_t probe_stop(startup->deadline());
+        // Display preparation may use its entire budget without changing a
+        // physical target. Allow a short, cancellable check of that target.
+        const auto deadline = session->virtual_display ? startup->deadline() :
+          capture_clock::now() + kPhysicalCaptureProbeBudget;
+        capture_deadline_stop_t probe_stop(deadline);
         if (session->virtual_display && std::exchange(recheck_virtual_encoder, false) &&
             !video::has_successful_encoder_probe() && video::probe_encoders(probe_stop.token())) {
           return encoder_unavailable;
@@ -6511,9 +6516,14 @@ namespace nvhttp {
         if (virtual_display_fallback_message.empty()) {
           virtual_display_fallback_message = "The virtual display is unavailable; streaming the existing physical display instead.";
         }
-      } else if (launch_session->capture_display_recovery && launch_session->virtual_display) {
-        encoder_probe_failed = !video::has_successful_encoder_probe();
-        virtual_display_fallback_message.clear();
+      } else {
+        const auto recovered_virtual_display = launch_session->capture_display_recovery && launch_session->virtual_display;
+        if (encoder_probe_failed || recovered_virtual_display) {
+          encoder_probe_failed = !video::has_successful_encoder_probe();
+        }
+        if (recovered_virtual_display) {
+          virtual_display_fallback_message.clear();
+        }
       }
 #endif
       if (encoder_probe_failed && !is_input_only) {
@@ -7427,9 +7437,14 @@ namespace nvhttp {
         if (virtual_display_fallback_message.empty()) {
           virtual_display_fallback_message = "The virtual display is unavailable; streaming the existing physical display instead.";
         }
-      } else if (launch_session->capture_display_recovery && launch_session->virtual_display) {
-        encoder_probe_failed = !video::has_successful_encoder_probe();
-        virtual_display_fallback_message.clear();
+      } else {
+        const auto recovered_virtual_display = launch_session->capture_display_recovery && launch_session->virtual_display;
+        if (encoder_probe_failed || recovered_virtual_display) {
+          encoder_probe_failed = !video::has_successful_encoder_probe();
+        }
+        if (recovered_virtual_display) {
+          virtual_display_fallback_message.clear();
+        }
       }
 #endif
       if (encoder_probe_failed && !launch_session->input_only) {

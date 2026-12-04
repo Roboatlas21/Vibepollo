@@ -2194,8 +2194,9 @@ namespace platf::display_helper_client {
         return *result;
       }
     }
-    // Budget exhaustion is the normal way to reach this point, so it must not
-    // suppress retiring the pipe; only a genuine supersession leaves it usable.
+    // The stage budget may end before the caller's deadline. Retire the pipe
+    // within any remaining time. Tagged replies stay isolated by request ID
+    // if there is no time left to acquire the retirement locks.
     const bool superseded = (cancellation_predicate && cancellation_predicate()) ||
                             !session_is_current(session) ||
                             apply_wait_generation().load(std::memory_order_acquire) != wait_generation;
@@ -2203,7 +2204,10 @@ namespace platf::display_helper_client {
       drop_connection_if_current_within(
         session,
         "missing bounded SNAPSHOT_CURRENT result",
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(kStaleConnectionRetireTimeoutMs)
+        std::min(
+          operation_deadline,
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(kStaleConnectionRetireTimeoutMs)
+        )
       );
     }
     return false;

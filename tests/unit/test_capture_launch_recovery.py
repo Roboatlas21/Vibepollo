@@ -84,7 +84,17 @@ auto display(int, const std::string &output, const video::config_t &) {
 }
 }
 namespace video {
-std::mutex encoder_probe_mutex;
+struct probe_mutex_t {
+ std::mutex mutex;
+ std::promise<void> *first_contended_attempt = nullptr;
+ void lock() { mutex.lock(); }
+ void unlock() { mutex.unlock(); }
+ bool try_lock() {
+  const bool acquired = mutex.try_lock();
+  if (!acquired && first_contended_attempt) std::exchange(first_contended_attempt, nullptr)->set_value();
+  return acquired;
+ }
+} encoder_probe_mutex;
 struct formats_t { int dev_type = 1; } formats;
 struct encoder_t { formats_t *platform_formats = &formats; } encoder;
 encoder_t *chosen_encoder = &encoder;
@@ -140,14 +150,17 @@ int main() {
     released.wait();
   });
   acquired.wait();
+  std::promise<void> first_contended_attempt;
+  auto contended = first_contended_attempt.get_future();
+  video::encoder_probe_mutex.first_contended_attempt = &first_contended_attempt;
   std::stop_source contested;
   auto capture = std::async(std::launch::async, [&] { return video::probe_capture(exact, contested.get_token(), false); });
-  const auto while_contended = capture.wait_for(std::chrono::milliseconds(50));
+  const auto while_contended = contended.wait_for(std::chrono::seconds(1));
   contested.request_stop();
   const auto promptly = capture.wait_for(std::chrono::seconds(1));
   release_lock.set_value();
   competing_probe.join();
-  assert(while_contended == std::future_status::timeout);
+  assert(while_contended == std::future_status::ready);
   assert(promptly == std::future_status::ready && capture.get() == source_not_ready);
   const auto enumerations = video::enumerations;
   platf::capture_opens = false;
@@ -272,9 +285,20 @@ thread_local const int *capture_probe_hevc_mode = nullptr;
 int hevc_mode_for_capture() { return capture_probe_hevc_mode ? *capture_probe_hevc_mode : 7; }
 std::promise<void> entered, release_vendor, destroyed;
 auto released = release_vendor.get_future();
+thread_local bool teardown_locked = false;
+struct teardown_mutex_t {
+ std::mutex mutex;
+ void lock() { mutex.lock(); teardown_locked = true; }
+ void unlock() { teardown_locked = false; mutex.unlock(); }
+} encode_session_teardown_mutex;
 struct encode_session_t {
  bool tracked = true;
- ~encode_session_t() { if (tracked) destroyed.set_value(); }
+ ~encode_session_t() {
+  if (tracked) {
+   assert(teardown_locked);
+   destroyed.set_value();
+  }
+ }
 };
 std::unique_ptr<platf::encode_device_t> make_encode_device(platf::display_t &, const encoder_t &, const video::config_t &) {
  assert(capture_probe_hevc_mode && *capture_probe_hevc_mode == 7);
@@ -491,6 +515,7 @@ std::optional<std::string> first_probed_output;
 capture_probe_result_e probe_capture(const config_t &config, std::optional<std::stop_token> backend_probe = std::nullopt,
                                      bool wait_for_backend_ready = true) {
  assert(config.framerate == 60 && config.framerateX100 == 6000);
+ if (backend_probe && backend_probe->stop_requested()) return capture_probe_result_e::source_not_ready;
  if (config.capture_output == "physical-out") {
   assert(backend_probe && wait_for_backend_ready && config.capture_source == capture_source_e::exact_output && ::config::output == "physical-id");
   calls.push_back("physical capture");
@@ -748,10 +773,10 @@ int main() {
  assert(!private_startup.physical_output && private_startup.deadline() == TestClock::now() + 8s);
 
  auto run_rtsp = [&](rtsp_capture_startup_t &startup, std::vector<video::capture_probe_result_e> results,
-                     std::string virtual_id = {}) {
+                     std::string virtual_id = {}, bool use_virtual_display = true) {
   calls.clear(); video::results = std::move(results);
   auto session = std::make_shared<rtsp_stream::launch_session_t>();
-  session->virtual_display = true;
+  session->virtual_display = use_virtual_display;
   session->virtual_display_device_id = std::move(virtual_id);
   session->virtual_display_guid_bytes[0] = 1;
   std::optional<std::string> output = "virtual"; config::output = output;
@@ -840,6 +865,10 @@ int main() {
  rtsp_capture_startup_t expired_headless {TestClock::now() - 8s, {}, std::nullopt, {}};
  assert(!run_rtsp(expired_headless, {}).first);
  assert(std::count(calls.begin(), calls.end(), "create") == 0);
+ rtsp_capture_startup_t expired_physical {TestClock::now() - 8s, {}, std::nullopt, {}};
+ assert(run_rtsp(expired_physical, {ready}, {}, false).first);
+ assert(std::count(calls.begin(), calls.end(), "capture") == 1);
+ assert(std::count(calls.begin(), calls.end(), "create") == 0);
  rtsp_capture_startup_t no_output {TestClock::now(), {}, std::nullopt, {}};
  assert(!run_rtsp(no_output, {display_unavailable}).first);
  assert(scheduled_monitors == 0);
@@ -917,7 +946,9 @@ call_marker = '      if (!launch_session->input_only &&\n          !recover_fail
 resume_argument = http_source.index('revert_display_configuration, &retained_resume_recovery_rearm, true, &capture_startup')
 resume_start = http_source.rfind(call_marker, 0, resume_argument)
 assert resume_start >= 0
-resume_statement = function(http_source[resume_start:], call_marker)
+launch_start = http_source.index(call_marker)
+launch_statement = http_source[launch_start:http_source.index('#endif', launch_start)]
+resume_statement = http_source[resume_start:http_source.index('#endif', resume_start)]
 base_source = (root / 'src/platform/windows/display_base.cpp').read_text()
 classification_start = base_source.index('      if (enumeration_failed) {')
 classification_end = base_source.index('      BOOST_LOG(error) << "Failed to locate an output device"', classification_start)
@@ -925,10 +956,18 @@ classification_body = base_source[classification_start:classification_end]
 
 call_sites = common + r'''
 namespace audio { struct display_change_hold_t {}; }
-namespace rtsp_stream { struct launch_session_t { bool input_only=false, normal_vdd_capacity_rejected=false; }; }
+namespace rtsp_stream {
+struct launch_session_t {
+ bool input_only = false, normal_vdd_capacity_rejected = false;
+ bool capture_display_recovery = false, virtual_display = false;
+ std::optional<std::string> physical_fallback_output;
+};
+}
 namespace dispatch { bool include_request_identity_log_fields(int) { return false; } }
+namespace video { bool encoder_cache_ok = false; bool has_successful_encoder_probe() { return encoder_cache_ok; } }
 struct Tree {
  int status = 0, gamesession = 1, resume = 1;
+ bool encoder_probe_failed = false;
  std::string message;
  void put(const char *name, int value) {
   if (std::string_view(name) == "root.<xmlattr>.status_code") status = value;
@@ -936,7 +975,10 @@ struct Tree {
   else if (std::string_view(name) == "root.resume") resume = value;
   else assert(false);
  }
- void put(const char *, const char *value) { message = value; }
+ void put(const char *name, const char *value) {
+  assert(std::string_view(name) == "root.<xmlattr>.status_message");
+  message = value;
+ }
 };
 int probes=0; bool may_change_seen=true, recovery_succeeded=true;
 bool recover_failed_capture_for_session(const std::shared_ptr<rtsp_stream::launch_session_t> &, audio::display_change_hold_t &, std::optional<std::string> &, std::optional<unsigned> &, bool may_change, bool, bool &, int *, bool, int *, const std::function<void()> &) { ++probes;may_change_seen=may_change;return recovery_succeeded; }
@@ -946,7 +988,10 @@ void launch_call(bool input, Tree &tree) {
  std::optional<std::string> pending_output_override;std::optional<unsigned> pending_adapter_hint;
  bool revert_display_configuration=false;int trace_id=0,capture_startup=0;
  const auto disarm_startup_restore = [] {};
-''' + function(http_source, call_marker) + r'''
+ bool encoder_probe_failed = true;
+ std::string virtual_display_fallback_message;
+''' + launch_statement + r'''
+ tree.encoder_probe_failed = encoder_probe_failed;
 }
 void resume_call(bool input, bool joining_existing_game_output, Tree &tree) {
  auto launch_session=std::make_shared<rtsp_stream::launch_session_t>();launch_session->input_only=input;
@@ -954,7 +999,10 @@ void resume_call(bool input, bool joining_existing_game_output, Tree &tree) {
  std::optional<std::string> pending_output_override;std::optional<unsigned> pending_adapter_hint;
  const auto disarm_startup_restore = [] {};
  bool revert_display_configuration=false;int trace_id=0,retained_resume_recovery_rearm=0,capture_startup=0;
+ bool encoder_probe_failed = true;
+ std::string virtual_display_fallback_message;
 ''' + resume_statement + r'''
+ tree.encoder_probe_failed = encoder_probe_failed;
 }
 int main() {
  Tree launch, resume;
@@ -962,6 +1010,11 @@ int main() {
  launch_call(false,launch);assert(probes==1 && may_change_seen);
  resume_call(false,true,resume);assert(probes==2 && !may_change_seen);
  resume_call(false,false,resume);assert(probes==3 && may_change_seen);
+ assert(launch.encoder_probe_failed && resume.encoder_probe_failed);
+ video::encoder_cache_ok = true;
+ launch_call(false,launch);
+ resume_call(false,false,resume);
+ assert(!launch.encoder_probe_failed && !resume.encoder_probe_failed);
  recovery_succeeded = false;
  launch_call(false,launch);
  resume_call(false,false,resume);
