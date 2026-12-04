@@ -484,8 +484,20 @@ recovery = common + r'''
 #include "src/framegen_policy.h"
 #include "src/platform/windows/virtual_display_policy.h"
 struct GUID { unsigned char bytes[16]; };
+int StringFromGUID2(GUID guid, wchar_t *text, int length) {
+ assert(guid.bytes[0] == 7 && length == 39);
+ const wchar_t canonical[] = L"{00000007-0000-0000-0000-000000000000}";
+ std::copy(std::begin(canonical), std::end(canonical), text);
+ return length;
+}
 namespace VDISPLAY {
 void cancel_virtual_display_recovery_monitor(GUID) {}
+std::optional<std::string> late_device;
+std::optional<std::string> resolveActiveVirtualDisplayDeviceIdForStableId(
+ const std::string &stable_id, const std::string &preferred, const std::string &client, bool allow_any) {
+ assert(stable_id == "00000007-0000-0000-0000-000000000000" && preferred.empty() && client.empty() && !allow_any);
+ return late_device;
+}
 bool is_virtual_display_selection(const std::string &s) { return s == "virtual-selection"; }
 std::optional<bool> is_any_managed_virtual_display_output(const std::string &id) {
  if (id == "unknown") return std::nullopt;
@@ -612,8 +624,10 @@ struct remote_display_topology {
 };
 std::vector<std::string> calls;
 bool creation_ok = true, apply_ok = true, cache_ok = true, encoder_ok = true;
+bool pending_virtual_guid = false, delay_recovery_device = false;
 void apply_rtsp_framegen_refresh_policy(rtsp_stream::launch_session_t &, bool, bool) {}
 namespace platf {
+std::string to_utf8(const std::wstring &text) { return {text.begin(), text.end()}; }
 struct fake_luid { int HighPart; unsigned LowPart; };
 struct fake_adapter {
  std::optional<fake_luid> luid;
@@ -659,6 +673,7 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<platf
  auto result = results.front(); results.erase(results.begin()); return result;
 }
 bool clear_pending_virtual_display_adapter_hint(unsigned) { calls.push_back("clear_hint"); return true; }
+bool mark_pending_virtual_display_adapter_hint_ready_for_verification(unsigned hint) { assert(hint == 7); return true; }
 bool has_successful_encoder_probe() { return cache_ok; }
 int probe_encoders() { calls.push_back("encoder"); return !encoder_ok; }
 int probe_startup_encoder(std::stop_token stop, std::optional<platf::adapter_id_t> adapter = std::nullopt) {
@@ -762,7 +777,15 @@ void prepare_virtual_display_for_session(
  capture_clock::time += creation_time;
  s->normal_vdd_identity_token = reserve_normal_identity ? 7 : 0;
  s->virtual_display_failed = !creation_ok || capture_clock::now() >= last_recovery_deadline;
- if (!s->virtual_display_failed) { s->virtual_display_device_id = "virtual"; output = "virtual"; config::output = "virtual"; }
+ if (!s->virtual_display_failed) {
+  if (delay_recovery_device) {
+   s->virtual_display_guid_bytes[0] = 7;
+   s->virtual_display_device_id.clear();
+  } else {
+   s->virtual_display_device_id = "virtual";
+   output = config::output = "virtual";
+  }
+ }
 }
 namespace util {
 template<class F> struct guard_t { F callback; ~guard_t() { callback(); } };
@@ -787,6 +810,7 @@ int main() {
   if (virtual_id) {
    session->virtual_display = true;
    session->virtual_display_device_id = *virtual_id;
+   if (pending_virtual_guid) session->virtual_display_guid_bytes[0] = 7;
    session->display_config_preapplied = false;
    output = *virtual_id;
    config::output = output;
@@ -855,6 +879,18 @@ int main() {
  assert(video::first_probed_output == "virtual" && std::count(calls.begin(), calls.end(), "create") == 1);
  assert(run_virtual({ready}, "")); // An unpublished identity must also go through recovery.
  assert(video::first_probed_output == "virtual" && std::count(calls.begin(), calls.end(), "create") == 1);
+ selected_display_active = pending_virtual_guid = true;
+ VDISPLAY::late_device = "selected-virtual";
+ assert(run_virtual({ready}, ""));
+ assert(video::first_probed_output == "selected-display" && config::output == "selected-virtual" && calls.size() == 1);
+ selected_display_active = pending_virtual_guid = false;
+ delay_recovery_device = true;
+ VDISPLAY::late_device = "virtual";
+ assert(run_virtual({ready}, ""));
+ assert(video::first_probed_output == "virtual" && config::output == "virtual" && std::count(calls.begin(), calls.end(), "create") == 1);
+ VDISPLAY::late_device.reset();
+ assert(!run_virtual({}, "") && std::count(calls.begin(), calls.end(), "capture") == 0);
+ delay_recovery_device = false;
  recovery_display_active = false;
  assert(!run_virtual({}));
  assert(std::count(calls.begin(), calls.end(), "create") == 1);

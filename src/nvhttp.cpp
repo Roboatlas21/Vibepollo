@@ -92,6 +92,7 @@
   #include "platform/windows/misc.h"
   #include "platform/windows/virtual_display.h"
   #include "platform/windows/virtual_display_cleanup.h"
+  #include <objbase.h>
 #elif defined(__linux__)
   #include "platform/linux/private_display.h"
   #include "platform/linux/routed_link.h"
@@ -2457,6 +2458,28 @@ namespace nvhttp {
         capture_config.capture_source = video::capture_source_e::exact_output;
         capture_config.capture_output = config::video.output_name;
       }
+      const auto resolve_session_virtual_device = [&](capture_clock::time_point deadline) {
+        if (!session->virtual_display_device_id.empty()) return true;
+        const auto expired = [&] { return capture_shutdown_requested() || capture_clock::now() >= deadline; };
+        const auto &guid_bytes = session->virtual_display_guid_bytes;
+        if (expired() || std::none_of(guid_bytes.begin(), guid_bytes.end(), [](auto byte) { return byte != 0; })) return false;
+
+        GUID guid {};
+        std::memcpy(&guid, guid_bytes.data(), sizeof(guid));
+        wchar_t guid_text[39] {};
+        if (!StringFromGUID2(guid, guid_text, 39)) return false;
+        // Use the session GUID in canonical form, without braces or name fallback.
+        const auto resolved = VDISPLAY::resolveActiveVirtualDisplayDeviceIdForStableId(
+          platf::to_utf8(std::wstring(guid_text + 1, 36)), {}, {}, false
+        );
+        if (!resolved || resolved->empty() || expired()) return false;
+
+        session->virtual_display_device_id = *resolved;
+        config::set_runtime_output_name_override(*resolved);
+        pending_output_override = *resolved;
+        if (pending_adapter_hint) (void) video::mark_pending_virtual_display_adapter_hint_ready_for_verification(*pending_adapter_hint);
+        return true;
+      };
       auto probe_session_capture = [&](capture_clock::time_point deadline) {
         if (!session->virtual_display) {
           return video::probe_capture(capture_config);
@@ -2464,6 +2487,7 @@ namespace nvhttp {
 
         // A normal capture probe can succeed on the physical desktop while the
         // session's virtual display is still missing from the Windows topology.
+        if (!resolve_session_virtual_device(deadline)) return display_unavailable;
         const auto output = display_device::active_display_name_for_device_id(session->virtual_display_device_id);
         if (!output) {
           return video::capture_probe_result_e::display_unavailable;
@@ -2792,7 +2816,8 @@ namespace nvhttp {
         if ((session->virtual_display && !session->virtual_display_failed) || physical_probe_timed_out) {
           physical_probe_allowed = true;
         }
-        if (cancelled() || session->virtual_display_device_id.empty() || session->virtual_display_failed || !session->virtual_display || session->normal_vdd_capacity_rejected || !session->virtual_display_catalog_error.empty()) {
+        if (cancelled() || session->virtual_display_failed || !session->virtual_display || session->normal_vdd_capacity_rejected ||
+            !session->virtual_display_catalog_error.empty() || !resolve_session_virtual_device(deadline)) {
           return false;
         }
         auto request = display_helper_integration::helpers::build_request_from_session(
