@@ -483,6 +483,7 @@ bool selected_display_active = true, recovery_display_active = true, lose_displa
 bool physical_active = false, topology_applied = true, restoring = false;
 bool second_physical_active = false, desktop_can_capture = true, restore_clears_on_disarm = false;
 bool restore_accepts_disarm = false;
+bool restore_starts_after_sample = false, restore_starts_during_sample = false;
 bool attach_unknown_after_sample = false, display_apply_may_mutate = false;
 bool lose_topology_after_sample = false, first_sample_stalls = false;
 bool recovery_at_capacity = false, recovery_catalog_rejected = false;
@@ -615,7 +616,10 @@ enum class DisplayApplyAction { Apply };
 using topology_t = std::vector<std::vector<std::string>>;
 std::optional<topology_t> desktop = topology_t{{"physical-1", "selected-virtual"}, {"other-vdd"}, {"physical-2"}};
 topology_t applied_physical_topology;
-auto capture_current_topology() { return desktop; }
+auto capture_current_topology() {
+ if (sampling_desktop && restore_starts_during_sample) restoring = true;
+ return desktop;
+}
 struct device_t { std::string m_device_id, m_display_name; };
 std::optional<std::vector<device_t>> enumerate_devices() {
  std::vector<device_t> outputs{{"selected-virtual", "selected-display"}, {"unknown", "unclassified"}};
@@ -629,8 +633,10 @@ struct DisplayApplyRequest {
  struct { topology_t topology; } topology;
 };
 bool restore_in_progress(const std::function<bool()> &, std::chrono::steady_clock::time_point) {
- capture_clock::time += restore_check_elapsed;
- restore_check_elapsed = std::chrono::milliseconds(0);
+ if (restoring) {
+  capture_clock::time += restore_check_elapsed;
+  restore_check_elapsed = std::chrono::milliseconds(0);
+ }
  return restoring;
 }
 bool disarm_pending_restore(const std::function<bool()> &cancelled, std::chrono::steady_clock::time_point, bool reconnect) {
@@ -730,9 +736,11 @@ int main() {
   last_recovery_deadline = {};
   rtsp_physical_fallback_t fallback {capture_clock::now() + display_helper_integration::kStreamStartApplyVerificationTimeout};
   if (sample) {
+   if (restore_starts_after_sample) restoring = false;
    sampling_desktop = true;
    fallback.remember_desktop(*session);
    sampling_desktop = false;
+   if (restore_starts_after_sample) restoring = true;
   }
   if (activate_monitor_after_sample) display_helper_integration::desktop->back().push_back("physical-3");
   if (merge_live_clones_after_sample) {
@@ -884,7 +892,7 @@ int main() {
  assert(!run_with_desktop({}) && std::count(calls.begin(), calls.end(), "physical_apply") == 2);
  topology_applied = true; physical_active = true; encoder_ok = false;
  assert(!run_with_desktop({}) && calls.back() == "physical_encoder");
- encoder_ok = true; restoring = true;
+ encoder_ok = true; restore_starts_after_sample = true;
  assert(!run_with_desktop({}) && std::count(calls.begin(), calls.end(), "physical_apply") == 0);
  restore_accepts_disarm = true;
  assert(run_with_desktop({ready}, true) && last_physical_fallback);
@@ -896,6 +904,12 @@ int main() {
  restore_check_elapsed = std::chrono::milliseconds(1400);
  assert(run_with_desktop({ready}, true) && last_physical_fallback);
  assert(last_physical_apply_deadline == capture_clock::time_point{std::chrono::milliseconds(1550)});
+ restore_starts_after_sample = false;
+ restore_starts_during_sample = true;
+ restoring = false;
+ assert(run_with_desktop({ready}, true) && last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
+ restore_starts_during_sample = false;
  restore_clears_on_disarm = false;
  restoring = false;
  const auto saved_desktop = display_helper_integration::desktop;

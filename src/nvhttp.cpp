@@ -1690,8 +1690,15 @@ namespace nvhttp {
       void remember_desktop(const rtsp_stream::launch_session_t &session) {
         if (!can_sample_desktop(session)) return;
         sampled = true;
+        const auto deadline = std::min(physical_host_deadline(), capture_clock::now() + std::chrono::seconds(1));
+        const auto cancelled = [deadline] {
+          return capture_shutdown_requested() || capture_clock::now() >= deadline;
+        };
+        if (cancelled() || display_helper_integration::restore_in_progress(cancelled, deadline)) return;
         auto current = display_helper_integration::capture_current_topology();
-        if (!current) return;
+        // Do not retain an intermediate layout from a restore started during
+        // enumeration. The current desktop can still be probed once settled.
+        if (!current || cancelled() || display_helper_integration::restore_in_progress(cancelled, deadline)) return;
         for (auto &group : *current) {
           for (auto id = group.begin(); id != group.end();) {
             const auto managed = VDISPLAY::is_any_managed_virtual_display_output(*id);
@@ -1715,7 +1722,6 @@ namespace nvhttp {
 
         // Only shorten virtual recovery when an exact physical output was
         // usable before the virtual setup. A merely attached monitor is not proof.
-        const auto deadline = std::min(physical_host_deadline(), capture_clock::now() + std::chrono::seconds(1));
         auto capture_config = make_rtsp_capture_probe_config(session);
         capture_config.capture_source = video::capture_source_e::exact_output;
         for (auto id = candidates.begin(); id != candidates.end(); ++id) {
