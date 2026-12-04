@@ -1112,6 +1112,15 @@ namespace VDISPLAY_SUDOVDA {
       erase_render_adapter_request_provenance(guid);
     }
 
+    void rollback_unpublished_virtual_display(const GUID &guid, std::stop_token stop_token) {
+      if (!remove_virtual_display_impl(guid, false, stop_token)) {
+        const auto guid_uuid = guid_to_uuid(guid);
+        active_virtual_display_tracker().add(guid_uuid);
+        BOOST_LOG(warning) << "Virtual display creation rollback failed; keeping guid=" << guid_uuid.string()
+                           << " for lifecycle cleanup.";
+      }
+    }
+
     bool is_virtual_display_guid_tracked(const uuid_util::uuid_t &guid) {
       return active_virtual_display_tracker().contains(guid);
     }
@@ -4357,11 +4366,7 @@ namespace VDISPLAY_SUDOVDA {
         return result;
       }
 
-      const auto rollback_created_display = [&]() {
-        if (!remove_virtual_display_impl(guid, false, stop_token)) {
-          BOOST_LOG(warning) << "Virtual display creation cleanup failed for guid=" << requested_uuid.string() << '.';
-        }
-      };
+      const auto rollback_created_display = [&] { rollback_unpublished_virtual_display(guid, stop_token); };
       if (stop_token.stop_requested()) {
         rollback_created_display();
         return std::nullopt;
@@ -4571,7 +4576,7 @@ namespace VDISPLAY_SUDOVDA {
           !g_watchdog_running.load(std::memory_order_acquire) &&
           !start_ping_thread_impl(proc::onVDisplayWatchdogFailed, stop_token)) {
         if (!result->reused_existing) {
-          (void) remove_virtual_display_impl(guid, false, stop_token);
+          rollback_unpublished_virtual_display(guid, stop_token);
         }
         closeVDisplayDevice();
         proc::setVDisplayDriverStatus(DRIVER_STATUS::FAILED, VDISPLAY::DRIVER_SELECTION::SUDOVDA);
@@ -4582,7 +4587,7 @@ namespace VDISPLAY_SUDOVDA {
         write_guid_to_state_locked(requested_uuid);
         if (!track_virtual_display_created(requested_uuid, *result, true)) {
           BOOST_LOG(error) << "SudoVDA encoder-probe display ownership could not be published.";
-          (void) remove_virtual_display_impl(guid, false, stop_token);
+          rollback_unpublished_virtual_display(guid, stop_token);
           return std::nullopt;
         }
         return result;
@@ -4591,7 +4596,7 @@ namespace VDISPLAY_SUDOVDA {
       if (confirm_virtual_display_persistence(*result, width, height, stop_token)) {
         if (stop_token.stop_requested()) {
           if (!result->reused_existing) {
-            (void) remove_virtual_display_impl(guid, false, stop_token);
+            rollback_unpublished_virtual_display(guid, stop_token);
           }
           return std::nullopt;
         }
@@ -4616,7 +4621,7 @@ namespace VDISPLAY_SUDOVDA {
           }
           if (stop_token.stop_requested()) {
             if (!result->reused_existing) {
-              (void) remove_virtual_display_impl(guid, false, stop_token);
+              rollback_unpublished_virtual_display(guid, stop_token);
             }
             return std::nullopt;
           }
@@ -4644,14 +4649,14 @@ namespace VDISPLAY_SUDOVDA {
         }
         if (stop_token.stop_requested()) {
           if (!result->reused_existing) {
-            (void) remove_virtual_display_impl(guid, false, stop_token);
+            rollback_unpublished_virtual_display(guid, stop_token);
           }
           return std::nullopt;
         }
         write_guid_to_state_locked(requested_uuid);
         if (!track_virtual_display_created(requested_uuid, *result)) {
           BOOST_LOG(error) << "SudoVDA virtual display survived creation but its render-adapter request provenance could not be validated.";
-          (void) remove_virtual_display_impl(guid, false, stop_token);
+          rollback_unpublished_virtual_display(guid, stop_token);
           return std::nullopt;
         }
         return result;
@@ -4659,7 +4664,7 @@ namespace VDISPLAY_SUDOVDA {
 
       if (stop_token.stop_requested()) {
         if (!result->reused_existing) {
-          (void) remove_virtual_display_impl(guid, false, stop_token);
+          rollback_unpublished_virtual_display(guid, stop_token);
         }
         return std::nullopt;
       }

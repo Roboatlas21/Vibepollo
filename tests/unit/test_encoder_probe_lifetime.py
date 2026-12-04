@@ -35,6 +35,7 @@ def main():
 #include <bitset>
 #include <chrono>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -44,7 +45,9 @@ def main():
 #include <thread>
 #include <utility>
 #include <vector>
+#ifndef _WIN32
 #define _WIN32
+#endif
 #define BOOST_LOG(level) log_output
 using namespace std::literals;
 std::ostringstream log_output;
@@ -107,6 +110,12 @@ namespace video {
   std::shared_ptr<platf::display_t> make_synthetic_probe_display(
     platf::mem_type_e, const config_t &, const std::optional<int> &) {
     return std::make_shared<platf::display_t>();
+  }
+  std::shared_ptr<platf::display_t> open_synthetic_probe_display(
+    platf::mem_type_e type, const config_t &config, const std::optional<int> &adapter,
+    const std::function<bool()> &cancelled) {
+    if (cancelled && cancelled()) return {};
+    return make_synthetic_probe_display(type, config, adapter);
   }
   int validate_config(const std::shared_ptr<platf::display_t> &, const encoder_t &, const config_t &, safe::signal_t *shutdown,
                       const encoder_t::codec_flags_t &, bool &) {

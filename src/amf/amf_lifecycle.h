@@ -14,7 +14,6 @@
 #include <array>
 #include <chrono>
 #include <condition_variable>
-#include <functional>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -895,11 +894,7 @@ namespace amf::lifecycle {
   // out worker deliberately retains ownership of its resources until it exits;
   // abandoning that session is safer than wedging the host process.
   template<typename Work, typename Rep, typename Period>
-  bool run_with_timeout(
-    Work &&work,
-    std::chrono::duration<Rep, Period> timeout,
-    const std::function<bool()> &cancelled = {}
-  ) {
+  bool run_with_timeout(Work &&work, std::chrono::duration<Rep, Period> timeout) {
     // std::thread's constructor throws std::system_error when the OS cannot
     // create a thread, and two callers run inside a `noexcept` fail-guard
     // destructor, where that would be an unconditional std::terminate. Keep the
@@ -944,19 +939,7 @@ namespace amf::lifecycle {
       return true;
     }
 
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    auto status = std::future_status::timeout;
-    if (!cancelled) {
-      status = done_future.wait_until(deadline);
-    } else {
-      while (!cancelled() && status != std::future_status::ready) {
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) break;
-        const auto slice = std::chrono::duration_cast<decltype(deadline - now)>(std::chrono::milliseconds(25));
-        status = done_future.wait_until(std::min(deadline, now + slice));
-      }
-    }
-    if (status == std::future_status::ready) {
+    if (done_future.wait_for(timeout) == std::future_status::ready) {
       worker.join();
       return true;
     }

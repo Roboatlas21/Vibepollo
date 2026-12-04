@@ -1146,6 +1146,15 @@ namespace VDISPLAY_SUNSHINE {
       }
     }
 
+    void rollback_unpublished_virtual_display(const GUID &guid, std::stop_token stop_token) {
+      if (!remove_virtual_display_impl(guid, false, stop_token)) {
+        const auto guid_uuid = guid_to_uuid(guid);
+        active_virtual_display_tracker().add(guid_uuid);
+        BOOST_LOG(warning) << "Virtual display creation rollback failed; keeping guid=" << guid_uuid.string()
+                           << " for lifecycle cleanup.";
+      }
+    }
+
     bool is_virtual_display_guid_tracked(const uuid_util::uuid_t &guid) {
       return active_virtual_display_tracker().contains(guid);
     }
@@ -7539,11 +7548,7 @@ namespace VDISPLAY_SUNSHINE {
         }
       );
 
-      const auto rollback_created_display = [&] {
-        if (!remove_virtual_display_impl(guid, false, stop_token)) {
-          BOOST_LOG(warning) << "Virtual display creation cleanup failed for guid=" << requested_uuid.string() << '.';
-        }
-      };
+      const auto rollback_created_display = [&] { rollback_unpublished_virtual_display(guid, stop_token); };
       if (stop_token.stop_requested()) {
         rollback_created_display();
         return std::nullopt;
@@ -7961,14 +7966,14 @@ namespace VDISPLAY_SUNSHINE {
 
       if (stop_token.stop_requested()) {
         if (!result->reused_existing) {
-          (void) remove_virtual_display_impl(guid, false, stop_token);
+          rollback_unpublished_virtual_display(guid, stop_token);
         }
         return std::nullopt;
       }
       if (allow_pending_enumeration) {
         if (!track_virtual_display_created(requested_uuid)) {
           BOOST_LOG(error) << "Sunshine encoder-probe display ownership could not be published.";
-          (void) remove_virtual_display_impl(guid, false, stop_token);
+          rollback_unpublished_virtual_display(guid, stop_token);
           return std::nullopt;
         }
         return result;
@@ -7977,7 +7982,7 @@ namespace VDISPLAY_SUNSHINE {
       if (confirm_virtual_display_persistence(*result, width, height, stop_token)) {
         if (stop_token.stop_requested()) {
           if (!result->reused_existing) {
-            (void) remove_virtual_display_impl(guid, false, stop_token);
+            rollback_unpublished_virtual_display(guid, stop_token);
           }
           return std::nullopt;
         }
@@ -8019,7 +8024,7 @@ namespace VDISPLAY_SUNSHINE {
           }
           if (stop_token.stop_requested()) {
             if (!result->reused_existing) {
-              (void) remove_virtual_display_impl(guid, false, stop_token);
+              rollback_unpublished_virtual_display(guid, stop_token);
             }
             return std::nullopt;
           }
@@ -8087,13 +8092,13 @@ namespace VDISPLAY_SUNSHINE {
         }
         if (stop_token.stop_requested()) {
           if (!result->reused_existing) {
-            (void) remove_virtual_display_impl(guid, false, stop_token);
+            rollback_unpublished_virtual_display(guid, stop_token);
           }
           return std::nullopt;
         }
         if (!track_virtual_display_created(requested_uuid)) {
           BOOST_LOG(error) << "Sunshine virtual display survived creation but its render-adapter request provenance could not be validated.";
-          (void) remove_virtual_display_impl(guid, false, stop_token);
+          rollback_unpublished_virtual_display(guid, stop_token);
           return std::nullopt;
         }
         return result;
@@ -8101,7 +8106,7 @@ namespace VDISPLAY_SUNSHINE {
 
       if (stop_token.stop_requested()) {
         if (!result->reused_existing) {
-          (void) remove_virtual_display_impl(guid, false, stop_token);
+          rollback_unpublished_virtual_display(guid, stop_token);
         }
         return std::nullopt;
       }

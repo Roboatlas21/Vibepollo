@@ -2617,7 +2617,8 @@ namespace display_helper_integration {
 
   ApplyVerificationStatus wait_for_apply_verification(
     const ApplyVerificationTicket &ticket,
-    std::chrono::milliseconds timeout) {
+    std::chrono::milliseconds timeout,
+    const std::function<bool()> &cancelled) {
     // Legacy success is acknowledged only after its synchronous verification,
     // but it does not emit a separately attributable VerificationResult frame.
     if (!ticket.uses_v2_helper || ticket.generation == 0 || ticket.helper_request_id == 0 ||
@@ -2638,8 +2639,9 @@ namespace display_helper_integration {
     const int timeout_ms = static_cast<int>(effective_timeout.count());
     const auto result = platf::display_helper_client::wait_for_verification_result(
       timeout_ms,
-      [generation = ticket.generation] {
-        return g_last_apply_generation.load(std::memory_order_acquire) != generation;
+      [generation = ticket.generation, &cancelled] {
+        return cancellation_requested(cancelled) ||
+               g_last_apply_generation.load(std::memory_order_acquire) != generation;
       },
       ticket.helper_request_id,
       ticket.client_wait_generation,
@@ -2654,7 +2656,8 @@ namespace display_helper_integration {
       return ApplyVerificationStatus::Unknown;
     }
 
-    if (*result && g_last_apply_generation.load(std::memory_order_acquire) == ticket.generation) {
+    if (*result && !cancellation_requested(cancelled) &&
+        g_last_apply_generation.load(std::memory_order_acquire) == ticket.generation) {
       return ApplyVerificationStatus::Verified;
     }
     return *result ? ApplyVerificationStatus::Unknown : ApplyVerificationStatus::Failed;
@@ -2756,7 +2759,7 @@ namespace display_helper_integration {
       // correlated verification result; wait before returning setup success.
       // Startup callers may still stream with existing settings on failure.
       if (ticket->uses_v2_helper &&
-          wait_for_apply_verification(*ticket, verification_timeout) != ApplyVerificationStatus::Verified) {
+          wait_for_apply_verification(*ticket, verification_timeout, startup_cancellation_predicate) != ApplyVerificationStatus::Verified) {
         BOOST_LOG(warning) << "Display helper: display setup was not verified before stream startup.";
         return false;
       }
@@ -3018,7 +3021,7 @@ namespace display_helper_integration {
 
     if (!ensure_helper_started(
           false,
-          false,
+          require_saved_snapshot,
           cancellation_predicate,
           operation_deadline,
           false,
@@ -3518,13 +3521,13 @@ namespace display_helper_integration {
       return std::nullopt;
     }
 
-    size_t removed_virtual_devices = 0;
+    size_t removed_devices = 0;
     for (auto &group : *topology) {
       const auto new_end = std::remove_if(group.begin(), group.end(), [&](const std::string &device_id) {
-        if (!VDISPLAY::is_virtual_display_output(device_id)) {
+        if (!VDISPLAY::is_any_managed_virtual_display_output(device_id).value_or(true)) {
           return false;
         }
-        ++removed_virtual_devices;
+        ++removed_devices;
         return true;
       });
       group.erase(new_end, group.end());
@@ -3536,9 +3539,9 @@ namespace display_helper_integration {
       topology->end()
     );
 
-    if (removed_virtual_devices != 0) {
-      BOOST_LOG(info) << "Display helper: removed " << removed_virtual_devices
-                      << " existing virtual display identity from the stream topology baseline.";
+    if (removed_devices != 0) {
+      BOOST_LOG(info) << "Display helper: excluded " << removed_devices
+                      << " virtual or unverified devices from the physical topology baseline.";
     }
     return topology;
   }

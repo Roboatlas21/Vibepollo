@@ -1724,7 +1724,7 @@ namespace nvhttp {
         for (const auto &group : topology) {
           for (const auto &id : group) {
             if (query_stop.stop_requested()) return std::nullopt;
-            if (VDISPLAY::is_virtual_display_output(id) || VDISPLAY::is_sunshine_virtual_display_output(id)) {
+            if (VDISPLAY::is_any_managed_virtual_display_output(id).value_or(true)) {
               continue;
             }
             if (query_stop.stop_requested()) return std::nullopt;
@@ -2584,16 +2584,23 @@ namespace nvhttp {
       bool physical_attempted = false;
       bool recheck_virtual_encoder = false;
       bool recovery_apply_attempted = false;
-      std::optional<capture_clock::time_point> physical_fallback_deadline;
-      const auto try_physical_fallback = [&] {
+      auto physical_fallback_remaining = capture_clock::duration {kPhysicalCaptureProbeBudget};
+      const auto try_physical_fallback = [&](bool reserve_retry = false) {
         if (!can_fall_back || physical_attempted || capture_shutdown_requested()) {
           return false;
         }
         physical_attempted = true;
-        if (!physical_fallback_deadline) {
-          physical_fallback_deadline = capture_clock::now() + kPhysicalCaptureProbeBudget;
-        }
-        const auto deadline = *physical_fallback_deadline;
+        const auto started = capture_clock::now();
+        const auto startup_limit = startup->started + display_helper_integration::kStreamStartApplyVerificationTimeout +
+                                   kPhysicalCaptureProbeBudget;
+        // An early attempt leaves part of the one-second budget for another
+        // check if recovery later changes the topology.
+        const auto budget = reserve_retry ? physical_fallback_remaining / 2 : physical_fallback_remaining;
+        const auto deadline = std::min(startup_limit, started + budget);
+        if (deadline <= started) return false;
+        auto account_for_probe = util::fail_guard([&] {
+          physical_fallback_remaining -= std::min(physical_fallback_remaining, capture_clock::now() - started);
+        });
         capture_deadline_stop_t probe_stop(deadline);
         const auto stop = probe_stop.token();
         const auto cancelled = [&] {
@@ -2676,7 +2683,7 @@ namespace nvhttp {
         return false;
       };
       if (fall_back_at_deadline() ||
-          (can_fall_back && session->virtual_display_failed && try_physical_fallback())) {
+          (can_fall_back && session->virtual_display_failed && try_physical_fallback(capture_clock::now() < startup->deadline()))) {
         return true;
       }
       const auto probe_starting_display = [&] {
@@ -2698,7 +2705,7 @@ namespace nvhttp {
       if (fall_back_at_deadline()) {
         return true;
       }
-      if (initial == capture_failed && session->virtual_display && try_physical_fallback()) {
+      if (initial == capture_failed && session->virtual_display && try_physical_fallback(true)) {
         return true;
       }
       if (recheck_virtual_encoder && !fallback_changed_topology && session->virtual_display &&
@@ -2707,6 +2714,7 @@ namespace nvhttp {
       }
       if (!fallback_changed_topology &&
           (initial == ready || initial == capture_failed ||
+           (initial == source_not_ready && !session->virtual_display && !session->virtual_display_failed) ||
            (initial == encoder_unavailable && (!can_fall_back || !session->virtual_display)))) {
         // Keep the existing runtime retry for generic secure-desktop/backend errors.
         return !capture_shutdown_requested();

@@ -129,10 +129,16 @@ struct formats_t { int dev_type = 1; } formats;
 struct encoder_t { formats_t *platform_formats = &formats; } encoder;
 encoder_t *chosen_encoder = &encoder;
 int enumerations = 0;
-void refresh_displays(int, std::vector<std::string> &outputs, int &selected) {
+bool refresh_displays(int, std::vector<std::string> &outputs, int &selected,
+                      const std::optional<std::string> &required_output, std::size_t, const config_t *, bool exact) {
+  if (exact) {
+    if (required_output) { outputs = {*required_output}; selected = 0; }
+    return true;
+  }
   ++enumerations;
   // Normal capture's refresh supplies an automatic open when no names exist.
   outputs = {""}; selected = 0;
+  return true;
 }
 capture_probe_result_e probe_capture(const config_t &, std::optional<std::stop_token> = std::nullopt, bool = true,
                                      std::optional<platf::adapter_id_t> * = nullptr);
@@ -152,11 +158,14 @@ struct frame_t {
 struct ipc_session_t {
  std::shared_ptr<frame_t> record = std::make_shared<frame_t>();
  bool stopped = false;
+ bool reinit = false, swap_to_dxgi = false;
  int waits = 0;
  capture_e result = capture_e::timeout;
  void request_stop() { stopped = true; }
  void initialize_if_needed() {}
  bool is_initialized() const { return !stopped; }
+ bool should_reinit() const { return reinit; }
+ bool should_swap_to_dxgi() const { return swap_to_dxgi; }
  auto frame_record() const { return record; }
  capture_e wait_for_frame(std::chrono::milliseconds) { ++waits; return result; }
 };
@@ -165,6 +174,12 @@ int main() {
  ipc_session_t idle;
  idle.record->id = 7;
  assert(probe_wgc_capture(&idle, {}) && idle.waits == 0);
+ idle.reinit = true;
+ assert(!probe_wgc_capture(&idle, {}) && idle.waits == 0);
+ idle.reinit = false;
+ idle.swap_to_dxgi = true;
+ assert(!probe_wgc_capture(&idle, {}) && idle.waits == 0);
+ idle.swap_to_dxgi = false;
  ipc_session_t blank;
  assert(!probe_wgc_capture(&blank, {}) && blank.waits == 1);
  blank.result = capture_e::ok;
@@ -222,6 +237,13 @@ int main() {
   assert(stopping_failed_open.stop_requested());
   platf::capture_opens = true;
   platf::stop_on_open = nullptr;
+  const auto failed_open_cleanup_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  worker_status = source_not_ready;
+  while (worker_status == source_not_ready && std::chrono::steady_clock::now() < failed_open_cleanup_deadline) {
+    worker_status = video::probe_capture(exact);
+    std::this_thread::yield();
+  }
+  assert(worker_status == ready);
   std::promise<void> lock_held;
   auto acquired = lock_held.get_future();
   std::promise<void> release_lock;
@@ -322,7 +344,7 @@ std::optional<int> resolve_display_output(const std::string &name, const std::ve
  return static_cast<int>(found - outputs.begin());
 }
 }
-bool select(int dev_type, std::vector<std::string> &display_names, int &current_display_index,
+bool select([[maybe_unused]] int dev_type, std::vector<std::string> &display_names, int &current_display_index,
             bool require_exact_output = false, std::optional<std::string> required_output = std::nullopt,
             std::size_t consecutive_failures = 0) {
 ''' + video_source[pin_start:pin_end] + r'''
@@ -399,6 +421,8 @@ template<class F> struct guard {
  void disable() { active = false; }
 };
 template<class F> auto fail_guard(F action) { return guard<F>{action}; }
+template<class T> using optional_t = std::optional<T>;
+template<class T> const T false_v {};
 }
 namespace platf {
 enum class mem_type_e { system, dxgi };
@@ -470,27 +494,46 @@ auto make_encode_session(platf::display_t *, const encoder_t &encoder, const vid
  released.wait();
  return std::make_unique<encode_session_t>();
 }
-''' + function(video_source, '  static std::unique_ptr<encode_session_t> make_interruptible_probe_session(') + r'''
+''' + function(video_source, '  static std::unique_ptr<encode_session_t> make_interruptible_probe_session(') + '\n' + \
+    'template<class Work, class Teardown>\n' + function(video_source, '  static util::optional_t<int> validate_probe_frames_until(') + r'''
 int main() {
  using namespace std::chrono_literals;
- std::promise<void> teardown_entered, unblock_teardown, teardown_finished;
- auto tearing_down = teardown_entered.get_future();
- auto teardown_unblocked = unblock_teardown.get_future();
- auto tore_down = teardown_finished.get_future();
- std::stop_source teardown_stop;
- auto teardown = std::async(std::launch::async, [&] {
-  return amf::lifecycle::run_with_timeout([&] {
-   teardown_entered.set_value();
-   teardown_unblocked.wait();
-   teardown_finished.set_value();
-  }, 5s, [&] { return teardown_stop.stop_requested(); });
+ encoder_t frame_encoder;
+ std::promise<void> submission_started, finish_submission, frame_session_destroyed;
+ auto submitting = submission_started.get_future();
+ auto encoder_can_return = finish_submission.get_future();
+ auto frame_cleaned = frame_session_destroyed.get_future();
+ std::stop_source stop_submission;
+ auto validation = std::async(std::launch::async, [&] {
+  auto session = std::make_unique<encode_session_t>();
+  session->tracked = false;
+  return validate_probe_frames_until(
+    std::move(session), frame_encoder, std::chrono::steady_clock::now() + 5s,
+    [&] { return stop_submission.stop_requested(); },
+    [&](encode_session_t &, const initialization_cancel_t &) -> util::optional_t<int> {
+      submission_started.set_value();
+      encoder_can_return.wait();
+      return 0;
+    },
+    [&](std::unique_ptr<encode_session_t> &owned) {
+      owned.reset();
+      frame_session_destroyed.set_value();
+    }
+  );
  });
- assert(tearing_down.wait_for(1s) == std::future_status::ready);
- teardown_stop.request_stop();
- assert(teardown.wait_for(1s) == std::future_status::ready && !teardown.get());
- assert(tore_down.wait_for(0s) == std::future_status::timeout);
- unblock_teardown.set_value();
- assert(tore_down.wait_for(1s) == std::future_status::ready);
+ assert(submitting.wait_for(1s) == std::future_status::ready);
+ stop_submission.request_stop();
+ assert(validation.wait_for(1s) == std::future_status::ready && !validation.get());
+ assert(frame_encoder.probe_initialization_active.test(std::memory_order_acquire));
+ assert(frame_cleaned.wait_for(0s) == std::future_status::timeout);
+ finish_submission.set_value();
+ assert(frame_cleaned.wait_for(1s) == std::future_status::ready);
+ const auto frame_deadline = std::chrono::steady_clock::now() + 1s;
+ while (frame_encoder.probe_initialization_active.test(std::memory_order_acquire) &&
+        std::chrono::steady_clock::now() < frame_deadline) {
+  std::this_thread::yield();
+ }
+ assert(!frame_encoder.probe_initialization_active.test(std::memory_order_acquire));
 
  auto hardware_entered = d3d_entered.get_future();
  auto hardware_released = d3d_released.get_future();
@@ -609,6 +652,7 @@ recovery = common + r'''
 using namespace std::chrono_literals;
 struct TestClock {
  using time_point = std::chrono::steady_clock::time_point;
+ using duration = std::chrono::steady_clock::duration;
  static inline time_point current = std::chrono::steady_clock::now();
  static time_point now() { return current; }
 };
@@ -628,6 +672,10 @@ void cancel_virtual_display_recovery_monitor(GUID) { ++cancellations; }
 bool is_virtual_display_selection(const std::string &s) { return s == "virtual-selection"; }
 bool is_virtual_display_output(const std::string &s) { return s == "virtual"; }
 bool is_sunshine_virtual_display_output(const std::string &) { return false; }
+std::optional<bool> is_any_managed_virtual_display_output(const std::string &s) {
+ if (s == "unknown-output") return std::nullopt;
+ return s == "virtual" || s == "retained-legacy";
+}
 }
 namespace config {
 struct { int min_log_level = 0; } sunshine;
@@ -711,6 +759,7 @@ std::optional<std::string> active_display_name_for_device_id(const std::string &
  if (device_id == "selected-virtual" && selected_display_active) return "selected-display";
  if (device_id == "virtual" && recovery_display_active) return "virtual";
  if (device_id == "physical-id" && physical_active) return "physical-out";
+ if (device_id == "retained-legacy" || device_id == "unknown-output") return "unverified-output";
  return std::nullopt;
 }
 }
@@ -1008,6 +1057,12 @@ int main() {
  explicit_virtual.output_name_override = " virtual-selection ";
  physical_active = physical_capture_ready = true;
  config::output = "physical-id";
+ const auto approved_output = probe_physical_capture_output(
+   session_capture_probe_config(explicit_virtual),
+   {{"retained-legacy"}, {"unknown-output"}, {"physical-id"}},
+   "retained-legacy", std::stop_token {}
+ );
+ assert(approved_output == "physical-id");
  snapshot_saved = false;
  calls.clear();
  auto unconfirmed_snapshot = begin_rtsp_capture_startup(explicit_virtual, true, TestClock::now());
@@ -1120,6 +1175,8 @@ int main() {
  rtsp_capture_startup_t expired_physical {TestClock::now() - 8s, {}, std::nullopt, {}};
  assert(run_rtsp(expired_physical, {ready}, {}, false).first);
  assert(std::count(calls.begin(), calls.end(), "capture") == 1);
+ assert(std::count(calls.begin(), calls.end(), "create") == 0);
+ assert(run_rtsp(expired_physical, {source_not_ready}, {}, false).first);
  assert(std::count(calls.begin(), calls.end(), "create") == 0);
  rtsp_capture_startup_t no_output {TestClock::now(), {}, std::nullopt, {}};
  assert(!run_rtsp(no_output, {display_unavailable}).first);

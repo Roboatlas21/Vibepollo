@@ -126,11 +126,11 @@ namespace display_helper_integration {
     return fake::applied;
   }
   ApplyVerificationStatus wait_for_apply_verification(const ApplyVerificationTicket &ticket,
-      std::chrono::milliseconds) {
+      std::chrono::milliseconds, const std::function<bool()> &cancelled) {
     assert(fake::hdr);
     fake::events.emplace_back("verify");
     if (fake::cancel_on_verify) fake::cancelled = true;
-    if (std::chrono::steady_clock::now() >= ticket.startup_deadline) return ApplyVerificationStatus::Unknown;
+    if (cancelled() || std::chrono::steady_clock::now() >= ticket.startup_deadline) return ApplyVerificationStatus::Unknown;
     return fake::verification;
   }
   namespace helpers {

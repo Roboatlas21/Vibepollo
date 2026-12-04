@@ -220,7 +220,8 @@ namespace display_helper_integration {
   // Returns Unknown on timeout, legacy engine, or when verification is unavailable.
   ApplyVerificationStatus wait_for_apply_verification(
     const ApplyVerificationTicket &ticket,
-    std::chrono::milliseconds timeout);
+    std::chrono::milliseconds timeout,
+    const std::function<bool()> &cancelled = {});
 
   // Milliseconds left in the bounded stream-start budget of the most recent
   // APPLY, clamped at zero, or nullopt when that APPLY was not a bounded stream

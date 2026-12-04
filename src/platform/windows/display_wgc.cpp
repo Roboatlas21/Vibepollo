@@ -272,7 +272,11 @@ namespace platf::dxgi {
     }
     const std::stop_callback stop {stop_token, [session] { session->request_stop(); }};
     session->initialize_if_needed();
-    if (stop_token.stop_requested() || !session->is_initialized()) {
+    const auto healthy = [&] {
+      return !stop_token.stop_requested() && session->is_initialized() &&
+             !session->should_reinit() && !session->should_swap_to_dxgi();
+    };
+    if (!healthy()) {
       return false;
     }
     // Setup may already have observed the last frame of an idle desktop.
@@ -281,7 +285,7 @@ namespace platf::dxgi {
     std::uint64_t frame_qpc = 0;
     const bool published = frame && frame->read(frame_id, frame_qpc) && frame_id != 0;
     return (published || session->wait_for_frame(std::chrono::milliseconds(250)) == capture_e::ok) &&
-           !stop_token.stop_requested();
+           healthy();
   }
 
   bool display_wgc_ipc_vram_t::probe_capture_ready(std::stop_token stop_token) {
