@@ -2121,23 +2121,15 @@ namespace nvhttp {
               << platf::adapter_resolution_status_name(intended_adapter.status) << ").";
           }
 
-          if (proc::vDisplayDriverStatus.load(std::memory_order_acquire) != VDISPLAY::DRIVER_STATUS::OK) {
-            const bool bounded_physical_startup = physical_fallback && physical_fallback->physical_capture_ready;
-            if (bounded_physical_startup && !capture_display_recovery) {
-              // The driver is unavailable and capture on the desktop already
-              // worked. Do not wait on a driver repair before trying it.
-              disable_virtual_display_request();
-              launch_session->virtual_display_failed = true;
-              return;
-            }
-            // With time left on the shared deadline, the exclusive retry can
-            // use the driver's stop-aware open/repair path during creation.
-            if (!bounded_physical_startup) {
-              proc::initVDisplayDriver();
-              const auto driver_status = proc::vDisplayDriverStatus.load(std::memory_order_acquire);
-              if (driver_status != VDISPLAY::DRIVER_STATUS::OK) {
-                BOOST_LOG(warning) << "Selected virtual display driver unavailable (status=" << static_cast<int>(driver_status) << "). Continuing with best-effort virtual display creation.";
-              }
+          // On a host with working physical capture, the stop-aware create
+          // path can reopen a recovered driver within the shared deadline.
+          const bool bounded_physical_startup = physical_fallback && physical_fallback->physical_capture_ready;
+          if (!bounded_physical_startup &&
+              proc::vDisplayDriverStatus.load(std::memory_order_acquire) != VDISPLAY::DRIVER_STATUS::OK) {
+            proc::initVDisplayDriver();
+            const auto driver_status = proc::vDisplayDriverStatus.load(std::memory_order_acquire);
+            if (driver_status != VDISPLAY::DRIVER_STATUS::OK) {
+              BOOST_LOG(warning) << "Selected virtual display driver unavailable (status=" << static_cast<int>(driver_status) << "). Continuing with best-effort virtual display creation.";
             }
           }
 
@@ -2448,13 +2440,15 @@ namespace nvhttp {
       const bool may_fall_back = physical_fallback && physical_fallback->sampled && !protected_peers;
       const bool can_fall_back = may_fall_back && !physical_fallback->candidates.empty();
       bool physical_attempted = false;
+      bool physical_probe_allowed = true;
+      std::optional<capture_clock::time_point> physical_deadline;
       const auto try_physical_fallback = [&] {
-        if (!may_fall_back || physical_attempted) return false;
+        if (!may_fall_back || !physical_probe_allowed) return false;
         // If virtual creation never succeeded, an active physical output can
         // be checked directly even when the desktop snapshot was unavailable.
         const bool probe_live_desktop = !can_fall_back && session->virtual_display_failed && !session->virtual_display;
         if (!can_fall_back && !probe_live_desktop) return false;
-        const auto deadline = capture_clock::now() + std::chrono::seconds(2);
+        const auto deadline = physical_deadline.value_or(capture_clock::now() + std::chrono::seconds(2));
         const auto cancelled = [deadline] {
           return capture_shutdown_requested() || capture_clock::now() >= deadline;
         };
@@ -2472,6 +2466,8 @@ namespace nvhttp {
           if (candidates.empty()) return false;
         }
         physical_attempted = true;
+        physical_probe_allowed = false;
+        physical_deadline = deadline;
 
         if (retained_rearm) *retained_rearm = {};
         physical_fallback->start_recovery_monitor = {};
@@ -2630,6 +2626,9 @@ namespace nvhttp {
         reserve_normal_identity,
         physical_fallback
       );
+      // A newly created virtual output can change physical capture readiness.
+      // Keep both physical probes inside their original fallback budget.
+      if (session->virtual_display && !session->virtual_display_failed) physical_probe_allowed = true;
       if (cancelled() || session->virtual_display_device_id.empty() || session->virtual_display_failed || !session->virtual_display || session->normal_vdd_capacity_rejected || !session->virtual_display_catalog_error.empty()) {
         return try_physical_fallback();
       }

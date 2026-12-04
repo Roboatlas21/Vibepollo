@@ -558,8 +558,15 @@ int main() {
  restoring = false;
  selected_display_active = true;
  assert(!run_with_desktop({capture_failed, capture_failed}) && !last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 1);
  creation_ok = true;
+ assert(!run_with_desktop({capture_failed, capture_failed, capture_failed, capture_failed}) && !last_physical_fallback);
+ assert(run_with_desktop({capture_failed, capture_failed, capture_failed, ready}) && last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
+ creation_time = std::chrono::milliseconds(2500);
  assert(!run_with_desktop({capture_failed, capture_failed, capture_failed}) && !last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 1);
+ creation_time = std::chrono::milliseconds(0);
  assert(run_with_desktop({capture_failed, capture_failed, ready}) && !last_physical_fallback);
  selected_display_active = false;
  protected_peer = true;
