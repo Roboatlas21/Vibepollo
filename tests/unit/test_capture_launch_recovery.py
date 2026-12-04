@@ -660,6 +660,7 @@ bool recovery_at_capacity = false, recovery_catalog_rejected = false;
 bool lose_physical_after_sample = false;
 bool restore_physical_during_recovery = false;
 bool prior_virtual_layout_applied = false, clear_guid_on_failed_recovery = false;
+bool initial_display_apply_attempted = true;
 bool activate_monitor_after_sample = false;
 bool merge_live_clones_after_sample = false;
 bool split_saved_clones_after_sample = false;
@@ -887,8 +888,10 @@ bool apply(const DisplayApplyRequest &request, ApplyVerificationTicket *ticket, 
  return topology_applied;
 }
 namespace helpers {
+bool request_available = true;
 std::optional<int> build_request_from_session(const config::video_t &, const rtsp_stream::launch_session_t &s, bool) {
- assert(s.virtual_display_layout_override == config::video_t::virtual_display_layout_e::exclusive);
+ if (!request_available) return std::nullopt;
+ if (s.capture_display_recovery) assert(s.virtual_display_layout_override == config::video_t::virtual_display_layout_e::exclusive);
  assert(s.dd_config_option_override == config::video_t::dd_t::config_option_e::ensure_only_display);
  calls.push_back("request"); return 1;
 }
@@ -967,6 +970,10 @@ int main() {
    output = *virtual_id;
    config::output = output;
   }
+  if (!initial_display_apply_attempted) {
+   session->virtual_display_layout_override = config::video_t::virtual_display_layout_e::exclusive;
+   session->dd_config_option_override = config::video_t::dd_t::config_option_e::ensure_only_display;
+  }
   session->virtual_display_failed = virtual_creation_failed;
   std::optional<unsigned> hint = 7;
   bool revert = false;
@@ -1000,6 +1007,7 @@ int main() {
   if (attach_unknown_after_sample) display_helper_integration::desktop->back().push_back("unknown");
   if (lose_topology_after_sample) display_helper_integration::desktop.reset();
   fallback.display_apply_pending = display_apply_may_mutate;
+  fallback.display_apply_attempted = initial_display_apply_attempted;
   fallback.virtual_layout_applied = prior_virtual_layout_applied;
   if (lose_physical_after_sample) physical_active = false;
   capture_clock::time += startup_elapsed;
@@ -1055,6 +1063,14 @@ int main() {
  assert(video::first_probed_output == "virtual" && std::count(calls.begin(), calls.end(), "create") == 1);
  selected_display_active = pending_virtual_guid = true;
  VDISPLAY::late_device = "selected-virtual";
+ initial_display_apply_attempted = false;
+ assert(run({ready}, true, false, false, true, "", true) && last_preapplied);
+ assert((calls == std::vector<std::string>{"request", "apply", "capture"}));
+ display_helper_integration::helpers::request_available = false;
+ assert(run({ready}, true, false, false, true, "", true) && !last_preapplied);
+ assert((calls == std::vector<std::string>{"capture"}));
+ display_helper_integration::helpers::request_available = true;
+ initial_display_apply_attempted = true;
  assert(run_virtual({ready}, ""));
  assert(video::first_probed_output == "selected-display" && config::output == "selected-virtual" && calls.size() == 1);
  selected_display_active = pending_virtual_guid = false;

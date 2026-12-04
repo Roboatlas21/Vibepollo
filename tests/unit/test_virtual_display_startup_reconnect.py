@@ -944,7 +944,7 @@ namespace rtsp_stream {
 }
 struct rtsp_physical_fallback_t : physical_deadline_t {
   explicit rtsp_physical_fallback_t(Time value) : physical_deadline_t{value} {}
-  bool display_apply_pending = false, virtual_layout_applied = false;
+  bool display_apply_pending = false, virtual_layout_applied = false, display_apply_attempted = false;
   static Time restore_deadline(bool) { return fake_now + 2s; }
   Time virtual_deadline() const { return deadline; }
 };

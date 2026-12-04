@@ -198,6 +198,7 @@ for name, block in (("launch", launch_block), ("resume", resume_block), ("webrtc
   struct {
     std::chrono::steady_clock::time_point deadline;
     bool display_apply_pending = false;
+    bool display_apply_attempted = false;
     bool virtual_layout_applied = false;
     auto virtual_deadline() const { return deadline; }
   } physical_fallback {display_startup_deadline};

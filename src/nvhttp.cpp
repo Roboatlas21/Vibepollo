@@ -1654,6 +1654,7 @@ namespace nvhttp {
       bool sampled = false;
       bool physical_capture_ready = false;
       bool display_apply_pending = false;
+      bool display_apply_attempted = false;
       bool virtual_layout_applied = false;
       bool created_virtual_display = false;
       bool used = false;
@@ -2522,6 +2523,21 @@ namespace nvhttp {
         // A normal capture probe can succeed on the physical desktop while the
         // session's virtual display is still missing from the Windows topology.
         if (!resolve_session_virtual_device(deadline)) return display_unavailable;
+        if (physical_fallback && !physical_fallback->display_apply_attempted && capture_clock::now() < deadline) {
+          // A late device ID can make a previously unavailable layout request usable.
+          if (auto request = display_helper_integration::helpers::build_request_from_session(
+                config::video, *session, include_identity_log_fields)) {
+            physical_fallback->display_apply_attempted = true;
+            display_helper_integration::ApplyVerificationTicket ticket;
+            const auto cancelled = [deadline] { return capture_shutdown_requested() || capture_clock::now() >= deadline; };
+            const bool applied = display_helper_integration::apply(
+              *request, &ticket, cancelled, display_helper_integration::ApplyRetryPolicy::StreamStart, deadline);
+            session->display_config_preapplied = applied;
+            physical_fallback->virtual_layout_applied |= applied;
+            physical_fallback->display_apply_pending = !applied &&
+              (physical_fallback->display_apply_pending || ticket.mutation_possible);
+          }
+        }
         const auto output = display_device::active_display_name_for_device_id(session->virtual_display_device_id);
         if (!output) {
           return video::capture_probe_result_e::display_unavailable;
@@ -2912,6 +2928,7 @@ namespace nvhttp {
           return false;
         }
         display_helper_integration::ApplyVerificationTicket ticket;
+        if (physical_fallback) physical_fallback->display_apply_attempted = true;
         session->display_config_preapplied = display_helper_integration::apply(
           *request,
           &ticket,
@@ -6666,6 +6683,7 @@ namespace nvhttp {
           // Wait for display setup when possible, but keep locked-desktop access
           // available when setup fails, times out, or is deferred until unlock.
           display_helper_integration::ApplyVerificationTicket ticket;
+          physical_fallback.display_apply_attempted = true;
           const bool applied = display_helper_integration::apply(
             *request,
             &ticket,
@@ -7560,6 +7578,7 @@ namespace nvhttp {
         if (request) {
           // Display setup is best effort; a locked desktop must remain reachable.
           display_helper_integration::ApplyVerificationTicket ticket;
+          physical_fallback.display_apply_attempted = true;
           const bool applied = display_helper_integration::apply(
             *request,
             &ticket,
