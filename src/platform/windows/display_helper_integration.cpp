@@ -3224,6 +3224,15 @@ namespace display_helper_integration {
     clear_pending_apply_queue_locked();
   }
 
+  void clear_pending_virtual_apply(std::uint32_t session_id) {
+    std::lock_guard execution_lock(pending_apply_execution_mutex());
+    std::lock_guard state_lock(pending_apply_mutex());
+    auto &pending = pending_apply_state();
+    if (pending && pending->has_session && pending->session_id == session_id && pending->session_snapshot.virtual_display) {
+      pending.reset();
+    }
+  }
+
   int64_t ms_since_last_apply() {
     const auto last_us = g_last_apply_completed_us.load(std::memory_order_relaxed);
     if (last_us == 0) {

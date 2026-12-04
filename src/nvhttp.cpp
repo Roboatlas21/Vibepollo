@@ -1662,7 +1662,8 @@ namespace nvhttp {
         const auto previous = config::runtime_output_name_override();
         if (validate_encoder) {
           config::set_runtime_output_name_override(id);
-          if (!video::has_successful_encoder_probe() && video::probe_encoders()) {
+          if (!video::has_successful_encoder_probe() &&
+              video::probe_encoders(backend_probe.value_or(std::stop_token {}))) {
             config::set_runtime_output_name_override(previous);
             continue;
           }
@@ -2449,6 +2450,11 @@ namespace nvhttp {
       };
       const bool protected_peers = !remote_display_topology::instance().protected_remote_monitor_client_ids().empty();
       const bool can_fall_back = startup && !session->requested_resolution_only;
+      bool fallback_changed_topology = false;
+      const auto abandon_virtual_target = [&] {
+        cancel_virtual_recovery();
+        display_helper_integration::clear_pending_virtual_apply(session->id);
+      };
       const auto try_physical_fallback = [&] {
         if (!can_fall_back) {
           return false;
@@ -2458,7 +2464,9 @@ namespace nvhttp {
         if (!protected_peers && startup->physical_output &&
             !display_device::active_display_name_for_device_id(*startup->physical_output)) {
           // The attempted exclusive layout may have deactivated the desktop.
-          cancel_virtual_recovery();
+          abandon_virtual_target();
+          fallback_changed_topology = true;
+          revert_display_configuration = true;
           display_helper_integration::DisplayTopologyDefinition physical_topology;
           physical_topology.topology = startup->physical_topology;
           (void) display_helper_integration::apply_remote_composed_topology(physical_topology);
@@ -2472,7 +2480,7 @@ namespace nvhttp {
         if (!output) {
           return false;
         }
-        cancel_virtual_recovery();
+        abandon_virtual_target();
         if (session->normal_vdd_identity_newly_reserved) {
           remote_display_topology::instance().rollback_normal_game_identity(
             session->client_uuid, session->normal_vdd_identity_token
@@ -2496,7 +2504,7 @@ namespace nvhttp {
         apply_rtsp_framegen_refresh_policy(*session, false, include_identity_log_fields);
         session->physical_fallback_output = *output;
         session->output_name_override = *output;
-        config::set_runtime_output_name_override(*output);
+        config::set_runtime_physical_capture_output(*output);
         pending_output_override = std::move(output);
         BOOST_LOG(warning) << "The requested display is unavailable for capture; streaming the existing physical display instead.";
         return true;
@@ -2519,6 +2527,7 @@ namespace nvhttp {
           (can_fall_back && session->virtual_display_failed && try_physical_fallback())) {
         return true;
       }
+      fallback_changed_topology = false;
       const auto initial = [&] {
         if (!startup || !session->virtual_display) {
           return probe_session_capture();
@@ -2532,8 +2541,9 @@ namespace nvhttp {
       if (initial == capture_failed && session->virtual_display && try_physical_fallback()) {
         return true;
       }
-      if (initial == ready || initial == capture_failed ||
-          (initial == encoder_unavailable && (!can_fall_back || !session->virtual_display))) {
+      if (!fallback_changed_topology &&
+          (initial == ready || initial == capture_failed ||
+           (initial == encoder_unavailable && (!can_fall_back || !session->virtual_display)))) {
         // Keep the existing runtime retry for generic secure-desktop/backend errors.
         return true;
       }

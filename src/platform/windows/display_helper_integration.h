@@ -78,6 +78,7 @@ namespace display_helper_integration {
 
   // Clear any deferred APPLY request (used when sessions end).
   void clear_pending_apply();
+  void clear_pending_virtual_apply(std::uint32_t session_id);
 
   // Once ownership permits REVERT, cancel virtual-display recovery before
   // waiting for earlier APPLY/DISARM work, then launch the helper and send.

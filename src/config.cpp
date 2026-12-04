@@ -2647,6 +2647,7 @@ namespace config {
     std::uint64_t g_next_runtime_output_override_lease {0};
     std::uint64_t g_runtime_output_override_lease {0};
 #ifdef _WIN32
+    bool g_runtime_output_is_pinned_physical = false;
     std::optional<std::string> g_deferred_virtual_output_name_override;
     std::uint64_t g_deferred_virtual_output_override_lease {0};
 #endif
@@ -3089,7 +3090,12 @@ namespace config {
     }
 #endif
 
-    std::uint64_t set_runtime_output_name_override_impl(std::optional<std::string> output_name, std::optional<std::string> exclusive_private_capture = std::nullopt, bool replace_private_only = false) {
+    std::uint64_t set_runtime_output_name_override_impl(
+      std::optional<std::string> output_name,
+      std::optional<std::string> exclusive_private_capture = std::nullopt,
+      bool replace_private_only = false,
+      [[maybe_unused]] bool pin_physical_capture = false
+    ) {
 #ifdef _WIN32
       bool should_schedule_deferred_reapply = false;
 #endif
@@ -3106,6 +3112,7 @@ namespace config {
         g_runtime_output_name_override.reset();
         g_runtime_output_override_lease = 0;
 #ifdef _WIN32
+        g_runtime_output_is_pinned_physical = false;
         g_deferred_virtual_output_name_override.reset();
         g_deferred_virtual_output_override_lease = 0;
 #endif
@@ -3115,7 +3122,8 @@ namespace config {
 #ifdef _WIN32
       // Lock screen can black out external outputs. Defer virtual override only when we
       // have a usable physical fallback; otherwise keep virtual to avoid capture loss.
-      if (is_virtual_output_override(output_name) &&
+      g_runtime_output_is_pinned_physical = pin_physical_capture;
+      if (!pin_physical_capture && is_virtual_output_override(output_name) &&
           platf::is_lock_screen_active() &&
           VDISPLAY::has_active_physical_display()) {
         if (!g_deferred_virtual_output_name_override || *g_deferred_virtual_output_name_override != *output_name) {
@@ -3273,6 +3281,9 @@ namespace config {
     std::unique_lock<std::shared_mutex> lock(g_output_override_mutex);
     bool cleared = false;
     if (g_runtime_output_override_lease == lease) {
+#ifdef _WIN32
+      g_runtime_output_is_pinned_physical = false;
+#endif
       g_exclusive_private_capture.reset();
       g_runtime_output_name_override.reset();
       g_runtime_output_override_lease = 0;
@@ -3289,6 +3300,15 @@ namespace config {
   }
 
 #ifdef _WIN32
+  void set_runtime_physical_capture_output(std::string device_id) {
+    (void) set_runtime_output_name_override_impl(std::move(device_id), std::nullopt, false, true);
+  }
+
+  std::optional<std::string> runtime_physical_capture_output() {
+    std::shared_lock<std::shared_mutex> lock(g_output_override_mutex);
+    return g_runtime_output_is_pinned_physical ? g_runtime_output_name_override : std::nullopt;
+  }
+
   void request_deferred_virtual_output_reapply_shutdown() {
     auto &worker = deferred_virtual_output_reapply_worker();
     {

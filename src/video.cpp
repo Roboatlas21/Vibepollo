@@ -3008,6 +3008,23 @@ namespace video {
   ) {
     const auto runtime_output_override = config::runtime_output_name_override();
     const bool log_failure = policy::should_log_display_retry(consecutive_failures);
+#ifdef _WIN32
+    if (!require_exact_output && !required_output) {
+      if (const auto physical = config::runtime_physical_capture_output()) {
+        // All clients on the shared game producer use this one verified target.
+        const auto output = display_device::active_display_name_for_device_id(*physical);
+        const auto outputs = output ? platf::display_names(dev_type) : std::vector<std::string> {};
+        const auto selected = output ? policy::resolve_display_output(*output, outputs) : std::nullopt;
+        display_names.clear();
+        current_display_index = -1;
+        if (selected) {
+          display_names.push_back(outputs[*selected]);
+          current_display_index = 0;
+        }
+        return true;
+      }
+    }
+#endif
 #ifdef __linux__
     // Normal game/WebRTC clients share a producer but still own a specific
     // private connector. Its reservation survives a transient empty DRM list.
@@ -7245,6 +7262,7 @@ namespace video {
     const int max_probe_submissions = amf_probe ? 64 : 256;
     const auto probe_start = std::chrono::steady_clock::now();
     const auto probe_deadline = probe_start + probe_timeout;
+    const auto cancelled = [shutdown] { return shutdown && shutdown->peek(); };
     const auto codec_name = [&]() -> std::string_view {
       switch (config.videoFormat) {
         case 0:
@@ -7259,7 +7277,7 @@ namespace video {
     }();
 
     for (int attempt = 1; attempt <= max_attempts; ++attempt) {
-      if (shutdown && shutdown->peek()) {
+      if (cancelled()) {
         return -1;
       }
       auto validate_once = [&]() -> util::optional_t<int> {
@@ -7270,7 +7288,7 @@ namespace video {
           bool legacy_gate_contended = false;
           auto legacy = make_legacy_amf_session_bounded(
             disp, config, disp->width, disp->height,
-            probe_deadline, []() { return false; },
+            probe_deadline, cancelled,
             legacy_cancelled, legacy_gate_contended, std::nullopt, nullptr, probe_flags);
           if (legacy_cancelled || legacy_gate_contended) {
             return util::false_v<util::optional_t<int>>;
@@ -7280,11 +7298,11 @@ namespace video {
 #endif
         {
           auto encode_device = make_encode_device(*disp, encoder, config);
-          if (encode_device && !(shutdown && shutdown->peek())) {
+          if (encode_device && !cancelled()) {
             amf::lifecycle::initialization_failure_e failure = amf::lifecycle::initialization_failure_e::device_or_capture;
             session = make_encode_session(
               disp.get(), encoder, config, disp->width, disp->height,
-              std::move(encode_device), probe_deadline, []() { return false; }, nullptr, nullptr, &failure, probe_flags);
+              std::move(encode_device), probe_deadline, cancelled, nullptr, nullptr, &failure, probe_flags);
 #ifdef _WIN32
             if (&encoder == &amdvce_experimental && config.videoFormat == 0) {
               amf_retry = !session && (failure == amf::lifecycle::initialization_failure_e::encoder_create ||
@@ -7418,10 +7436,18 @@ namespace video {
     const config_t &config,
     std::optional<std::stop_token> backend_probe
   ) {
-    if (backend_probe && backend_probe->stop_requested()) {
+    const auto cancelled = [&] { return backend_probe && backend_probe->stop_requested(); };
+    std::unique_lock lock(encoder_probe_mutex, std::defer_lock);
+    if (backend_probe && backend_probe->stop_possible()) {
+      if (cancelled() || !lock.try_lock()) {
+        return capture_probe_result_e::source_not_ready;
+      }
+    } else {
+      lock.lock();
+    }
+    if (cancelled()) {
       return capture_probe_result_e::source_not_ready;
     }
-    std::lock_guard<std::mutex> lock(encoder_probe_mutex);
     if (!chosen_encoder) {
       return capture_probe_result_e::encoder_unavailable;
     }
@@ -7449,6 +7475,9 @@ namespace video {
     }
     // Match normal capture selection and adapter policy. Never publish a probe
     // as a live capture instance or retain its backend across RTSP admission.
+    if (cancelled()) {
+      return capture_probe_result_e::source_not_ready;
+    }
     auto display = platf::display(type, outputs[selected], config);
     if (display) {
       if (backend_probe) {
@@ -7457,7 +7486,7 @@ namespace video {
           return capture_probe_result_e::source_not_ready;
         }
       }
-      return capture_probe_result_e::ready;
+      return cancelled() ? capture_probe_result_e::source_not_ready : capture_probe_result_e::ready;
     }
     return platf::dxgi::capture_initialization_display_unavailable ?
              capture_probe_result_e::display_unavailable :
