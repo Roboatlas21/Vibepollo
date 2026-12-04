@@ -450,6 +450,8 @@ bool has_stream_session_activity() { return active; }
 bool selected_display_active = true, recovery_display_active = true, lose_display_during_open = false;
 bool physical_active = false, topology_applied = true, restoring = false;
 bool second_physical_active = false, desktop_can_capture = true, restore_clears_on_disarm = false;
+bool restore_accepts_disarm = false;
+bool attach_unknown_after_sample = false, display_apply_may_mutate = false;
 bool recovery_at_capacity = false, recovery_catalog_rejected = false;
 bool lose_physical_after_sample = false;
 bool activate_monitor_after_sample = false;
@@ -592,6 +594,13 @@ bool restore_in_progress(const std::function<bool()> &, std::chrono::steady_cloc
  restore_check_elapsed = std::chrono::milliseconds(0);
  return restoring;
 }
+bool disarm_pending_restore(const std::function<bool()> &cancelled, std::chrono::steady_clock::time_point, bool reconnect) {
+ assert(reconnect);
+ if (cancelled() || !restore_accepts_disarm) return false;
+ calls.push_back("disarm_physical_restore");
+ restoring = false;
+ return true;
+}
 bool apply(const DisplayApplyRequest &request, void *, const std::function<bool()> &, ApplyRetryPolicy, std::chrono::steady_clock::time_point deadline) {
  assert(request.configuration->m_device_id == "physical-2" || request.configuration->m_device_id == "physical-1");
  assert(request.configuration->m_device_prep == display_device::SingleDisplayConfiguration::DevicePreparation::EnsureActive);
@@ -696,6 +705,8 @@ int main() {
   if (split_saved_clones_after_sample) {
    display_helper_integration::desktop = display_helper_integration::topology_t{{"physical-1"}, {"physical-2", "physical-3"}};
   }
+  if (attach_unknown_after_sample) display_helper_integration::desktop->back().push_back("unknown");
+  fallback.display_apply_pending = display_apply_may_mutate;
   if (lose_physical_after_sample) physical_active = false;
   capture_clock::time += startup_elapsed;
   const auto result = recover_failed_capture_for_session(session, audio, output, hint, may_change, false, revert, &rearm, true, sample ? &fallback : nullptr, &encoder_failed);
@@ -814,6 +825,12 @@ int main() {
  creation_ok = false;
  assert(run_with_desktop({ready}) && last_physical_fallback);
  assert(!run_with_desktop({capture_failed}) && !config::physical_pin);
+ attach_unknown_after_sample = true;
+ display_apply_may_mutate = true;
+ assert(!run_with_desktop({}, true) && !config::physical_pin);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
+ attach_unknown_after_sample = display_apply_may_mutate = false;
+ display_helper_integration::desktop->back().pop_back();
  second_physical_active = true;
  assert(run_with_desktop({capture_failed, ready}) && config::physical_pin == "physical-1");
  expire_first_physical_apply = true;
@@ -826,6 +843,12 @@ int main() {
  assert(!run_with_desktop({}) && calls.back() == "physical_encoder");
  encoder_ok = true; restoring = true;
  assert(!run_with_desktop({}) && std::count(calls.begin(), calls.end(), "physical_apply") == 0);
+ restore_accepts_disarm = true;
+ assert(run_with_desktop({ready}, true) && last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "disarm_physical_restore") == 1);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 1);
+ restore_accepts_disarm = false;
+ restoring = true;
  restore_clears_on_disarm = true;
  restore_check_elapsed = std::chrono::milliseconds(1400);
  assert(run_with_desktop({ready}, true) && last_physical_fallback);

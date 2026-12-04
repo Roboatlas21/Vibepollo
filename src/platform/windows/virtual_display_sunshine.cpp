@@ -145,7 +145,8 @@ namespace VDISPLAY_SUNSHINE {
   static bool remove_virtual_display_impl(
     const GUID &guid,
     bool cancel_recovery_monitor,
-    std::stop_token stop_token = {}
+    std::stop_token stop_token = {},
+    bool preserve_peer_displays = false
   );
   uint64_t client_uuid_to_virtual_display_id(const GUID &client_guid);
   bool removeAllVirtualDisplays();
@@ -5015,7 +5016,7 @@ namespace VDISPLAY_SUNSHINE {
 
       const auto remove_recreated_display = [&] {
         BOOST_LOG(debug) << "Virtual display recovery cleaning up a recreated display for " << state.describe_target();
-        if (!remove_virtual_display_impl(state.params.guid, false, stop_token)) {
+        if (!remove_virtual_display_impl(state.params.guid, false, stop_token, state.params.requested_resolution_only)) {
           BOOST_LOG(warning) << "Virtual display recovery could not remove the cancelled recreation for "
                              << state.describe_target();
         }
@@ -5734,6 +5735,10 @@ namespace VDISPLAY_SUNSHINE {
     std::stop_token stop_token = {},
     OpenRecoveryBehavior recovery_behavior = OpenRecoveryBehavior::recover_driver
   ) {
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(
+      display_helper::borrow::helper_process().load(std::memory_order_acquire), [&] { return stop_token.stop_requested(); }
+    );
+    if (!borrowed_output_mutation) return false;
     std::unique_lock lifecycle_lock(g_watchdog_lifecycle_mutex, std::defer_lock);
     if (!lock_watchdog_lifecycle(lifecycle_lock, stop_token)) return false;
     auto transport = control_transport_snapshot();
@@ -7144,7 +7149,7 @@ namespace VDISPLAY_SUNSHINE {
                 default: return VDISPLAY::catalog_policy::ownership::failed;
               }
             },
-            [&] { return remove_virtual_display_impl(guid, false, stop_token); }
+            [&] { return remove_virtual_display_impl(guid, false, stop_token, preserve_peer_displays); }
           );
           if (reconciliation == VDISPLAY::catalog_policy::reconciliation::failed) {
             allow_driver_recovery = false;
@@ -7195,7 +7200,7 @@ namespace VDISPLAY_SUNSHINE {
                 << "Securely releasing the prior owned virtual display before "
                 << (replace_existing ? "replacement" : "render-adapter-safe recreation")
                 << " (guid=" << requested_uuid.string() << ").";
-              if (!remove_virtual_display_impl(guid, false, stop_token)) {
+              if (!remove_virtual_display_impl(guid, false, stop_token, preserve_peer_displays)) {
                 allow_driver_recovery = false;
                 return std::nullopt;
               }
@@ -7489,7 +7494,7 @@ namespace VDISPLAY_SUNSHINE {
                 )) {
               if (reclaimed_for_reuse) {
                 BOOST_LOG(warning) << "Replacing the securely reclaimed Sunshine virtual display because its in-process render-adapter request provenance became stale.";
-                if (!remove_virtual_display_impl(guid, false, stop_token)) {
+                if (!remove_virtual_display_impl(guid, false, stop_token, preserve_peer_displays)) {
                   BOOST_LOG(error) << "Failed to remove the securely owned stale-provenance Sunshine virtual display.";
                   allow_driver_recovery = false;
                 }
@@ -7561,7 +7566,7 @@ namespace VDISPLAY_SUNSHINE {
       );
 
       const auto rollback_created_display = [&] {
-        if (!remove_virtual_display_impl(guid, false, stop_token)) {
+        if (!remove_virtual_display_impl(guid, false, stop_token, preserve_peer_displays)) {
           BOOST_LOG(warning) << "Virtual display creation cleanup failed for guid=" << requested_uuid.string() << '.';
         }
       };
@@ -7985,14 +7990,14 @@ namespace VDISPLAY_SUNSHINE {
 
       if (stop_token.stop_requested()) {
         if (!result->reused_existing) {
-          (void) remove_virtual_display_impl(guid, false, stop_token);
+          (void) remove_virtual_display_impl(guid, false, stop_token, preserve_peer_displays);
         }
         return std::nullopt;
       }
       if (allow_pending_enumeration) {
         if (!track_virtual_display_created(requested_uuid)) {
           BOOST_LOG(error) << "Sunshine encoder-probe display ownership could not be published.";
-          (void) remove_virtual_display_impl(guid, false, stop_token);
+          (void) remove_virtual_display_impl(guid, false, stop_token, preserve_peer_displays);
           return std::nullopt;
         }
         return result;
@@ -8001,7 +8006,7 @@ namespace VDISPLAY_SUNSHINE {
       if (confirm_virtual_display_persistence(*result, width, height, stop_token)) {
         if (stop_token.stop_requested()) {
           if (!result->reused_existing) {
-            (void) remove_virtual_display_impl(guid, false, stop_token);
+            (void) remove_virtual_display_impl(guid, false, stop_token, preserve_peer_displays);
           }
           return std::nullopt;
         }
@@ -8043,7 +8048,7 @@ namespace VDISPLAY_SUNSHINE {
           }
           if (stop_token.stop_requested()) {
             if (!result->reused_existing) {
-              (void) remove_virtual_display_impl(guid, false, stop_token);
+              (void) remove_virtual_display_impl(guid, false, stop_token, preserve_peer_displays);
             }
             return std::nullopt;
           }
@@ -8111,13 +8116,13 @@ namespace VDISPLAY_SUNSHINE {
         }
         if (stop_token.stop_requested()) {
           if (!result->reused_existing) {
-            (void) remove_virtual_display_impl(guid, false, stop_token);
+            (void) remove_virtual_display_impl(guid, false, stop_token, preserve_peer_displays);
           }
           return std::nullopt;
         }
         if (!track_virtual_display_created(requested_uuid)) {
           BOOST_LOG(error) << "Sunshine virtual display survived creation but its render-adapter request provenance could not be validated.";
-          (void) remove_virtual_display_impl(guid, false, stop_token);
+          (void) remove_virtual_display_impl(guid, false, stop_token, preserve_peer_displays);
           return std::nullopt;
         }
         return result;
@@ -8125,7 +8130,7 @@ namespace VDISPLAY_SUNSHINE {
 
       if (stop_token.stop_requested()) {
         if (!result->reused_existing) {
-          (void) remove_virtual_display_impl(guid, false, stop_token);
+          (void) remove_virtual_display_impl(guid, false, stop_token, preserve_peer_displays);
         }
         return std::nullopt;
       }
@@ -8313,7 +8318,8 @@ namespace VDISPLAY_SUNSHINE {
   static bool remove_virtual_display_impl(
     const GUID &guid,
     bool cancel_recovery_monitor,
-    std::stop_token stop_token
+    std::stop_token stop_token,
+    bool preserve_peer_displays
   ) {
     const auto cancelled = [&] { return cancel_recovery_monitor && stop_token.stop_requested(); };
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(
@@ -8326,7 +8332,7 @@ namespace VDISPLAY_SUNSHINE {
     // orphan the display the cancelled recovery just created. External
     // removal, by contrast, may abandon before opening a new transport.
     const std::stop_token reopen_stop_token = cancel_recovery_monitor ? stop_token : std::stop_token {};
-    const auto reopen_recovery_behavior = cancel_recovery_monitor ?
+    const auto reopen_recovery_behavior = cancel_recovery_monitor || preserve_peer_displays ?
                                             OpenRecoveryBehavior::transport_only :
                                             OpenRecoveryBehavior::recover_driver;
     std::unique_lock operation_lock(g_virtual_display_operation_mutex, std::defer_lock);

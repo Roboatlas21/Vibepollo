@@ -356,7 +356,7 @@ namespace VDISPLAY_SUNSHINE {
   }
   bool monitor_should_abort(const RecoveryMonitorState &state, std::stop_token token) { return state.abort || token.stop_requested(); }
   void setWatchdogFeedingEnabled(bool) {}
-  bool remove_virtual_display_impl(GUID, bool, std::stop_token) { return true; }
+  bool remove_virtual_display_impl(GUID, bool, std::stop_token, bool = false) { return true; }
 
   struct VirtualDisplayCreationResult {
     std::optional<std::wstring> display_name {L"\\\\.\\DISPLAY9"};

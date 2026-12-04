@@ -2492,9 +2492,10 @@ namespace nvhttp {
           physical_budget -= std::min(physical_budget, finished - started);
           physical_probe_timed_out |= finished >= deadline;
         });
-        // An outstanding restore can move the output after even a read-only
-        // probe succeeds. Only pin against a topology the helper won't replace.
-        if (cancelled() || display_helper_integration::restore_in_progress(cancelled, deadline)) return false;
+        if (cancelled()) return false;
+        const bool restore_pending = display_helper_integration::restore_in_progress(cancelled, deadline);
+        if (cancelled() || (restore_pending && !can_fall_back)) return false;
+        const bool needs_replacement = restore_pending || physical_fallback->display_apply_pending;
         auto candidates = physical_fallback->candidates;
         auto replacement_topology = physical_fallback->topology;
         bool probe_live_desktop = false;
@@ -2502,6 +2503,7 @@ namespace nvhttp {
           if (const auto current = display_helper_integration::capture_current_topology()) {
             // Preserve newly attached outputs, including their clone group when
             // it contains a saved physical monitor. Probe only known physical IDs.
+            bool unclassified_output = false;
             for (const auto &group : *current) {
               std::vector<std::string> live_clone;
               bool has_new_output = false;
@@ -2511,8 +2513,9 @@ namespace nvhttp {
                 });
                 if (saved == replacement_topology.end()) {
                   const auto managed = VDISPLAY::is_any_managed_virtual_display_output(id);
-                  if (managed == true) continue;
-                  if (managed == false) candidates.push_back(id);
+                  if (!managed) unclassified_output = true;
+                  if (managed != false) continue;
+                  candidates.push_back(id);
                   has_new_output = true;
                 }
                 live_clone.push_back(id);
@@ -2531,7 +2534,10 @@ namespace nvhttp {
               replacement_topology.insert(destination, std::move(live_clone));
               std::erase_if(replacement_topology, [](const auto &saved) { return saved.empty(); });
             }
-            probe_live_desktop = !physical_fallback->display_apply_pending && *current == replacement_topology;
+            // A read-only probe can leave an unknown output alone. A forced
+            // replacement would have to decide whether to keep it active.
+            if (unclassified_output && needs_replacement) return false;
+            probe_live_desktop = !needs_replacement && (unclassified_output || *current == replacement_topology);
           }
         } else {
           probe_live_desktop = true;
@@ -2545,6 +2551,9 @@ namespace nvhttp {
           }
           if (candidates.empty()) return false;
         }
+        // Only supersede an outstanding restore when we can replace its layout.
+        if (restore_pending && !display_helper_integration::disarm_pending_restore(cancelled, deadline, true)) return false;
+        if (cancelled()) return false;
         physical_attempted = true;
         physical_probe_allowed = false;
 

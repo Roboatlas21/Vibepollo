@@ -3473,7 +3473,10 @@ namespace video {
           pending_switch_output = private_capture.select_switch(
             encoder.platform_formats->dev_type, manual_switch_selection, *requested, display_names
           );
-          if (capture_target && pending_switch_output) continue;
+          if (capture_target && pending_switch_output) {
+            display_retry_failures = 0;
+            continue;
+          }
         }
       }
       if (!refreshed) return;
@@ -3895,7 +3898,10 @@ namespace video {
                   pending_switch_output = private_capture.select_switch(
                     encoder.platform_formats->dev_type, manual_switch_selection, *requested, display_names
                   );
-                  if (capture_target && pending_switch_output) continue;
+                  if (capture_target && pending_switch_output) {
+                    display_retry_failures = 0;
+                    continue;
+                  }
                 }
               }
               if (!refreshed) return;
@@ -6447,7 +6453,10 @@ namespace video {
           pending_switch_output = private_capture.select_switch(
             encoder.platform_formats->dev_type, manual_switch_selection, *requested, display_names
           );
-          if (capture_target && pending_switch_output) continue;
+          if (capture_target && pending_switch_output) {
+            display_retry_failures = 0;
+            continue;
+          }
         }
       }
       if (!refreshed) return encode_e::error;
