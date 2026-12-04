@@ -2408,6 +2408,12 @@ namespace display_helper_integration {
           if (verification_ticket) verification_ticket->mutation_possible = true;
           ok = platf::display_helper_client::send_revert();
         }
+        if (ok) {
+          // A dispatched restore needs its own generation even without a status ticket.
+          g_restore_generation.fetch_add(1, std::memory_order_acq_rel);
+          g_last_revert_us.store(now_steady_us(), std::memory_order_relaxed);
+          g_restore_expected.store(true, std::memory_order_relaxed);
+        }
         BOOST_LOG(info) << "Display helper: REVERT dispatch result=" << (ok ? "true" : "false");
         clear_active_session();
         return ok;
