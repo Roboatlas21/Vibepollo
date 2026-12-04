@@ -632,6 +632,7 @@ bool selected_display_active = true, recovery_display_active = true, lose_displa
 bool lose_display_during_encoder = false;
 bool physical_active = false, topology_applied = true, restoring = false;
 bool desktop_encoder_ok = true;
+int sampled_encoder_calls = 0;
 bool second_physical_active = false, desktop_can_capture = true, restore_clears_on_disarm = false;
 bool restore_accepts_disarm = false;
 bool restore_starts_after_sample = false, restore_starts_during_sample = false;
@@ -703,10 +704,11 @@ struct remote_display_topology {
  void rollback_normal_game_identity(const std::string &, unsigned) {}
  auto protected_remote_monitor_client_ids() { return protected_peer ? std::vector<int>{1} : std::vector<int>{}; }
 };
-std::vector<std::string> calls;
+std::vector<std::string> calls, hdr_outputs;
 namespace VDISPLAY {
 void applyHdrProfileToOutput(const char *, const char *, const char *id) {
  assert(config::physical_pin == id && calls.back() == "capture");
+ hdr_outputs.push_back(id);
 }
 }
 bool creation_ok = true, apply_ok = true, cache_ok = true, encoder_ok = true;
@@ -774,7 +776,7 @@ int probe_encoders() {
 }
 int probe_startup_encoder(std::stop_token stop, std::optional<platf::adapter_id_t> adapter = std::nullopt) {
  if (stop.stop_requested()) return -1;
- if (sampling_desktop) { assert(adapter); return !desktop_encoder_ok; }
+ if (sampling_desktop) { ++sampled_encoder_calls; assert(adapter); return !desktop_encoder_ok; }
  if (!adapter) return probe_encoders();
  calls.push_back("physical_encoder");
  return !encoder_ok;
@@ -910,7 +912,7 @@ int main() {
  bool last_preapplied = false, last_physical_fallback = false, last_encoder_failed = false;
  unsigned last_identity_token = 0;
  auto run = [&](std::vector<video::capture_probe_result_e> results, bool may_change = true, bool input = false, bool secondary = false, bool use_pin = true, std::optional<std::string> virtual_id = std::nullopt, bool sample = false, bool encoder_failed = false, bool virtual_creation_failed = false, bool encoder_deferred = false) {
-  calls.clear(); video::results = std::move(results); config::physical_pin.reset();
+  calls.clear(); hdr_outputs.clear(); video::results = std::move(results); config::physical_pin.reset();
   auto session = std::make_shared<rtsp_stream::launch_session_t>();
   session->input_only = input; session->secondary_game_client = secondary;
   std::optional<std::string> output = use_pin ? std::optional<std::string>{"physical"} : std::nullopt; config::output = output;
@@ -1040,14 +1042,15 @@ int main() {
  auto run_with_desktop = [&](std::vector<video::capture_probe_result_e> results, bool encoder_failed = false, bool encoder_deferred = false) {
   return run(std::move(results), true, false, false, true, "selected-virtual", true, encoder_failed, false, encoder_deferred);
  };
- display_helper_integration::snapshot_completed = false;
  desktop_encoder_ok = false;
+ sampled_encoder_calls = 0;
  rtsp_physical_fallback_t no_physical_encoder {capture_clock::now() + std::chrono::seconds(8)};
  sampling_desktop = true;
  no_physical_encoder.remember_desktop(rtsp_stream::launch_session_t {});
  sampling_desktop = false;
- assert(!no_physical_encoder.physical_capture_ready && no_physical_encoder.virtual_deadline() == no_physical_encoder.normal_deadline);
+ assert(sampled_encoder_calls > 0 && !no_physical_encoder.physical_capture_ready && no_physical_encoder.virtual_deadline() == no_physical_encoder.normal_deadline);
  desktop_encoder_ok = true;
+ display_helper_integration::snapshot_completed = false;
  rtsp_physical_fallback_t unconfirmed {capture_clock::now() + std::chrono::seconds(8)};
  unconfirmed.remember_desktop(rtsp_stream::launch_session_t {});
  assert(unconfirmed.topology.empty() && !unconfirmed.physical_capture_ready);
@@ -1242,11 +1245,13 @@ int main() {
  physical_probe_times = {400ms};
  assert(run_with_desktop({ready}) && last_physical_fallback);
  assert(capture_clock::now() == capture_clock::time_point{16400ms});
+ assert(hdr_outputs == std::vector<std::string>{"physical-2"});
+ assert(std::find(calls.begin(), calls.end(), "physical_encoder") != calls.end());
  assert(std::find(calls.begin(), calls.end(), "create") < std::find(calls.begin(), calls.end(), "physical_encoder"));
  assert(calls.back() == "capture");
  physical_probe_times = {2000ms};
  assert(!run_with_desktop({ready}) && !last_physical_fallback);
- assert(std::count(calls.begin(), calls.end(), "physical_hdr") == 0);
+ assert(hdr_outputs.empty());
  startup_elapsed = creation_time = 0ms;
  // Failed creation and encoder probes must not jump straight to physical.
  assert(run({ready}, true, false, false, true, std::nullopt, true, false, true));
@@ -1259,16 +1264,18 @@ int main() {
  assert(std::count(calls.begin(), calls.end(), "create") == 1);
  cache_ok = true;
  assert(run_with_desktop({no_frame, no_frame, ready}) && last_physical_fallback);
+ assert(std::find(calls.begin(), calls.end(), "physical_encoder") != calls.end());
  assert(std::find(calls.begin(), calls.end(), "apply") < std::find(calls.begin(), calls.end(), "physical_encoder"));
  selected_display_active = false;
  creation_ok = false;
  assert(run({ready}, true, false, false, true, std::nullopt, true, false, true));
  assert(last_physical_fallback && config::physical_pin == "physical-2");
+ assert(std::find(calls.begin(), calls.end(), "physical_encoder") != calls.end());
  assert(std::find(calls.begin(), calls.end(), "create") < std::find(calls.begin(), calls.end(), "physical_encoder"));
  protected_peer = true;
  assert(run({ready}, true, false, false, true, std::nullopt, true, false, true));
  assert(last_physical_fallback && std::count(calls.begin(), calls.end(), "physical_apply") == 0);
- assert(std::count(calls.begin(), calls.end(), "physical_hdr") == 0);
+ assert(hdr_outputs.empty());
  protected_peer = false;
  creation_ok = true;
  selected_display_active = true;

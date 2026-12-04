@@ -2887,7 +2887,10 @@ namespace nvhttp {
           display_helper_integration::ApplyRetryPolicy::StreamStart,
           deadline
         );
-        if (physical_fallback) physical_fallback->display_apply_pending |= ticket.mutation_possible;
+        if (physical_fallback) {
+          physical_fallback->display_apply_pending = !session->display_config_preapplied &&
+            (physical_fallback->display_apply_pending || ticket.mutation_possible);
+        }
         if (!session->display_config_preapplied) {
           BOOST_LOG(warning) << "Exclusive display setup was not confirmed; checking capture on the recovery display before failing.";
         }
@@ -6636,7 +6639,7 @@ namespace nvhttp {
             display_startup_cancelled,
             display_helper_integration::ApplyRetryPolicy::StreamStart,
             physical_fallback.virtual_deadline());
-          physical_fallback.display_apply_pending = ticket.mutation_possible;
+          physical_fallback.display_apply_pending = !applied && ticket.mutation_possible;
           launch_session->display_config_preapplied = applied;
           if (!applied) {
             BOOST_LOG(warning) << "Display helper: display setup did not complete. Checking capture readiness before launch.";
@@ -7527,7 +7530,7 @@ namespace nvhttp {
             display_startup_cancelled,
             display_helper_integration::ApplyRetryPolicy::StreamStart,
             physical_fallback.virtual_deadline());
-          physical_fallback.display_apply_pending = ticket.mutation_possible;
+          physical_fallback.display_apply_pending = !applied && ticket.mutation_possible;
           if (!applied) {
             BOOST_LOG(warning) << "Display helper: display setup did not complete. Checking capture readiness before resume.";
           }
