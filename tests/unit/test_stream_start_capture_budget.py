@@ -97,6 +97,11 @@ int main() {
   reset_display(output,0,"display",{});
   check(platf::attempts==2 && sleeps==std::vector{0ms,0ms},"expired budget must not extend retries or sleep");
   setup();
+  publish(ApplyRetryPolicy::StreamStart, Clock::now()-1ms);
+  reset_display(output,0,"display",{},7);
+  check(platf::attempts==5 && sleeps==std::vector{300ms,400ms,500ms,600ms,700ms},
+        "verified physical fallback must get its ordinary settling retries");
+  setup();
   publish(ApplyRetryPolicy::Full, Clock::now()+10s);
   check(!remaining_stream_start_budget(),"full apply clears the bounded budget");
   publish(ApplyRetryPolicy::StreamStart, Clock::now()+250ms, false);

@@ -860,6 +860,18 @@ namespace {
            gate.runtime_is_idle();
   }
 
+  bool cancelled_initialization_retains_its_watchdog() {
+    amf::lifecycle::native_runtime_gate_t gate;
+    if (!gate.try_begin_initialization()) return false;
+    const auto completed = gate.current_initialization_generation();
+    gate.cancel_initialization();
+    if (!gate.try_begin_initialization()) return false;
+    const auto active = gate.current_initialization_generation();
+    const auto deadline = std::chrono::steady_clock::now() + 2ms;
+    if (gate.quarantine_initialization_if_stalled(completed, deadline) || gate.is_quarantined()) return false;
+    return gate.quarantine_initialization_if_stalled(active, deadline) && gate.is_quarantined();
+  }
+
   bool teardown_gate_contention_respects_its_deadline() {
     amf::lifecycle::native_runtime_gate_t gate;
     if (!gate.try_begin_initialization()) return false;
@@ -952,6 +964,7 @@ int main() {
     {"timed_out_worker_handoff_reaps_on_the_producer_thread", timed_out_worker_handoff_reaps_on_the_producer_thread},
     {"ready_handoff_rechecks_deadline_and_cancellation", ready_handoff_rechecks_deadline_and_cancellation},
     {"normal_cancellation_does_not_quarantine_the_runtime", normal_cancellation_does_not_quarantine_the_runtime},
+    {"cancelled_initialization_retains_its_watchdog", cancelled_initialization_retains_its_watchdog},
     {"teardown_gate_contention_respects_its_deadline", teardown_gate_contention_respects_its_deadline},
     {"smart_access_video_avoids_aggressive_low_latency_driver_path", smart_access_video_avoids_aggressive_low_latency_driver_path},
     {"concurrent_native_session_remains_usable", concurrent_native_session_remains_usable},
@@ -1120,6 +1133,10 @@ TEST(SunshineNativeAmfReview, ReadyHandoffRechecksDeadlineAndCancellation) {
 
 TEST(SunshineNativeAmfReview, NormalCancellationDoesNotQuarantineRuntime) {
   EXPECT_TRUE(normal_cancellation_does_not_quarantine_the_runtime());
+}
+
+TEST(SunshineNativeAmfReview, CancelledInitializationRetainsItsWatchdog) {
+  EXPECT_TRUE(cancelled_initialization_retains_its_watchdog());
 }
 
 TEST(SunshineNativeAmfReview, TeardownGateContentionRespectsDeadline) {

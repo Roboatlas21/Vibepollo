@@ -210,6 +210,7 @@ int main() {
 '''
 
 manual_switch = common + r'''
+#include "src/capture_recovery.h"
 #include "src/video_policy.h"
 #ifndef _WIN32
 #define _WIN32 1
@@ -226,12 +227,22 @@ namespace platf {
 using mem_type_e = int;
 auto display_names(mem_type_e) { return std::vector<std::string>{"physical-pin", "other-monitor"}; }
 }
+namespace display_device { enum class DeviceEnumerationDetail { Minimal }; }
+namespace display_helper_integration {
+struct device_t { std::string m_display_name, m_device_id; };
+bool enumeration_available = true;
+std::optional<std::vector<device_t>> enumerate_devices(display_device::DeviceEnumerationDetail) {
+ if (!enumeration_available) return std::nullopt;
+ return std::vector<device_t>{{"physical-pin", "physical-id"}, {"other-monitor", "other-id"}};
+}
+}
 namespace video::policy {
 ''' + function((root / 'src/video_policy.cpp').read_text(), '  std::optional<std::string> select_manual_display_output(') + r'''
 }
 struct capture_worker {
 ''' + (function((root / 'src/video.cpp').read_text(), '    std::optional<std::string> select_switch(')
        .replace('policy::', 'video::policy::')
+       .replace('capture_recovery::', 'video::capture_recovery::')
        .replace('time_point deadline', 'time_point deadline [[maybe_unused]]')) + r'''
 };
 int main() {
@@ -241,6 +252,10 @@ int main() {
  assert(!worker.select_switch(0, process_preferred, -1, pinned) && config::pin);
  assert(!worker.select_switch(0, exact_output, 1, pinned) && config::pin);
  assert(!worker.select_switch(0, process_preferred, 0, pinned) && config::pin);
+ assert(!worker.select_switch(0, process_preferred, 0, {}) && config::pin);
+ display_helper_integration::enumeration_available = false;
+ assert(!worker.select_switch(0, process_preferred, 1, {}) && config::pin);
+ display_helper_integration::enumeration_available = true;
  assert(worker.select_switch(0, process_preferred, 1, {}) == "other-monitor");
  assert(!config::pin && config::override_name == "other-monitor");
 }
@@ -407,6 +422,8 @@ struct capture_clock : std::chrono::steady_clock {
 std::chrono::milliseconds creation_time {0};
 std::chrono::milliseconds startup_elapsed {0};
 std::chrono::milliseconds restore_check_elapsed {0};
+std::chrono::milliseconds selected_output_lookup_delay {0};
+bool selected_output_probed = false;
 std::vector<std::chrono::milliseconds> physical_probe_times;
 capture_clock::time_point last_recovery_deadline;
 capture_clock::time_point last_physical_apply_deadline;
@@ -427,7 +444,13 @@ struct SingleDisplayConfiguration {
  DevicePreparation m_device_prep;
 };
 std::optional<std::string> active_display_name_for_device_id(const std::string &device_id) {
- if (device_id == "selected-virtual" && selected_display_active) return "selected-display";
+ if (device_id == "selected-virtual" && selected_display_active) {
+  if (selected_output_probed) {
+   capture_clock::time += selected_output_lookup_delay;
+   selected_output_probed = false;
+  }
+  return "selected-display";
+ }
  if (device_id == "virtual" && recovery_display_active) return "virtual";
  if (device_id == "physical-2" && physical_active) return "physical-name-2";
  if (device_id == "physical-1" && second_physical_active) return "physical-name-1";
@@ -478,6 +501,7 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<platf
   first_probed_output = config.capture_source == capture_source_e::exact_output ? config.capture_output : std::nullopt;
  }
  if (config.capture_output == "selected-display" && lose_display_during_open) selected_display_active = false;
+ if (config.capture_output == "selected-display" && selected_output_lookup_delay.count() > 0) selected_output_probed = true;
  auto result = results.front(); results.erase(results.begin()); return result;
 }
 bool clear_pending_virtual_display_adapter_hint(unsigned) { calls.push_back("clear_hint"); return true; }
@@ -622,6 +646,10 @@ int main() {
  };
  assert(run_virtual({ready}));
  assert(video::first_probed_output == "selected-display" && calls.size() == 1);
+ selected_output_lookup_delay = std::chrono::seconds(8);
+ assert(run({ready, ready}, true, false, false, true, "selected-virtual", true));
+ assert(std::count(calls.begin(), calls.end(), "create") == 1);
+ selected_output_lookup_delay = std::chrono::milliseconds(0);
  assert(run_virtual({capture_failed})); // An active virtual display may be on the secure desktop.
  assert(video::first_probed_output == "selected-display" && calls.size() == 1);
  lose_display_during_open = true;

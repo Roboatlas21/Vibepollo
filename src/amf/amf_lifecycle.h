@@ -57,6 +57,7 @@ namespace amf::lifecycle {
         return false;
       }
       initialization_in_progress = true;
+      ++initialization_generation;
       return true;
     }
 
@@ -82,6 +83,26 @@ namespace amf::lifecycle {
       std::lock_guard lock(mutex);
       quarantined = true;
       state_changed.notify_all();
+    }
+
+    std::uint64_t current_initialization_generation() const {
+      std::lock_guard lock(mutex);
+      return initialization_generation;
+    }
+
+    bool quarantine_initialization_if_stalled(
+      std::uint64_t generation,
+      std::chrono::steady_clock::time_point deadline
+    ) {
+      std::unique_lock lock(mutex);
+      if (state_changed.wait_until(lock, deadline, [&] {
+            return quarantined || !initialization_in_progress || initialization_generation != generation;
+          })) {
+        return false;
+      }
+      quarantined = true;
+      state_changed.notify_all();
+      return true;
     }
 
     template<typename Clock, typename Duration>
@@ -148,6 +169,7 @@ namespace amf::lifecycle {
     std::condition_variable state_changed;
     bool quarantined = false;
     bool initialization_in_progress = false;
+    std::uint64_t initialization_generation = 0;
     std::size_t pending_teardowns = 0;
     std::size_t teardowns_in_progress = 0;
   };

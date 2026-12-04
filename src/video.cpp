@@ -2976,7 +2976,8 @@ namespace video {
     std::optional<std::chrono::steady_clock::time_point> settle_deadline;
     const auto ms_since_apply = display_helper_integration::ms_since_last_apply();
     if (ms_since_apply < 5000) {
-      const auto stream_start_budget = display_helper_integration::remaining_stream_start_budget();
+      // A verified physical pin gets its normal retries after virtual startup ends.
+      const auto stream_start_budget = required_adapter ? std::nullopt : display_helper_integration::remaining_stream_start_budget();
       if (!stream_start_budget || *stream_start_budget > 0ms) {
         max_attempts = 5;
         base_delay = 300ms;
@@ -3238,16 +3239,23 @@ namespace video {
       std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + 3s
     ) {
 #ifdef _WIN32
-      if (requested >= 0 && selection == policy::capture_selection_e::process_preferred && config::runtime_physical_capture_output()) {
-        const auto chosen = policy::select_manual_display_output(selection, requested, platf::display_names(dev_type));
-        if (chosen && !chosen->empty() && std::none_of(current_names.begin(), current_names.end(), [&](const auto &current) {
-              return boost::iequals(current, *chosen);
-            })) {
-          // Only an explicit choice from the normal monitor list releases the pin.
-          config::set_runtime_output_name_override(*chosen);
-          return chosen;
+      if (requested >= 0 && selection == policy::capture_selection_e::process_preferred) {
+        if (const auto pin = config::runtime_physical_capture_output()) {
+          const auto chosen = policy::select_manual_display_output(selection, requested, platf::display_names(dev_type));
+          if (!chosen) return std::nullopt;
+          const auto devices = display_helper_integration::enumerate_devices(display_device::DeviceEnumerationDetail::Minimal);
+          if (!devices) return std::nullopt;
+          const auto chosen_id = capture_recovery::resolve_device_id_for_output(
+            *chosen, *devices,
+            [](const auto &device) -> const std::string & { return device.m_display_name; },
+            [](const auto &device) -> const std::string & { return device.m_device_id; }
+          );
+          if (chosen_id && !boost::iequals(*chosen_id, *pin)) {
+            config::set_runtime_output_name_override(*chosen);
+            return chosen;
+          }
+          return std::nullopt;
         }
-        return std::nullopt;
       }
 #endif
 #ifdef SUNSHINE_BUILD_DRM
@@ -4857,6 +4865,20 @@ namespace video {
     std::shared_ptr<platf::display_t> display_lease,
     std::string_view reason);
 
+  void watch_cancelled_amf_initialization(std::uint64_t generation, std::chrono::steady_clock::time_point deadline) {
+    // Cancellation releases the caller while the worker still owns the fence.
+    // Watch that generation so a later initialization cannot be quarantined by it.
+    try {
+      std::thread([generation, deadline] {
+        if (native_amf_lifecycle_gate.quarantine_initialization_if_stalled(generation, deadline)) {
+          BOOST_LOG(error) << "AMF: cancelled initialization exceeded the vendor deadline"sv;
+        }
+      }).detach();
+    } catch (const std::system_error &err) {
+      BOOST_LOG(warning) << "AMF: could not continue the cancelled initialization watchdog: " << err.what();
+    }
+  }
+
   std::unique_ptr<amf_encode_session_t> make_amf_encode_session(
     const config_t &client_config,
     std::unique_ptr<platf::amf_encode_device_t> encode_device,
@@ -4924,6 +4946,7 @@ namespace video {
     const auto colorspace = encode_device->colorspace;
     auto worker_failure = std::make_shared<amf::lifecycle::initialization_failure_e>(
       amf::lifecycle::initialization_failure_e::device_or_capture);
+    const auto generation = native_amf_lifecycle_gate.current_initialization_generation();
     std::thread initialization_thread;
     try {
       initialization_thread = std::thread {
@@ -4979,7 +5002,8 @@ namespace video {
         native_amf_lifecycle_gate.quarantine_initialization();
         BOOST_LOG(error) << "AMF: native encoder initialization exceeded the vendor deadline; worker will reap ownership"sv;
       } else {
-        BOOST_LOG(info) << "AMF: native encoder initialization cancelled; worker will reap ownership without quarantining AMD"sv;
+        watch_cancelled_amf_initialization(generation, deadline);
+        BOOST_LOG(info) << "AMF: native encoder initialization cancelled; worker will reap ownership"sv;
       }
       initialization_thread.detach();
       return nullptr;
@@ -5219,6 +5243,7 @@ namespace video {
     prepared_bundle.hdr_metadata = prepared_device->hdr_metadata;
     auto display_lease = prepared_device->release_display_lease_for_initialization();
     auto handoff = std::make_shared<amf::lifecycle::worker_handoff_t<legacy_amf_session_bundle_t>>();
+    const auto generation = native_amf_lifecycle_gate.current_initialization_generation();
     std::thread initialization_thread;
     try {
       initialization_thread = std::thread {
@@ -5261,7 +5286,8 @@ namespace video {
         native_amf_lifecycle_gate.quarantine_initialization();
         BOOST_LOG(error) << "AMF: complete D3D/FFmpeg initialization exceeded the vendor deadline; worker will reap ownership"sv;
       } else {
-        BOOST_LOG(info) << "AMF: FFmpeg initialization cancelled; worker will reap ownership without quarantining AMD"sv;
+        watch_cancelled_amf_initialization(generation, deadline);
+        BOOST_LOG(info) << "AMF: FFmpeg initialization cancelled; worker will reap ownership"sv;
       }
       initialization_thread.detach();
       return std::nullopt;

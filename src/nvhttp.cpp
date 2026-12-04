@@ -2450,6 +2450,7 @@ namespace nvhttp {
           // Windows can withdraw or rename the target while capture opens it.
           return video::capture_probe_result_e::display_unavailable;
         }
+        if (capture_shutdown_requested() || capture_clock::now() >= deadline) return no_frame;
         return result;
       };
       const bool protected_peers = !remote_display_topology::instance().protected_remote_monitor_client_ids().empty();
@@ -2621,6 +2622,7 @@ namespace nvhttp {
       const auto initial = virtual_requested && (session->virtual_display_failed || encoder_probe_failed) ?
                              display_unavailable :
                              (encoder_probe_failed ? encoder_unavailable : probe_session_capture(virtual_deadline));
+      if (capture_shutdown_requested()) return false;
       const bool short_deadline_expired = virtual_requested && can_fall_back && physical_fallback->physical_capture_ready &&
                                           capture_clock::now() >= virtual_deadline;
       if (short_deadline_expired) {
