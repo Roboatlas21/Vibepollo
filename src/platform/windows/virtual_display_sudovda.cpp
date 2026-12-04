@@ -4466,11 +4466,15 @@ namespace VDISPLAY_SUDOVDA {
     (void) hdr_requested;
     constexpr int kMaxInitializationAttempts = 3;
     const auto requested_uuid = guid_to_uuid(guid);
+    const bool feed_requested = g_watchdog_feed_requested.load(std::memory_order_acquire);
     const auto open_driver = [&] {
       if (open_vdisplay_device_with_status(stop_token, allow_reinstall) != DRIVER_STATUS::OK) return false;
-      if (!stop_token.stop_possible() || start_ping_thread_impl(proc::onVDisplayWatchdogFailed, stop_token)) return true;
-      proc::onVDisplayWatchdogFailed();
-      return false;
+      if (stop_token.stop_possible() && !start_ping_thread_impl(proc::onVDisplayWatchdogFailed, stop_token)) {
+        proc::onVDisplayWatchdogFailed();
+        return false;
+      }
+      if (feed_requested) setWatchdogFeedingEnabled(true);
+      return true;
     };
 
     for (int attempt = 1; attempt <= kMaxInitializationAttempts; ++attempt) {

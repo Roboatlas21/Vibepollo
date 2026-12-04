@@ -3008,6 +3008,11 @@ namespace video {
     }
   }
 
+  struct physical_capture_target_t {
+    std::string device_id;
+    platf::adapter_id_t adapter;
+  };
+
   /**
    * @brief Update the list of display names before or during a stream.
    * @details This will attempt to keep `current_display_index` pointing at the same display.
@@ -3023,9 +3028,9 @@ namespace video {
     const std::size_t consecutive_failures = 0,
     [[maybe_unused]] const config_t *capture_config = nullptr,
     const bool require_exact_output = false,
-    std::optional<platf::adapter_id_t> *capture_adapter = nullptr
+    std::optional<physical_capture_target_t> *capture_target = nullptr
   ) {
-    if (capture_adapter) capture_adapter->reset();
+    if (capture_target) capture_target->reset();
     const auto runtime_output_override = config::runtime_output_name_override();
     const bool log_failure = policy::should_log_display_retry(consecutive_failures);
 #ifdef _WIN32
@@ -3039,7 +3044,7 @@ namespace video {
         }
         if (const auto output = display_device::active_display_name_for_device_id(*pin)) {
           if (const auto adapter = platf::resolve_output_adapter(*output)) {
-            if (capture_adapter) *capture_adapter = adapter_id_from_luid(*adapter.luid);
+            if (capture_target) *capture_target = physical_capture_target_t {*pin, adapter_id_from_luid(*adapter.luid)};
             display_names.push_back(*output);
             current_display_index = 0;
           }
@@ -3196,6 +3201,21 @@ namespace video {
     return true;
   }
 
+  void check_physical_capture_target(
+    [[maybe_unused]] std::shared_ptr<platf::display_t> &display,
+    [[maybe_unused]] const std::optional<physical_capture_target_t> &target,
+    [[maybe_unused]] const std::string &opened_name
+  ) {
+#ifdef _WIN32
+    if (display && target) {
+      const auto name = display_device::active_display_name_for_device_id(target->device_id);
+      if (!name || !boost::iequals(*name, opened_name) || display->capture_adapter_id() != target->adapter) {
+        display.reset();
+      }
+    }
+#endif
+  }
+
   // The normal game keeps its shared capture worker. Only an explicit monitor
   // switch can replace its reserved connector with a different desktop.
   struct private_capture_t {
@@ -3216,6 +3236,19 @@ namespace video {
       int requested, const std::vector<std::string> &current_names,
       std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + 3s
     ) {
+#ifdef _WIN32
+      if (requested >= 0 && selection == policy::capture_selection_e::process_preferred && config::runtime_physical_capture_output()) {
+        const auto chosen = policy::select_manual_display_output(selection, requested, platf::display_names(dev_type));
+        if (chosen && !chosen->empty() && std::none_of(current_names.begin(), current_names.end(), [&](const auto &current) {
+              return boost::iequals(current, *chosen);
+            })) {
+          // Only an explicit choice from the normal monitor list releases the pin.
+          config::set_runtime_output_name_override(*chosen);
+          return chosen;
+        }
+        return std::nullopt;
+      }
+#endif
 #ifdef SUNSHINE_BUILD_DRM
       if (output && requested >= 0) {
         // F-keys refer to the normal backend's published order. Only an explicit
@@ -3410,9 +3443,9 @@ namespace video {
       const auto exact_output = capture_config.capture_source == capture_source_e::exact_output;
       const auto required_output = exact_output ? capture_config.capture_output : std::nullopt;
       const bool log_display_retry = policy::should_log_display_retry(display_retry_failures);
-      std::optional<platf::adapter_id_t> capture_adapter;
+      std::optional<physical_capture_target_t> capture_target;
       if (!refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, required_output,
-                           display_retry_failures, &capture_config, exact_output, &capture_adapter)) return;
+                           display_retry_failures, &capture_config, exact_output, &capture_target)) return;
 
       const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
         capture_config.capture_source == capture_source_e::active_output ?
@@ -3425,11 +3458,10 @@ namespace video {
       }
 
       if (auto requested = switch_display_event->view_if_newer(switch_display_generation)) {
-        pending_switch_output = video::policy::select_manual_display_output(
-          manual_switch_selection,
-          *requested,
-          display_names
+        pending_switch_output = private_capture.select_switch(
+          encoder.platform_formats->dev_type, manual_switch_selection, *requested, display_names
         );
+        if (capture_target && pending_switch_output) continue;
       }
       if (pending_switch_output) {
         if (auto requested_index = video::policy::resolve_display_output(*pending_switch_output, display_names)) {
@@ -3442,7 +3474,9 @@ namespace video {
         BOOST_LOG(info) << "Capture worker selecting source=" << static_cast<int>(capture_config.capture_source)
                         << " output='" << display_names[display_p] << "'.";
       }
-      disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_config, capture_adapter);
+      disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_config,
+        capture_target ? std::optional {capture_target->adapter} : std::nullopt);
+      check_physical_capture_target(disp, capture_target, display_names[display_p]);
       if (disp) {
         disp->recovery_capture_instance = capture_recovery::observations().begin_capture();
         break;
@@ -3823,13 +3857,13 @@ namespace video {
               }
               const auto exact_output = capture_ctxs.front().config.capture_source == capture_source_e::exact_output;
               const auto required_output = exact_output ? capture_ctxs.front().config.capture_output : std::nullopt;
-              std::optional<platf::adapter_id_t> capture_adapter;
+              std::optional<physical_capture_target_t> capture_target;
               if (!refresh_displays(
                 encoder.platform_formats->dev_type,
                 display_names,
                 display_p,
                 required_output,
-                display_retry_failures, &producer_config, exact_output, &capture_adapter
+                display_retry_failures, &producer_config, exact_output, &capture_target
               )) return;
 
               const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
@@ -3845,11 +3879,10 @@ namespace video {
               // Process any pending display switch with the new list of displays.
               // Negative values mean "reinit only; keep display selection logic intact".
               if (auto requested = switch_display_event->view_if_newer(switch_display_generation)) {
-                pending_switch_output = video::policy::select_manual_display_output(
-                  manual_switch_selection,
-                  *requested,
-                  display_names
+                pending_switch_output = private_capture.select_switch(
+                  encoder.platform_formats->dev_type, manual_switch_selection, *requested, display_names
                 );
+                if (capture_target && pending_switch_output) continue;
               }
               if (pending_switch_output) {
                 if (auto requested_index = video::policy::resolve_display_output(*pending_switch_output, display_names)) {
@@ -3859,7 +3892,9 @@ namespace video {
               }
 
               // reset_display() will sleep between retries
-              reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], producer_config, capture_adapter);
+              reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], producer_config,
+                capture_target ? std::optional {capture_target->adapter} : std::nullopt);
+              check_physical_capture_target(disp, capture_target, display_names[display_p]);
               if (disp) {
                 if (!exact_output) {
                   proc::proc.display_name = display_names[display_p];
@@ -6355,13 +6390,13 @@ namespace video {
       }
       const auto exact_output = synced_session_ctxs.front()->config.capture_source == capture_source_e::exact_output;
       const auto required_output = exact_output ? synced_session_ctxs.front()->config.capture_output : std::nullopt;
-      std::optional<platf::adapter_id_t> capture_adapter;
+      std::optional<physical_capture_target_t> capture_target;
       if (!refresh_displays(
         encoder.platform_formats->dev_type,
         display_names,
         display_p,
         required_output,
-        display_retry_failures, &synced_session_ctxs.front()->config, exact_output, &capture_adapter
+        display_retry_failures, &synced_session_ctxs.front()->config, exact_output, &capture_target
       )) return encode_e::error;
 
       const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
@@ -6377,11 +6412,10 @@ namespace video {
       // Process any pending display switch with the new list of displays.
       // Negative values mean "reinit only; keep display selection logic intact".
       if (auto requested = switch_display_event->view_if_newer(switch_display_generation)) {
-        pending_switch_output = video::policy::select_manual_display_output(
-          manual_switch_selection,
-          *requested,
-          display_names
+        pending_switch_output = private_capture.select_switch(
+          encoder.platform_formats->dev_type, manual_switch_selection, *requested, display_names
         );
+        if (capture_target && pending_switch_output) continue;
       }
       if (pending_switch_output) {
         if (auto requested_index = video::policy::resolve_display_output(*pending_switch_output, display_names)) {
@@ -6391,7 +6425,9 @@ namespace video {
       }
 
       // reset_display() will sleep between retries
-      reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], synced_session_ctxs.front()->config, capture_adapter);
+      reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], synced_session_ctxs.front()->config,
+        capture_target ? std::optional {capture_target->adapter} : std::nullopt);
+      check_physical_capture_target(disp, capture_target, display_names[display_p]);
       if (disp) {
         break;
       }
@@ -7482,6 +7518,7 @@ namespace video {
     const auto type = chosen_encoder ? chosen_encoder->platform_formats->dev_type : platf::mem_type_e::dxgi;
     std::vector<std::string> outputs;
     int selected = -1;
+    std::optional<physical_capture_target_t> capture_target;
     if (config.capture_source == capture_source_e::exact_output) {
       if (!config.capture_output || config.capture_output->empty()) {
         return capture_probe_result_e::display_unavailable;
@@ -7495,9 +7532,8 @@ namespace video {
       }
       selected = 0;
     } else {
-      std::optional<platf::adapter_id_t> pinned_adapter;
-      refresh_displays(type, outputs, selected, std::nullopt, 0, &config, false, &pinned_adapter);
-      if (!physical_adapter) physical_adapter = pinned_adapter;
+      refresh_displays(type, outputs, selected, std::nullopt, 0, &config, false, &capture_target);
+      if (!physical_adapter && capture_target) physical_adapter = capture_target->adapter;
     }
     if (outputs.empty() || selected < 0 || selected >= static_cast<int>(outputs.size())) {
       return capture_probe_result_e::display_unavailable;
@@ -7505,6 +7541,9 @@ namespace video {
     // Match normal capture selection and adapter policy. Never publish a probe
     // as a live capture instance or retain its backend across RTSP admission.
     auto display = platf::display(type, outputs[selected], config, physical_adapter);
+    const bool opened = static_cast<bool>(display);
+    check_physical_capture_target(display, capture_target, outputs[selected]);
+    if (opened && !display) return capture_probe_result_e::display_unavailable;
     if (display) {
       if (physical_adapter && display->capture_adapter_id() != physical_adapter) {
         return capture_probe_result_e::capture_failed;
@@ -7515,6 +7554,8 @@ namespace video {
           return capture_probe_result_e::no_frame;
         }
         if (status != platf::capture_e::ok) return capture_probe_result_e::capture_failed;
+        check_physical_capture_target(display, capture_target, outputs[selected]);
+        if (!display) return capture_probe_result_e::display_unavailable;
       }
       return capture_probe_result_e::ready;
     }

@@ -63,7 +63,11 @@ struct TestClock {
  using duration=std::chrono::steady_clock::duration;
  static inline auto origin=std::chrono::steady_clock::now();
  static inline std::atomic<duration::rep> elapsed_sleeps{0};
- static time_point now(){return time_point((std::chrono::steady_clock::now()-origin)*100+duration(elapsed_sleeps));}
+ static inline bool controlled=false;
+ static time_point now(){
+  const auto elapsed=duration(elapsed_sleeps.load());
+  return time_point(controlled?elapsed:(std::chrono::steady_clock::now()-origin)*100+elapsed);
+ }
  static void sleep_for(duration delay){elapsed_sleeps.fetch_add(delay.count());}
 };
 namespace platf::dxgi {
@@ -76,6 +80,7 @@ std::string generate_guid(){return "data";}
 struct State {
  int phase=-1;bool entered_once=false,framed=false,send_fail=false;std::atomic_int calls{0};
  bool immediate_connect_failure=false;
+ std::vector<TestClock::time_point> attempts;
  int connect_after=1,data_connect_after=1,largest_data_wait=0,largest_ack_wait=0;
  int connections=0,sends=0,acks=0,peeks=0,data_connections=0,disconnects=0;
  std::promise<void> entered;std::shared_future<void> resume;
@@ -110,7 +115,7 @@ class NativePipe:public INamedPipe {
   }
   else{
    ++state->connections;
-   if(state->immediate_connect_failure)return;
+   if(state->immediate_connect_failure){state->attempts.push_back(TestClock::now());return;}
    state->operation(0,timeout);connected=state->connections>=state->connect_after;
   }
  }
@@ -180,8 +185,14 @@ int main(){
  delayed->wait_for_client_connection(5000);
  check(slow->connections==3&&delayed->is_connected(),"slow connection survives bounded polling");
  auto unavailable=std::make_shared<State>();unavailable->immediate_connect_failure=true;
- auto missing=make_pipe(unavailable,live);missing->wait_for_client_connection(200);
- check(!missing->is_connected()&&unavailable->connections<=4,"fast connection errors are paced");
+ auto missing=make_pipe(unavailable,live);
+ TestClock::controlled=true;TestClock::elapsed_sleeps=0;
+ missing->wait_for_client_connection(200);
+ const std::vector expected{TestClock::time_point{},TestClock::time_point{50ms},
+                            TestClock::time_point{100ms},TestClock::time_point{150ms}};
+ check(!missing->is_connected()&&unavailable->attempts==expected&&TestClock::now()==TestClock::time_point{200ms},
+       "immediate errors are retried every 50 ms and stop at the deadline");
+ TestClock::controlled=false;TestClock::elapsed_sleeps=0;
  auto slow_data=std::make_shared<State>();slow_data->data_connect_after=3;auto delayed_data=make_pipe(slow_data,live);
  delayed_data->wait_for_client_connection(5000);
  check(slow_data->data_connections==3&&slow_data->largest_data_wait<=50&&slow_data->disconnects==1,

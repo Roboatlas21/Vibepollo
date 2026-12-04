@@ -53,7 +53,13 @@ namespace display_device {
 enum class DisplayRecoveryBehavior { Skip };
 struct DisplayRecoveryBehaviorGuard { explicit DisplayRecoveryBehaviorGuard(DisplayRecoveryBehavior) {} };
 auto map_output_name(const std::string &output) { return output; }
+std::optional<std::string> pinned_display_name = "physical-pin";
+auto active_display_name_for_device_id(const std::string &id) {
+  assert(id == "physical-id");
+  return pinned_display_name;
 }
+}
+namespace boost { bool iequals(const std::string &a, const std::string &b) { return a == b; } }
 namespace platf {
 enum class capture_e { ok, timeout, interrupted, reinit, error };
 struct display_t {
@@ -80,6 +86,10 @@ auto display(int, const std::string &output, const video::config_t &, std::optio
 }
 }
 namespace video {
+#ifndef _WIN32
+#define _WIN32 1
+#endif
+''' + function((root / 'src/video.cpp').read_text(), '  struct physical_capture_target_t {') + ';\n' + function((root / 'src/video.cpp').read_text(), '  void check_physical_capture_target(') + r'''
 std::mutex encoder_probe_mutex;
 struct formats_t { int dev_type = 1; } formats;
 struct encoder_t { formats_t *platform_formats = &formats; } encoder;
@@ -88,11 +98,11 @@ int enumerations = 0;
 std::optional<platf::adapter_id_t> pin_adapter;
 void refresh_displays(int, std::vector<std::string> &outputs, int &selected,
                       std::optional<std::string>, std::size_t, const config_t *, bool,
-                      std::optional<platf::adapter_id_t> *adapter) {
+                      std::optional<physical_capture_target_t> *target) {
   ++enumerations;
   // Normal capture's refresh supplies an automatic open when no names exist.
   outputs = {pin_adapter ? "physical-pin" : ""}; selected = 0;
-  *adapter = pin_adapter;
+  if (pin_adapter) *target = physical_capture_target_t{"physical-id", *pin_adapter};
 }
 capture_probe_result_e probe_capture(const config_t &, std::optional<platf::adapter_id_t> = std::nullopt, std::optional<std::stop_token> = std::nullopt);
 ''' + function((root / 'src/video.cpp').read_text(), '  capture_probe_result_e probe_capture(') + r'''
@@ -126,6 +136,8 @@ int main() {
   video::pin_adapter = platf::adapter_id_t{1, 2};
   assert(video::probe_capture({}) == ready);
   assert(platf::attempted_adapter == video::pin_adapter && platf::attempted_output == "physical-pin");
+  display_device::pinned_display_name.reset(); // The old name still opens a different monitor.
+  assert(video::probe_capture({}) == display_unavailable);
   video::pin_adapter.reset();
   const auto enumerations = video::enumerations;
   platf::capture_opens = false;
@@ -185,6 +197,43 @@ int main() {
  std::stop_source cancellation;
  session.stop_during_initialize = &cancellation;
  assert(probe_wgc_capture(&session, 1920, 1080, cancellation.get_token()) == capture_e::interrupted && session.stopped);
+}
+'''
+
+manual_switch = common + r'''
+#include "src/video_policy.h"
+#ifndef _WIN32
+#define _WIN32 1
+#endif
+using namespace std::literals;
+namespace boost { bool iequals(const std::string &a, const std::string &b) { return a == b; } }
+namespace config {
+std::optional<std::string> pin = "physical-id";
+std::string override_name;
+auto runtime_physical_capture_output() { return pin; }
+void set_runtime_output_name_override(std::string name) { override_name = std::move(name); pin.reset(); }
+}
+namespace platf {
+using mem_type_e = int;
+auto display_names(mem_type_e) { return std::vector<std::string>{"physical-pin", "other-monitor"}; }
+}
+namespace video::policy {
+''' + function((root / 'src/video_policy.cpp').read_text(), '  std::optional<std::string> select_manual_display_output(') + r'''
+}
+struct capture_worker {
+''' + (function((root / 'src/video.cpp').read_text(), '    std::optional<std::string> select_switch(')
+       .replace('policy::', 'video::policy::')
+       .replace('time_point deadline', 'time_point deadline [[maybe_unused]]')) + r'''
+};
+int main() {
+ using enum video::policy::capture_selection_e;
+ capture_worker worker;
+ const std::vector<std::string> pinned{"physical-pin"};
+ assert(!worker.select_switch(0, process_preferred, -1, pinned) && config::pin);
+ assert(!worker.select_switch(0, exact_output, 1, pinned) && config::pin);
+ assert(!worker.select_switch(0, process_preferred, 0, pinned) && config::pin);
+ assert(worker.select_switch(0, process_preferred, 1, pinned) == "other-monitor");
+ assert(!config::pin && config::override_name == "other-monitor");
 }
 '''
 
@@ -919,7 +968,7 @@ assert (root / 'src/main.cpp').read_text().count('VDISPLAY::ensure_display(requi
 
 with tempfile.TemporaryDirectory(prefix='capture-launch-recovery-') as directory:
     directory = Path(directory)
-    for name, program in [('classification', classification), ('WGC readiness', wgc_readiness), ('DXGI readiness', dxgi_readiness), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
+    for name, program in [('classification', classification), ('WGC readiness', wgc_readiness), ('DXGI readiness', dxgi_readiness), ('manual switch', manual_switch), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
         source = directory / f'{name}.cpp'
         binary = directory / name
         source.write_text(program)
