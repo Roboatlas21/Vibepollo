@@ -2471,6 +2471,7 @@ namespace nvhttp {
       auto physical_budget = std::chrono::duration_cast<capture_clock::duration>(std::chrono::seconds(2));
       const auto try_physical_fallback = [&] {
         if (!may_fall_back || !physical_probe_allowed) return false;
+        if (session->normal_vdd_capacity_rejected || !session->virtual_display_catalog_error.empty()) return false;
         const bool can_probe_without_snapshot = session->virtual_display_failed && !session->virtual_display &&
                                                 !physical_fallback->display_apply_pending;
         if (!can_fall_back && !can_probe_without_snapshot) return false;

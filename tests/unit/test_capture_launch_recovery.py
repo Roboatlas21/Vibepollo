@@ -413,6 +413,7 @@ bool has_stream_session_activity() { return active; }
 bool selected_display_active = true, recovery_display_active = true, lose_display_during_open = false;
 bool physical_active = false, topology_applied = true, restoring = false;
 bool second_physical_active = false, desktop_can_capture = true, restore_clears_on_disarm = false;
+bool recovery_at_capacity = false, recovery_catalog_rejected = false;
 bool lose_physical_after_sample = false;
 bool activate_monitor_after_sample = false;
 bool sampling_desktop = false;
@@ -579,6 +580,11 @@ void prepare_virtual_display_for_session(
  assert(s->virtual_display && s->client_requests_virtual_display && s->client_virtual_display_override == true);
  assert(s->virtual_display_mode_override == config::video_t::virtual_display_mode_e::per_client);
  disarm(); calls.push_back("create");
+ if (recovery_at_capacity || recovery_catalog_rejected) {
+  s->normal_vdd_capacity_rejected = recovery_at_capacity;
+  if (recovery_catalog_rejected) s->virtual_display_catalog_error = "catalog rejected";
+  return;
+ }
  last_recovery_deadline = fallback ? fallback->limit_virtual_deadline(deadline) : deadline;
  capture_clock::time += creation_time;
  s->normal_vdd_identity_token = reserve_normal_identity ? 7 : 0;
@@ -714,6 +720,12 @@ int main() {
  assert(run_with_desktop({no_frame, no_frame, ready}) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "create") == 1);
  selected_display_active = false;
+ recovery_at_capacity = true;
+ assert(!run_with_desktop({ready}) && !config::physical_pin);
+ recovery_at_capacity = false;
+ recovery_catalog_rejected = true;
+ assert(!run_with_desktop({ready}) && !config::physical_pin);
+ recovery_catalog_rejected = false;
  creation_ok = false;
  assert(run_with_desktop({ready}) && last_physical_fallback);
  assert(!run_with_desktop({capture_failed}) && !config::physical_pin);

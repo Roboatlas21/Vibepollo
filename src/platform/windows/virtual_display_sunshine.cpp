@@ -5992,7 +5992,14 @@ namespace VDISPLAY_SUNSHINE {
   ) {
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
     if (!borrowed_output_mutation) return false;
-    std::lock_guard<std::recursive_mutex> lifecycle_lock(g_watchdog_lifecycle_mutex);
+    std::unique_lock lifecycle_lock(g_watchdog_lifecycle_mutex, std::defer_lock);
+    if (stop_token.stop_possible()) {
+      while (!stop_token.stop_requested() && !lifecycle_lock.try_lock()) {
+        if (wait_for_monitor_stop(stop_token, std::chrono::milliseconds(25))) return false;
+      }
+    } else {
+      lifecycle_lock.lock();
+    }
     if (stop_token.stop_requested()) {
       return false;
     }

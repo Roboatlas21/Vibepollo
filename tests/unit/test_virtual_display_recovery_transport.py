@@ -85,6 +85,7 @@ PROGRAM = r'''
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -187,6 +188,9 @@ namespace VDISPLAY_SUNSHINE {
     void setVDisplayDriverStatus(DRIVER_STATUS value, DRIVER_SELECTION selected) {
       status.store(value);
       selection.store(selected);
+    }
+    void markVDisplayDriverReadyIfUnknown(DRIVER_SELECTION selected) {
+      if (status.load() == DRIVER_STATUS::UNKNOWN) setVDisplayDriverStatus(DRIVER_STATUS::OK, selected);
     }
     std::atomic<DRIVER_STATUS> &vDisplayDriverStatus = status;
     std::atomic<DRIVER_SELECTION> &vDisplayDriverSelection = selection;
@@ -291,6 +295,11 @@ namespace VDISPLAY_SUNSHINE {
   std::int64_t steady_ticks_from_time(std::chrono::steady_clock::time_point) { return 1; }
   bool within_grace_period(std::chrono::steady_clock::time_point) { return false; }
   bool wait_for_watchdog_state_change(std::chrono::milliseconds, std::uint64_t &) { return true; }
+  std::stop_source *cancel_waiting_watchdog = nullptr;
+  bool wait_for_monitor_stop(std::stop_token token, std::chrono::steady_clock::duration) {
+    if (cancel_waiting_watchdog) cancel_waiting_watchdog->request_stop();
+    return token.stop_requested();
+  }
   void log_control_failure(std::string_view, int, unsigned long) {}
   void dispatch_watchdog_fail_cb(std::shared_ptr<const std::function<void()>>) {}
 
@@ -451,6 +460,22 @@ namespace VDISPLAY_SUNSHINE {
           "watchdog ping opens its own handle");
     check(control_transport_snapshot() == original,
           "opening the independent ping handle leaves shared transport unchanged");
+  }
+
+  void test_ping_cancels_while_waiting_for_recovery() {
+    reset_fixture();
+    std::unique_lock lock(g_watchdog_lifecycle_mutex);
+    std::stop_source cancellation;
+    cancel_waiting_watchdog = &cancellation;
+    auto startup = std::async(std::launch::async, [&] {
+      return start_ping_thread_impl([] {}, cancellation.get_token(), OpenRecoveryBehavior::transport_only);
+    });
+    const bool finished_while_locked = startup.wait_for(1s) == std::future_status::ready;
+    lock.unlock();
+    const bool started = startup.get();
+    cancel_waiting_watchdog = nullptr;
+    check(finished_while_locked && !started && device_open_count == 0,
+          "cancelled watchdog startup leaves the contended recovery lock and driver untouched");
   }
 
   void test_unhealthy_recovery_reopens_and_recreates_for_stale_provenance() {
@@ -623,6 +648,7 @@ namespace VDISPLAY_SUNSHINE {
     });
     test_healthy_recovery_preserves_transport_provenance();
     test_ping_open_does_not_replace_shared_transport();
+    test_ping_cancels_while_waiting_for_recovery();
     test_unhealthy_recovery_reopens_and_recreates_for_stale_provenance();
     test_same_transport_with_changed_luid_still_recreates();
     test_health_gate_preserves_healthy_transport();
