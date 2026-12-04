@@ -84,7 +84,7 @@ std::wstring utf8_to_wide(const std::string& s){return std::wstring(s.begin(),s.
 std::string generate_guid(){return "data";}
 struct State {
  int phase=-1;bool entered_once=false,framed=false,send_fail=false;std::atomic_int calls{0};
- bool immediate_connect_failure=false;
+ bool immediate_connect_failure=false,expect_peek=false;
  std::vector<TestClock::time_point> attempts;
  int connect_after=1,data_connect_after=1,largest_data_wait=0,largest_ack_wait=0,control_send_budget=0,largest_control_wait=0,largest_peek_wait=0;
  int connections=0,sends=0,data_sends=0,acks=0,peeks=0,data_connections=0,disconnects=0;
@@ -106,11 +106,11 @@ class NativePipe:public INamedPipe {
   ++state->sends;if(data)++state->data_sends;else state->control_send_budget=timeout;state->operation(data?6:1,timeout);return !state->send_fail;
  }
  PipeResult receive(std::span<uint8_t> dst,size_t& bytes,int timeout) override {
-  if(timeout==10){state->largest_peek_wait=std::max(state->largest_peek_wait,timeout);++state->peeks;state->operation(3,timeout);bytes=0;return PipeResult::Timeout;}
+  if(state->expect_peek){state->expect_peek=false;state->largest_peek_wait=std::max(state->largest_peek_wait,timeout);++state->peeks;state->operation(3,timeout);bytes=0;return PipeResult::Timeout;}
   state->largest_ack_wait=std::max(state->largest_ack_wait,timeout);
   ++state->acks;state->operation(2,timeout);
   if(state->framed){uint32_t length=4096;std::memcpy(dst.data(),&length,4);bytes=4;return PipeResult::Success;}
-  dst[0]=ACK_MSG;bytes=1;return PipeResult::Success;
+  state->expect_peek=true;dst[0]=ACK_MSG;bytes=1;return PipeResult::Success;
  }
  PipeResult receive_latest(std::span<uint8_t> dst,size_t& bytes,int timeout) override {return receive(dst,bytes,timeout);}
  void wait_for_client_connection(int timeout) override {
