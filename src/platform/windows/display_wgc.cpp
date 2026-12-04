@@ -20,6 +20,7 @@
 #include "ipc/ipc_session.h"
 #include "ipc/misc_utils.h"
 #include "src/logging.h"
+#include "src/platform/windows/capture_initialization.h"
 #include "src/platform/windows/display.h"
 #include "src/platform/windows/display_vram.h"
 #include "src/platform/windows/game_activity.h"
@@ -128,7 +129,7 @@ namespace platf::dxgi {
     }
 
     bool is_wgc_constant_mode() {
-      return config::video.capture == "wgcc";
+      return capture_initialization_video_settings(config::video).capture == "wgcc";
     }
 
     std::shared_ptr<platf::game_activity::refresh_target_t> make_wgc_activity_admission_target(
@@ -137,7 +138,8 @@ namespace platf::dxgi {
       const std::string &display_name,
       const RECT &capture_rect
     ) {
-      if (!::config::frame_limiter.game_aware_virtual_display_refresh_enabled() ||
+      if (capture_probe_settings ||
+          !::config::frame_limiter.game_aware_virtual_display_refresh_enabled() ||
           ::config::video.dd.refresh_rate_option == ::config::video_t::dd_t::refresh_rate_option_e::manual ||
           config.framerate <= 0 || !VDISPLAY::is_virtual_display_output(display_name)) {
         return {};
@@ -296,15 +298,17 @@ namespace platf::dxgi {
     }
 
     capture_format = DXGI_FORMAT_UNKNOWN;  // Start with unknown format (prevents race condition/crash on first frame)
-    _present_stamper = std::make_shared<present_timing::capture_stamper_t>(captured_output_desc.DeviceName);
-    present_timing::set_active_stamper(_present_stamper);
+    if (!capture_probe_settings) {
+      _present_stamper = std::make_shared<present_timing::capture_stamper_t>(captured_output_desc.DeviceName);
+      present_timing::set_active_stamper(_present_stamper);
+    }
     // Latch constant frame rate with the input mode: it decides whether a
     // timeout re-sends the cached image, which direct mode does not keep.
     _constant_frame_rate = is_wgc_constant_mode();
     // The shared capture serves every live consumer, so any PyroWave consumer
     // (not just the config this display was opened for) keeps the copy path.
     _direct_encoder_input = wgc_policy::direct_encoder_input_allowed(
-      config::video.wgc_direct_encoder_input,
+      capture_initialization_video_settings(config::video).wgc_direct_encoder_input,
       _constant_frame_rate,
       config.shared_capture_pyrowave || ::video::consumer_is_pyrowave(config)
     );
@@ -693,8 +697,10 @@ namespace platf::dxgi {
 
     // Initialize capture format to unknown - will be determined from first frame
     capture_format = DXGI_FORMAT_UNKNOWN;
-    _present_stamper = std::make_shared<present_timing::capture_stamper_t>(captured_output_desc.DeviceName);
-    present_timing::set_active_stamper(_present_stamper);
+    if (!capture_probe_settings) {
+      _present_stamper = std::make_shared<present_timing::capture_stamper_t>(captured_output_desc.DeviceName);
+      present_timing::set_active_stamper(_present_stamper);
+    }
 
     // Note: WGC captures at monitor native resolution, not the requested config resolution.
     // The display helper handles resolution changes before capture starts if needed.

@@ -535,9 +535,10 @@ namespace video {
   capture_probe_result_e probe_capture(
     const config_t &config,
     std::optional<std::stop_token> backend_probe = std::nullopt,
-    bool wait_for_backend_ready = true
+    bool wait_for_backend_ready = true,
+    std::optional<platf::adapter_id_t> *capture_adapter = nullptr
   );
-  int probe_encoders(std::stop_token stop_token);
+  int probe_encoders(std::stop_token stop_token, std::optional<platf::adapter_id_t> required_adapter = std::nullopt);
 #endif
 
   bool validate_encoder(

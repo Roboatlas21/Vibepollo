@@ -58,13 +58,34 @@ using encoder_probe_adapter_hint_lease_t = unsigned;
 '''
 classification = common + r'''
 #include "src/platform/windows/capture_initialization.h"
+#include "src/amf/amf_lifecycle.h"
+namespace config {
+struct video_t { int generation = 1; } video;
+struct { int min_log_level = 0; } sunshine;
+}
+namespace util {
+template<class F> struct guard_t {
+ F callback;
+ bool active = true;
+ ~guard_t() { if (active) callback(); }
+ void disable() { active = false; }
+};
+template<class F> auto fail_guard(F callback) { return guard_t<F>{callback}; }
+}
 namespace display_device {
 enum class DisplayRecoveryBehavior { Skip };
 struct DisplayRecoveryBehaviorGuard { explicit DisplayRecoveryBehaviorGuard(DisplayRecoveryBehavior) {} };
 auto map_output_name(const std::string &output) { return output; }
 }
 namespace platf {
-struct display_t { static inline int live = 0; display_t() { ++live; } virtual ~display_t() { --live; } };
+using mem_type_e = int;
+using adapter_id_t = int;
+struct display_t {
+ static inline std::atomic_int live = 0;
+ display_t() { ++live; }
+ virtual ~display_t() { --live; }
+ std::optional<adapter_id_t> capture_adapter_id() { return 42; }
+};
 bool backend_ready = false;
 namespace dxgi {
 struct display_base_t : display_t {
@@ -73,14 +94,23 @@ struct display_base_t : display_t {
 }
 bool capture_opens = false, missing = true;
 std::stop_source *stop_on_open = nullptr;
+std::promise<void> open_entered, release_open, open_finished;
+auto can_finish_open = release_open.get_future();
 int attempts = 0;
 std::string attempted_output;
 auto display(int, const std::string &output, const video::config_t &) {
   ++attempts;
   attempted_output = output;
   dxgi::capture_initialization_display_unavailable = missing || output == "missing";
+  auto display = capture_opens && output != "missing" ? std::make_shared<dxgi::display_base_t>() : std::shared_ptr<display_t>{};
+  if (output == "blocked") {
+    open_entered.set_value();
+    can_finish_open.wait();
+    assert(dxgi::capture_probe_settings && dxgi::capture_probe_settings->video.generation == 1);
+    open_finished.set_value();
+  }
   if (stop_on_open) stop_on_open->request_stop();
-  return capture_opens && output != "missing" ? std::make_shared<dxgi::display_base_t>() : std::shared_ptr<display_t>{};
+  return display;
 }
 }
 namespace video {
@@ -104,8 +134,15 @@ void refresh_displays(int, std::vector<std::string> &outputs, int &selected) {
   // Normal capture's refresh supplies an automatic open when no names exist.
   outputs = {""}; selected = 0;
 }
-capture_probe_result_e probe_capture(const config_t &, std::optional<std::stop_token> = std::nullopt, bool = true);
-''' + function((root / 'src/video.cpp').read_text(), '  capture_probe_result_e probe_capture(') + r'''
+capture_probe_result_e probe_capture(const config_t &, std::optional<std::stop_token> = std::nullopt, bool = true,
+                                     std::optional<platf::adapter_id_t> * = nullptr);
+'''
+video_source = (root / 'src/video.cpp').read_text()
+capture_probe_types_start = video_source.index('  struct capture_probe_outcome_t {')
+capture_probe_open_start = video_source.index('  static capture_probe_outcome_t probe_display(')
+classification += video_source[capture_probe_types_start:capture_probe_open_start]
+classification += function(video_source, '  static capture_probe_outcome_t probe_display(')
+classification += function(video_source, '  capture_probe_result_e probe_capture(') + r'''
 }
 int main() {
   using enum video::capture_probe_result_e;
@@ -162,6 +199,27 @@ int main() {
   competing_probe.join();
   assert(while_contended == std::future_status::ready);
   assert(promptly == std::future_status::ready && capture.get() == source_not_ready);
+  exact.capture_output = "blocked";
+  auto entered = platf::open_entered.get_future();
+  auto finished = platf::open_finished.get_future();
+  std::stop_source stop_blocked_open;
+  auto blocked = std::async(std::launch::async, [&] { return video::probe_capture(exact, stop_blocked_open.get_token()); });
+  assert(entered.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+  assert(video::encoder_probe_mutex.try_lock());
+  video::encoder_probe_mutex.unlock();
+  stop_blocked_open.request_stop();
+  assert(blocked.wait_for(std::chrono::seconds(1)) == std::future_status::ready && blocked.get() == source_not_ready);
+  config::video.generation = 2;
+  platf::release_open.set_value();
+  assert(finished.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+  exact.capture_output = "virtual";
+  std::optional<int> adapter;
+  const auto cleanup_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  while (video::probe_capture(exact, std::nullopt, false, &adapter) == source_not_ready &&
+         std::chrono::steady_clock::now() < cleanup_deadline) {
+    std::this_thread::yield();
+  }
+  assert(adapter == 42);
   const auto enumerations = video::enumerations;
   platf::capture_opens = false;
   assert(video::probe_capture(exact) == capture_failed); // Locked target absent from DDX enumeration is opened directly.
@@ -171,7 +229,6 @@ int main() {
 }
 '''
 
-video_source = (root / 'src/video.cpp').read_text()
 config_source = (root / 'src/config.cpp').read_text()
 pin_start = video_source.index('    if (!require_exact_output && !required_output) {', video_source.index('  bool refresh_displays('))
 pin_end = video_source.index('#endif', pin_start)
@@ -560,8 +617,24 @@ man_t *man = nullptr;
 }
 bool active = false, protected_peer = false;
 bool has_stream_session_activity() { return active; }
+namespace platf {
+struct adapter_id_t {
+ int high_part, low_part;
+ bool operator==(const adapter_id_t &) const = default;
+};
+struct output_adapter_t {
+ struct luid_t { int HighPart, LowPart; };
+ std::optional<luid_t> luid;
+ explicit operator bool() const { return luid.has_value(); }
+};
+output_adapter_t resolve_output_adapter(const std::string &name) {
+ assert(name == "physical-out");
+ return {output_adapter_t::luid_t {0, 29}};
+}
+}
 bool selected_display_active = true, recovery_display_active = true, lose_display_during_open = false;
 bool physical_active = false, physical_capture_ready = false;
+bool wrong_physical_adapter = false;
 bool can_restore_topology = true, shutdown_during_capture = false;
 bool snapshot_saved = true;
 bool deactivate_virtual_on_restore = false, encoder_uses_stop_token = false, encoder_deadline_expired = false;
@@ -588,11 +661,12 @@ namespace video {
 std::vector<capture_probe_result_e> results;
 std::optional<std::string> first_probed_output;
 capture_probe_result_e probe_capture(const config_t &config, std::optional<std::stop_token> backend_probe = std::nullopt,
-                                     bool wait_for_backend_ready = true) {
+                                     bool wait_for_backend_ready = true, std::optional<platf::adapter_id_t> *adapter = nullptr) {
  assert(config.framerate == 60 && config.framerateX100 == 6000);
  if (backend_probe && backend_probe->stop_requested()) return capture_probe_result_e::source_not_ready;
  if (config.capture_output == "physical-out") {
-  assert(backend_probe && wait_for_backend_ready && config.capture_source == capture_source_e::exact_output && ::config::output == "physical-id");
+  assert(backend_probe && wait_for_backend_ready && config.capture_source == capture_source_e::exact_output && adapter);
+  *adapter = platf::adapter_id_t {0, wrong_physical_adapter ? 30 : 29};
   calls.push_back("physical capture");
   return physical_capture_ready ? capture_probe_result_e::ready : capture_probe_result_e::source_not_ready;
  }
@@ -609,7 +683,8 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<std::
 }
 bool clear_pending_virtual_display_adapter_hint(unsigned) { calls.push_back("clear_hint"); return true; }
 bool has_successful_encoder_probe() { return cache_ok; }
-int probe_encoders(std::stop_token stop = {}) {
+int probe_encoders(std::stop_token stop = {}, std::optional<platf::adapter_id_t> required_adapter = std::nullopt) {
+ if (required_adapter) assert((required_adapter == platf::adapter_id_t {0, 29}));
  calls.push_back("encoder");
  encoder_uses_stop_token = stop.stop_possible();
  encoder_deadline_expired = stop.stop_requested();
@@ -636,7 +711,7 @@ bool restore_physical_capture_topology(const std::vector<std::vector<std::string
                                       const std::string &device_id, const std::function<bool()> &cancelled,
                                       TestClock::time_point deadline) {
  assert((topology == std::vector<std::vector<std::string>>{{"physical-id"}}));
- assert(device_id == "physical-id" && !cancelled() && deadline == TestClock::now() + 1s);
+ assert(device_id == "physical-id" && !cancelled() && deadline > TestClock::now() && deadline <= TestClock::now() + 1s);
  ++restored_topologies;
  if (!can_restore_topology) return false;
  if (deactivate_virtual_on_restore) selected_display_active = false;
@@ -917,6 +992,11 @@ int main() {
  assert_physical_fallback(encoder_cache_miss, {});
  assert(encoder_uses_stop_token);
  cache_ok = true;
+ auto mismatched_adapter = with_physical(8s);
+ wrong_physical_adapter = true;
+ assert(!run_rtsp(mismatched_adapter, {}).first);
+ assert(std::count(calls.begin(), calls.end(), "physical capture") == 1);
+ wrong_physical_adapter = false;
 
  // A late fallback that changed topology must discard the earlier ready result.
  auto stale_ready = with_physical(4750ms);

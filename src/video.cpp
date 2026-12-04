@@ -495,10 +495,11 @@ namespace video {
       const bool adapter_is_configured =
         !config::video.adapter_name.empty() ||
         !config::video.adapter_pnp_id.empty();
+      const auto pinned_physical_output = config::runtime_physical_capture_output();
       // Encoder validation uses synthetic surfaces too: resolving its adapter
       // must remain observational. Real capture owns display recovery.
       display_device::DisplayRecoveryBehaviorGuard skip_recovery(display_device::DisplayRecoveryBehavior::Skip);
-      const bool needs_output_identity = materialize_capture_output ||
+      const bool needs_output_identity = pinned_physical_output || materialize_capture_output ||
                                          (!pending_virtual_display_adapter_hint && !adapter_is_configured);
       const auto automatic_capture_output = [shutdown](
                                               const std::optional<platf::adapter_id_t> &required_adapter = std::nullopt
@@ -530,6 +531,20 @@ namespace video {
         const auto output_adapter = platf::resolve_output_adapter(mapped_output);
         return output_adapter && platf::adapter_luid_equal(*output_adapter.luid, adapter_luid);
       };
+
+      if (pinned_physical_output && mapped_output_is_active) {
+        if (const auto adapter = platf::resolve_output_adapter(mapped_output)) {
+          return probe_target_t {
+            .display_name = mapped_output,
+            .required_adapter = adapter_id_from_luid(*adapter.luid),
+            .adapter_identity = probe_adapter_identity_t {
+              .identity = luid_cache_identity(*adapter.luid),
+              .source = "pinned-physical-output",
+              .resolved = true,
+            },
+          };
+        }
+      }
 
       if (pending_virtual_display_adapter_hint) {
         const auto pending_adapter = adapter_id_from_luid(*pending_virtual_display_adapter_hint);
@@ -2941,7 +2956,11 @@ namespace video {
   }
 #endif
 
-  static std::optional<int> probe_encoders_impl(safe::signal_t *shutdown, bool wait_for_probe = false);
+  static std::optional<int> probe_encoders_impl(
+    safe::signal_t *shutdown,
+    bool wait_for_probe = false,
+    std::optional<platf::adapter_id_t> adapter_override = std::nullopt
+  );
 
   advertised_encoder_capabilities_t advertised_encoder_capabilities(
     const bool probe_before_negative,
@@ -7588,11 +7607,88 @@ namespace video {
   }
 
 #ifdef _WIN32
+  struct capture_probe_outcome_t {
+    capture_probe_result_e status = capture_probe_result_e::capture_failed;
+    std::optional<platf::adapter_id_t> adapter;
+  };
+
+  static capture_probe_outcome_t probe_display(
+    platf::mem_type_e type,
+    std::string output,
+    const config_t &config,
+    std::stop_token stop,
+    bool wait_for_backend_ready
+  ) {
+    static std::atomic_flag open_active {};
+    if (stop.stop_requested() || open_active.test_and_set(std::memory_order_acquire)) {
+      return {capture_probe_result_e::source_not_ready, std::nullopt};
+    }
+    auto release_gate = util::fail_guard([] { open_active.clear(std::memory_order_release); });
+    auto open = [type, output = std::move(output), config, stop, wait_for_backend_ready,
+                 video_settings = config::video, log_level = config::sunshine.min_log_level]() -> capture_probe_outcome_t {
+      using enum capture_probe_result_e;
+      const platf::dxgi::capture_probe_settings_t settings {video_settings, log_level};
+      const auto previous = std::exchange(platf::dxgi::capture_probe_settings, &settings);
+      auto restore_settings = util::fail_guard([previous] { platf::dxgi::capture_probe_settings = previous; });
+      display_device::DisplayRecoveryBehaviorGuard skip_recovery(display_device::DisplayRecoveryBehavior::Skip);
+      if (stop.stop_requested()) return {source_not_ready, std::nullopt};
+      auto display = platf::display(type, output, config);
+      if (stop.stop_requested()) return {source_not_ready, std::nullopt};
+      if (!display) {
+        return {
+          platf::dxgi::capture_initialization_display_unavailable ? display_unavailable : capture_failed,
+          std::nullopt
+        };
+      }
+      if (wait_for_backend_ready) {
+        const auto windows_display = std::dynamic_pointer_cast<platf::dxgi::display_base_t>(display);
+        if (windows_display && !windows_display->probe_capture_ready(stop)) {
+          return {source_not_ready, std::nullopt};
+        }
+      }
+      return stop.stop_requested() ? capture_probe_outcome_t {source_not_ready, std::nullopt} :
+                                     capture_probe_outcome_t {ready, display->capture_adapter_id()};
+    };
+    if (!stop.stop_possible()) {
+      return open();
+    }
+
+    auto handoff = std::make_shared<amf::lifecycle::worker_handoff_t<capture_probe_outcome_t>>();
+    std::thread worker;
+    try {
+      worker = std::thread([open = std::move(open), handoff] {
+        auto release = util::fail_guard([] { open_active.clear(std::memory_order_release); });
+        capture_probe_outcome_t result;
+        try {
+          result = open();
+        } catch (...) {
+          BOOST_LOG(warning) << "Video probe could not open the capture display.";
+        }
+        handoff->publish(result);
+      });
+    } catch (const std::system_error &) {
+      return {capture_probe_result_e::source_not_ready, std::nullopt};
+    }
+    release_gate.disable();
+    auto result = handoff->accept_until(
+      std::chrono::steady_clock::time_point::max(),
+      [&] { return stop.stop_requested(); }
+    );
+    if (!result) {
+      worker.detach();
+      return {capture_probe_result_e::source_not_ready, std::nullopt};
+    }
+    worker.join();
+    return *result;
+  }
+
   capture_probe_result_e probe_capture(
     const config_t &config,
     std::optional<std::stop_token> backend_probe,
-    bool wait_for_backend_ready
+    bool wait_for_backend_ready,
+    std::optional<platf::adapter_id_t> *capture_adapter
   ) {
+    if (capture_adapter) capture_adapter->reset();
     const auto cancelled = [&] { return backend_probe && backend_probe->stop_requested(); };
     std::unique_lock lock(encoder_probe_mutex, std::defer_lock);
     if (backend_probe && backend_probe->stop_possible()) {
@@ -7608,8 +7704,9 @@ namespace video {
     if (!chosen_encoder) {
       return capture_probe_result_e::encoder_unavailable;
     }
-    display_device::DisplayRecoveryBehaviorGuard skip_recovery(display_device::DisplayRecoveryBehavior::Skip);
     const auto type = chosen_encoder->platform_formats->dev_type;
+    lock.unlock();
+    display_device::DisplayRecoveryBehaviorGuard skip_recovery(display_device::DisplayRecoveryBehavior::Skip);
     std::vector<std::string> outputs;
     int selected = -1;
     if (config.capture_source == capture_source_e::exact_output) {
@@ -7635,22 +7732,13 @@ namespace video {
     if (cancelled()) {
       return capture_probe_result_e::source_not_ready;
     }
-    auto display = platf::display(type, outputs[selected], config);
-    if (cancelled()) {
-      return capture_probe_result_e::source_not_ready;
-    }
-    if (display) {
-      if (backend_probe && wait_for_backend_ready) {
-        const auto windows_display = std::dynamic_pointer_cast<platf::dxgi::display_base_t>(display);
-        if (windows_display && !windows_display->probe_capture_ready(*backend_probe)) {
-          return capture_probe_result_e::source_not_ready;
-        }
-      }
-      return cancelled() ? capture_probe_result_e::source_not_ready : capture_probe_result_e::ready;
-    }
-    return platf::dxgi::capture_initialization_display_unavailable ?
-             capture_probe_result_e::display_unavailable :
-             capture_probe_result_e::capture_failed;
+    const auto result = probe_display(
+      type, std::move(outputs[selected]), config, backend_probe.value_or(std::stop_token {}),
+      backend_probe && wait_for_backend_ready
+    );
+    if (cancelled()) return capture_probe_result_e::source_not_ready;
+    if (capture_adapter) *capture_adapter = result.adapter;
+    return result.status;
   }
 #endif
 
@@ -8020,7 +8108,11 @@ namespace video {
     return 1;
   }
 
-  static std::optional<int> probe_encoders_impl(safe::signal_t *shutdown, bool wait_for_probe) {
+  static std::optional<int> probe_encoders_impl(
+    safe::signal_t *shutdown,
+    bool wait_for_probe,
+    [[maybe_unused]] std::optional<platf::adapter_id_t> adapter_override
+  ) {
     const auto cancelled = [shutdown]() { return shutdown && shutdown->peek(); };
     std::unique_lock lock(encoder_probe_mutex, std::defer_lock);
     if (wait_for_probe) {
@@ -8039,7 +8131,19 @@ namespace video {
     } else {
       lock.lock();
     }
-    const auto probe_target = resolve_probe_target(true, shutdown);
+    const auto probe_target =
+#ifdef _WIN32
+      adapter_override ? probe_target_t {
+        .display_name = {},
+        .required_adapter = adapter_override,
+        .adapter_identity = probe_adapter_identity_t {
+          .identity = adapter_cache_identity(*adapter_override),
+          .source = "physical-capture-verification",
+          .resolved = true,
+        },
+      } :
+#endif
+      resolve_probe_target(true, shutdown);
     if (cancelled()) {
       return std::nullopt;
     }
@@ -8501,13 +8605,13 @@ namespace video {
   }
 
 #ifdef _WIN32
-  int probe_encoders(std::stop_token stop_token) {
+  int probe_encoders(std::stop_token stop_token, std::optional<platf::adapter_id_t> required_adapter) {
     if (!stop_token.stop_possible()) {
-      return probe_encoders();
+      return probe_encoders_impl(nullptr, false, required_adapter).value_or(-1);
     }
     safe::signal_t cancelled;
     const std::stop_callback stop {stop_token, [&] { cancelled.raise(true); }};
-    return probe_encoders_impl(&cancelled, true).value_or(-1);
+    return probe_encoders_impl(&cancelled, true, required_adapter).value_or(-1);
   }
 #endif
 

@@ -1681,21 +1681,25 @@ namespace nvhttp {
         if (backend_probe && backend_probe->stop_requested()) {
           break;
         }
-        const auto previous = config::runtime_output_name_override();
+        std::optional<platf::adapter_id_t> required_adapter;
         if (validate_encoder) {
-          config::set_runtime_output_name_override(id);
-          if (!video::has_successful_encoder_probe() &&
-              video::probe_encoders(backend_probe.value_or(std::stop_token {}))) {
-            config::set_runtime_output_name_override(previous);
+          const auto output_adapter = platf::resolve_output_adapter(name);
+          if (!output_adapter) {
+            continue;
+          }
+          required_adapter = platf::adapter_id_t {
+            .high_part = output_adapter.luid->HighPart,
+            .low_part = output_adapter.luid->LowPart,
+          };
+          if (video::probe_encoders(backend_probe.value_or(std::stop_token {}), required_adapter)) {
             continue;
           }
         }
         capture_config.capture_output = name;
-        const bool ready = video::probe_capture(capture_config, backend_probe) == video::capture_probe_result_e::ready &&
+        std::optional<platf::adapter_id_t> capture_adapter;
+        const bool ready = video::probe_capture(capture_config, backend_probe, true, &capture_adapter) == video::capture_probe_result_e::ready &&
+                           (!required_adapter || capture_adapter == required_adapter) &&
                            display_device::active_display_name_for_device_id(id) == name;
-        if (validate_encoder) {
-          config::set_runtime_output_name_override(previous);
-        }
         if (ready) {
           return id;
         }
@@ -2502,12 +2506,17 @@ namespace nvhttp {
       bool fallback_changed_topology = false;
       bool physical_attempted = false;
       bool recheck_virtual_encoder = false;
+      bool recovery_apply_attempted = false;
+      std::optional<capture_clock::time_point> physical_fallback_deadline;
       const auto try_physical_fallback = [&] {
         if (!can_fall_back || physical_attempted || capture_shutdown_requested()) {
           return false;
         }
         physical_attempted = true;
-        const auto deadline = capture_clock::now() + kPhysicalCaptureProbeBudget;
+        if (!physical_fallback_deadline) {
+          physical_fallback_deadline = capture_clock::now() + kPhysicalCaptureProbeBudget;
+        }
+        const auto deadline = *physical_fallback_deadline;
         capture_deadline_stop_t probe_stop(deadline);
         const auto cancelled = [&] {
           return capture_shutdown_requested() || capture_clock::now() >= deadline || probe_stop.token().stop_requested();
@@ -2692,6 +2701,7 @@ namespace nvhttp {
         if (startup) {
           startup->virtual_apply_attempted = true;
         }
+        recovery_apply_attempted = true;
         session->display_config_preapplied = display_helper_integration::apply(
           *request,
           nullptr,
@@ -2717,7 +2727,9 @@ namespace nvhttp {
       if (recover_virtual()) {
         return !capture_shutdown_requested();
       }
-      physical_attempted = false;
+      if (recovery_apply_attempted) {
+        physical_attempted = false;
+      }
       return try_physical_fallback();
     }
 
@@ -6234,6 +6246,7 @@ namespace nvhttp {
       }
       [[maybe_unused]] const bool allow_display_changes = true;
       auto launch_session = make_launch_session_from_snapshot(host_audio, is_input_only, args, verified_client, &request_client_identity, request, true, dispatch::include_request_identity_log_fields(trace_id));
+      no_active_sessions = !has_stream_session_activity();
 #ifdef _WIN32
       const auto capture_started = std::chrono::steady_clock::now();
       const auto restore_preflight_deadline = capture_started + kVirtualDisplayFallbackBudget;
@@ -6266,7 +6279,6 @@ namespace nvhttp {
           config::set_runtime_output_name_override(std::nullopt);
         }
       });
-      no_active_sessions = !has_stream_session_activity();
       if (no_active_sessions) {
         config::set_runtime_output_name_override(std::nullopt);
 #ifdef _WIN32

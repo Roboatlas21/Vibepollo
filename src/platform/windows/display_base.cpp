@@ -778,6 +778,7 @@ namespace platf::dxgi {
     const std::optional<LUID> &required_adapter_luid,
     const bool preserve_capture_for_input_geometry
   ) {
+    const auto &video_settings = capture_initialization_video_settings(config::video);
     static std::once_flag windows_cpp_once_flag;
 
     std::call_once(windows_cpp_once_flag, []() {
@@ -824,20 +825,20 @@ namespace platf::dxgi {
       return -1;
     }
 
-    auto adapter_name = utf_utils::from_utf8(config::video.adapter_name);
+    auto adapter_name = utf_utils::from_utf8(video_settings.adapter_name);
     auto output_name = utf_utils::from_utf8(display_name);
 
     const auto adapter_luid_override = dxgi::get_dxgi_adapter_luid_override();
     std::optional<LUID> selected_adapter_luid;
     std::optional<platf::adapter_resolution_t> configured_adapter;
-    if (!config::video.adapter_pnp_id.empty()) {
+    if (!video_settings.adapter_pnp_id.empty()) {
       configured_adapter = platf::resolve_adapter(
-        config::video.adapter_name,
-        config::video.adapter_pnp_id
+        video_settings.adapter_name,
+        video_settings.adapter_pnp_id
       );
       if (!*configured_adapter) {
         BOOST_LOG(error)
-          << "Configured adapter_pnp_id '" << config::video.adapter_pnp_id
+          << "Configured adapter_pnp_id '" << video_settings.adapter_pnp_id
           << "' could not be resolved uniquely (status="
           << platf::adapter_resolution_status_name(configured_adapter->status)
           << "). Capture will not fall back to a same-name or higher-memory GPU.";
@@ -990,9 +991,9 @@ namespace platf::dxgi {
     }
 
     if (!output) {
-      if (!config::video.adapter_pnp_id.empty()) {
+      if (!video_settings.adapter_pnp_id.empty()) {
         BOOST_LOG(error)
-          << "Configured adapter_pnp_id '" << config::video.adapter_pnp_id
+          << "Configured adapter_pnp_id '" << video_settings.adapter_pnp_id
           << "' resolved to '" << configured_adapter->description
           << "' but that exact adapter "
           << (configured_adapter_present ?
@@ -1012,11 +1013,11 @@ namespace platf::dxgi {
       } else if (use_legacy_adapter_name) {
         if (!configured_adapter_present) {
           BOOST_LOG(error)
-            << "Configured adapter_name '" << config::video.adapter_name
+            << "Configured adapter_name '" << video_settings.adapter_name
             << "' does not match any GPU. Correct or clear Adapter Name.";
         } else if (!configured_adapter_has_output) {
           BOOST_LOG(error)
-            << "Configured adapter_name '" << config::video.adapter_name
+            << "Configured adapter_name '" << video_settings.adapter_name
             << "' has no display attached to the desktop. Capture will not switch GPUs.";
         }
       }
@@ -1156,7 +1157,7 @@ namespace platf::dxgi {
             // As of 2023.07, NVIDIA driver has unfixed bug(s) where "realtime" can cause unrecoverable encoding freeze or outright driver crash
             // This issue happens more frequently with HAGS, in DX12 games or when VRAM is filled close to max capacity
             // Track OBS to see if they find better workaround or NVIDIA fixes it on their end, they seem to be in communication
-            if (hags_enabled && !config::video.nv_realtime_hags) {
+            if (hags_enabled && !video_settings.nv_realtime_hags) {
               priority = D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH;
             }
           }
@@ -1650,7 +1651,7 @@ namespace platf {
       };
     }
 
-    const auto &capture_mode = config::video.capture;
+    const auto &capture_mode = dxgi::capture_initialization_video_settings(config::video).capture;
     const bool user_requested_ddx = capture_mode == "ddx";
     const bool default_to_wgc = dxgi::should_use_wgc_default();
     const bool wgc_requested = capture_mode.starts_with("wgc");

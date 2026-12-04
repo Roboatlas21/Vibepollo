@@ -21,6 +21,7 @@
 #include "ipc_session.h"
 #include "misc_utils.h"
 #include "src/logging.h"
+#include "src/platform/windows/capture_initialization.h"
 #include "src/platform/windows/display.h"
 #include "src/platform/windows/misc.h"
 #include "src/platform/windows/wgc_capture_policy.h"
@@ -401,7 +402,7 @@ namespace platf::dxgi {
     // in the tree excludes both flags.
     config_data.dynamic_range = _config.dynamicRange && !_config.prefer_sdr_10bit && !_config.force_sdr;
     config_data.advanced_color_capture = _advanced_color_capture ? 1u : 0u;
-    config_data.log_level = config::sunshine.min_log_level;
+    config_data.log_level = capture_probe_settings ? capture_probe_settings->log_level : config::sunshine.min_log_level;
     config_data.min_update_interval_100ns = wgc_min_update_interval_100ns(_config);
     config_data.target_fps = wgc_target_fps(_config);
     config_data.flags = wgc_ipc_flags(_config);
@@ -720,7 +721,9 @@ namespace platf::dxgi {
     }
 
     luid_out = desc.AdapterLuid;
-    set_last_wgc_adapter_luid(luid_out, _display_name);
+    if (!capture_probe_settings) {
+      set_last_wgc_adapter_luid(luid_out, _display_name);
+    }
     return true;
   }
 

@@ -2353,11 +2353,10 @@ namespace display_helper_integration {
       if (startup_deadline == std::chrono::steady_clock::time_point {}) {
         startup_deadline = std::chrono::steady_clock::now() + verification_timeout;
       }
-      // Publish the budget before any helper work so the capture thread's own
-      // post-APPLY settling waits share this deadline rather than starting a
-      // fresh window after it has expired. An unbounded APPLY clears it.
+      // An APPLY for a stream shares its deadline with capture settling.
+      // A standalone restore leaves the new capture its own settling window.
       g_stream_start_deadline_us.store(
-        retry_policy == ApplyRetryPolicy::StreamStart ?
+        retry_policy == ApplyRetryPolicy::StreamStart && request.session ?
           std::chrono::duration_cast<std::chrono::microseconds>(startup_deadline.time_since_epoch()).count() :
           0,
         std::memory_order_release

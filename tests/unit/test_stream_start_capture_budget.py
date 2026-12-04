@@ -50,7 +50,8 @@ namespace display_helper_integration {
   std::int64_t now_steady_us() {
     return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
   }
-  void publish(ApplyRetryPolicy retry_policy, std::chrono::steady_clock::time_point startup_deadline) {
+  void publish(ApplyRetryPolicy retry_policy, std::chrono::steady_clock::time_point startup_deadline, bool session = true) {
+    struct { bool session; } request {session};
 @PUBLISH@
   }
 @REMAINING@
@@ -100,6 +101,9 @@ int main() {
   check(!remaining_stream_start_budget(),"full apply clears the bounded budget");
   reset_display(output,0,"display",{});
   check(sleeps==std::vector{300ms,400ms,500ms,600ms,700ms},"unbounded apply keeps full settling ladder");
+  setup();
+  publish(ApplyRetryPolicy::StreamStart, Clock::now()+1ms, false);
+  check(!remaining_stream_start_budget(),"standalone physical restore leaves capture its own settling window");
   setup(); age=6000;
   reset_display(output,0,"display",{});
   check(sleeps==std::vector{200ms,300ms},"outside post-apply window keeps normal retries");

@@ -870,6 +870,7 @@ namespace rtsp_stream {
 int disabled_requests = 0, creation_mutations = 0, preapply_requests = 0, apply_calls = 0;
 Time expected_entry_deadline {}, entry_deadline {}, apply_deadline {};
 bool entry_input_only = false;
+bool entry_capture_preflight_idle = false;
 namespace dispatch { bool include_request_identity_log_fields(int) { return true; } }
 std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session_from_snapshot(
   int, bool input_only, int, int, const int *, int, bool, bool) {
@@ -904,7 +905,9 @@ struct capture_startup_t {
 };
 constexpr auto kVirtualDisplayFallbackBudget = display_helper_integration::kStreamStartApplyVerificationTimeout;
 bool capture_shutdown_requested() { return shutting_down; }
-capture_startup_t begin_rtsp_capture_startup(const rtsp_stream::launch_session_t &, bool, Time started) {
+bool has_stream_session_activity() { return false; }
+capture_startup_t begin_rtsp_capture_startup(const rtsp_stream::launch_session_t &, bool may_change_display, Time started) {
+  entry_capture_preflight_idle = may_change_display;
   capture_startup_t startup;
   startup.started = started;
   return startup;
@@ -934,7 +937,7 @@ void prepare_virtual_display_for_session(
 void production_ordinary_launch_entry(int appid, const std::string &appuuid_str) {
   audio::display_change_hold_t request_audio_hold {[] { return std::shared_ptr<void>{}; }};
   int host_audio = 0, args = 0, verified_client = 0, request_client_identity = 0, request = 0, trace_id = 0;
-  bool no_active_sessions = true;
+  bool no_active_sessions = """ + ('false' if has_capture_startup else 'true') + r""";
   [[maybe_unused]] bool revert_display_configuration = false;
 """ + classification + r"""
   entry_input_only = is_input_only;
@@ -951,6 +954,7 @@ int main() {
         reset();
         disabled_requests = creation_mutations = preapply_requests = apply_calls = 0;
         entry_deadline = apply_deadline = {};
+        entry_capture_preflight_idle = false;
         if (recent) g_last_revert_us = now_steady_us();
         if (failure == 1) reset_ok = false;
         if (failure == 2) ping_ok = false;
@@ -962,6 +966,7 @@ int main() {
                   << " disable=" << disabled_requests << " mutation=" << creation_mutations
                   << " preapply=" << preapply_requests << " apply=" << apply_calls << std::endl;
         require(entry_input_only == input_only, "actual configured numeric input-only classification changed");
+""" + ('        require(entry_capture_preflight_idle, "a paused app skipped the idle capture preflight");\n' if has_capture_startup else '') + r"""
         require(reset_calls == 1 && killed == 0 && g_restore_expected == (failure != 0),
                 "actual entry preflight skipped recovery or killed/lost a known live restore guard");
         require(disabled_requests == (input_only ? 1 : 0), "actual preparation input-only guard changed");
