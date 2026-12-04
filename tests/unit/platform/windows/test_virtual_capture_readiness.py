@@ -150,10 +150,12 @@ int main() {
   check(ensure_virtual_display_ready(names, index, false) && index == 0, "locked exact-output session is unchanged");
   display_device::attached.reset();
   check(!ensure_virtual_display_ready(names, index), "withdrawn VDD cannot authorize the other monitor");
-  config::target = "physical-id";
+  config::target = "vdd-id";
+  display_device::attached = "virtual";
   config::physical_pin = true;
   check(ensure_virtual_display_ready(names, index) && index == 0, "locked physical pin remains physical");
   config::physical_pin = platf::dxgi::secure = false;
+  display_device::attached.reset();
   config::target.reset();
   names = {"physical"};
 

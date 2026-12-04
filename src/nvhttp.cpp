@@ -1750,7 +1750,7 @@ namespace nvhttp {
           capture_config.capture_output = *name;
           capture_deadline_stop_t stop(candidate_deadline);
           if (stop.token().stop_requested()) continue;
-          if (video::probe_capture(capture_config, adapter_id, stop.token()) == video::capture_probe_result_e::ready &&
+          if (video::probe_capture(capture_config, adapter_id, stop.token(), *id) == video::capture_probe_result_e::ready &&
               display_device::active_display_name_for_device_id(*id) == name &&
               capture_clock::now() < candidate_deadline && !stop.token().stop_requested() && !capture_shutdown_requested()) {
             physical_capture_ready = true;
@@ -2514,7 +2514,7 @@ namespace nvhttp {
         std::optional<capture_deadline_stop_t> stop;
         if (physical_fallback) stop.emplace(deadline);
         const auto result = video::probe_capture(virtual_capture_config, std::nullopt,
-          stop ? std::optional {stop->token()} : std::nullopt);
+          stop ? std::optional {stop->token()} : std::nullopt, session->virtual_display_device_id);
         if (display_device::active_display_name_for_device_id(session->virtual_display_device_id) != output) {
           // Windows can withdraw or rename the target while capture opens it.
           return video::capture_probe_result_e::display_unavailable;
@@ -2705,7 +2705,7 @@ namespace nvhttp {
           const int encoder_result = video::probe_startup_encoder(stop.token(), adapter_id);
           if (probe_expired() || stop.token().stop_requested() || encoder_result != 0) continue;
           physical_config.capture_output = *output;
-          const auto result = video::probe_capture(physical_config, adapter_id, stop.token());
+          const auto result = video::probe_capture(physical_config, adapter_id, stop.token(), candidate);
           if (!probe_expired() && !stop.token().stop_requested() && result == ready &&
               display_device::active_display_name_for_device_id(candidate) == output && !probe_expired()) {
             device_id = candidate;

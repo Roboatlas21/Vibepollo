@@ -7585,7 +7585,8 @@ namespace video {
   capture_probe_result_e probe_capture(
     const config_t &config,
     std::optional<platf::adapter_id_t> physical_adapter,
-    std::optional<std::stop_token> readiness_probe
+    std::optional<std::stop_token> readiness_probe,
+    std::optional<std::string> output_device_id
   ) {
     const auto stop = readiness_probe.value_or(std::stop_token {});
     std::unique_lock lock(encoder_probe_mutex, std::defer_lock);
@@ -7633,6 +7634,12 @@ namespace video {
     auto probe_config = config;
     probe_config.capture_probe_stop = stop;
     for (bool can_retry = true;; can_retry = false) {
+      if (output_device_id) {
+        const auto output = display_device::active_display_name_for_device_id(*output_device_id);
+        if (stop.stop_requested()) return capture_probe_result_e::no_frame;
+        if (!output || output->empty()) return capture_probe_result_e::display_unavailable;
+        outputs[selected] = *output;
+      }
       auto display = platf::display(type, outputs[selected], probe_config, physical_adapter);
       if (stop.stop_requested()) return capture_probe_result_e::no_frame;
       const bool opened = static_cast<bool>(display);
@@ -7661,6 +7668,11 @@ namespace video {
         if (stop.stop_requested()) return capture_probe_result_e::no_frame;
         if (!display) return capture_probe_result_e::display_unavailable;
       }
+      if (output_device_id &&
+          display_device::active_display_name_for_device_id(*output_device_id) != outputs[selected]) {
+        return capture_probe_result_e::display_unavailable;
+      }
+      if (stop.stop_requested()) return capture_probe_result_e::no_frame;
       return capture_probe_result_e::ready;
     }
   }

@@ -77,11 +77,16 @@ struct display_t {
  ~display_t() { --live; }
  std::optional<adapter_id_t> capture_adapter_id() const { return adapter_id_t{1, 2}; }
  capture_e probe_capture_ready(std::stop_token stop) const {
-  if (reinit_once) { reinit_once = false; return capture_e::reinit; }
+  if (reinit_once) {
+    reinit_once = false;
+    if (renumber_on_reinit) display_device::pinned_display_name = "renumbered";
+    if (withdraw_on_reinit) display_device::pinned_display_name.reset();
+    return capture_e::reinit;
+  }
   return stop.stop_requested() ? capture_e::interrupted : readiness;
  }
  static inline capture_e readiness = capture_e::ok;
- static inline bool reinit_once = false;
+ static inline bool reinit_once = false, renumber_on_reinit = false, withdraw_on_reinit = false;
 };
 struct mem_type_e { static constexpr int dxgi = 1; };
 bool capture_opens = false, missing = true;
@@ -122,7 +127,7 @@ void refresh_displays(int, std::vector<std::string> &outputs, int &selected,
   outputs = {pin_adapter ? "physical-pin" : ""}; selected = 0;
   if (pin_adapter) *target = physical_capture_target_t{"physical-id", *pin_adapter};
 }
-capture_probe_result_e probe_capture(const config_t &, std::optional<platf::adapter_id_t> = std::nullopt, std::optional<std::stop_token> = std::nullopt);
+capture_probe_result_e probe_capture(const config_t &, std::optional<platf::adapter_id_t> = std::nullopt, std::optional<std::stop_token> = std::nullopt, std::optional<std::string> = std::nullopt);
 ''' + function((root / 'src/video.cpp').read_text(), '  capture_probe_result_e probe_capture(') + r'''
 }
 int main() {
@@ -164,6 +169,16 @@ int main() {
   const auto before_reopen = platf::attempts;
   assert(video::probe_capture(exact, std::nullopt, std::stop_token{}) == ready);
   assert(platf::attempts == before_reopen + 2);
+  platf::display_t::reinit_once = platf::display_t::renumber_on_reinit = true;
+  assert(video::probe_capture(exact, platf::adapter_id_t{1, 2}, std::stop_token{}, "physical-id") == ready);
+  assert(platf::attempted_output == "renumbered");
+  platf::display_t::renumber_on_reinit = false;
+  platf::display_t::reinit_once = platf::display_t::withdraw_on_reinit = true;
+  const auto before_withdrawal = platf::attempts;
+  assert(video::probe_capture(exact, std::nullopt, std::stop_token{}, "physical-id") == display_unavailable);
+  assert(platf::attempts == before_withdrawal + 1);
+  platf::display_t::withdraw_on_reinit = false;
+  display_device::pinned_display_name = "physical-pin";
   video::pin_adapter = platf::adapter_id_t{1, 2};
   assert(video::probe_capture({}) == ready);
   assert(platf::attempted_adapter == video::pin_adapter && platf::attempted_output == "physical-pin");
@@ -714,7 +729,9 @@ namespace video {
 std::vector<capture_probe_result_e> results;
 std::optional<std::string> first_probed_output;
 capture_probe_result_e probe_capture(const config_t &config, std::optional<platf::adapter_id_t> adapter = std::nullopt,
-                                    std::optional<std::stop_token> stop = std::nullopt) {
+                                    std::optional<std::stop_token> stop = std::nullopt,
+                                    std::optional<std::string> device_id = std::nullopt) {
+ (void) device_id;
  assert(config.framerate == 60 && config.framerateX100 == 6000);
  assert(config.width == 3840 && config.height == 2160 && config.dynamicRange == 1);
  if (sampling_desktop) {
@@ -1530,8 +1547,11 @@ int main() {
   assert(response.strings.at("root.<xmlattr>.status_message") == "The requested display is unavailable for capture. Try again.");
  }
  capacity_rejected = true;
+ launch = {}; resume = {};
  launch_call(false,launch);
  resume_call(false,false,resume);
+ assert(launch.numbers.at("root.gamesession") == 0);
+ assert(resume.numbers.at("root.resume") == 0);
  for (const auto &response : {launch, resume}) {
   assert(response.numbers.at("root.<xmlattr>.status_code") == 409);
   assert(response.strings.at("root.<xmlattr>.status_message") == "Virtual display client limit reached");
@@ -1605,9 +1625,39 @@ http = function((root / 'src/nvhttp.cpp').read_text(), '    http_encoder_capabil
 assert 'VDISPLAY::ensure_display(' not in http
 assert (root / 'src/main.cpp').read_text().count('VDISPLAY::ensure_display(required_adapter_luid, true)') == 1
 
+
+# Exercise the actual file parser and the narrow preference loading boundary.
+config_source = (root / 'src/config.cpp').read_text()
+config_start = config_source.index('    if (auto value = vars.find("virtual_display_fast_fallback")')
+config_end = config_source.index('    bool_f(vars, "virtual_display_keep_while_paused"', config_start)
+fallback_preference = common + r'''
+#include <unordered_map>
+#define KITTY_WHILE_LOOP(x,y,z) {x; while(y) z}
+using namespace std::literals;
+''' + '\n'.join(function(config_source, signature) for signature in (
+    '  bool endline(', '  bool space_tab(', '  bool whitespace(',
+    '  std::string to_string(const char *',)) + r'''
+''' + config_source[config_source.index('  template<class It>\n  It skip_list('):config_source.index('  std::unordered_map<std::string, std::string> parse_config(')] + '\n' + function(config_source, '  void string_f(') + '\n' + function(config_source, '  bool to_bool(') + '\n' + function(config_source, '  void bool_f(') + r'''
+bool preference(std::string_view text) {
+ auto parsed = parse_option(text.begin(), text.end()).second;
+ std::unordered_map<std::string,std::string> vars;
+ if(parsed) vars.emplace(*parsed);
+ struct { bool virtual_display_fast_fallback = true; } video;
+''' + config_source[config_start:config_end] + r'''
+ return video.virtual_display_fast_fallback;
+}
+int main() {
+ assert(preference("virtual_display_fast_fallback = true # use fast startup\n"));
+ assert(!preference("virtual_display_fast_fallback = false # use recovery\n"));
+ assert(preference("virtual_display_fast_fallback = true\t  \r\n"));
+ assert(!preference("virtual_display_fast_fallback = false\n"));
+ assert(preference("# preference absent\n"));
+}
+'''
+
 with tempfile.TemporaryDirectory(prefix='capture-launch-recovery-') as directory:
     directory = Path(directory)
-    for name, program in [('classification', classification), ('WGC readiness', wgc_readiness), ('DXGI readiness', dxgi_readiness), ('frame-push readiness', frame_push_readiness), ('manual switch', manual_switch), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
+    for name, program in [('fallback preference', fallback_preference), ('classification', classification), ('WGC readiness', wgc_readiness), ('DXGI readiness', dxgi_readiness), ('frame-push readiness', frame_push_readiness), ('manual switch', manual_switch), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
         source = directory / f'{name}.cpp'
         binary = directory / name
         source.write_text(program)

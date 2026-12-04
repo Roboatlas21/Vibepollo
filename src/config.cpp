@@ -1969,6 +1969,10 @@ namespace config {
     }
 #endif
     generic_f(vars, "virtual_display_layout", video.virtual_display_layout, virtual_display_layout_from_view);
+    if (auto value = vars.find("virtual_display_fast_fallback"); value != vars.end()) {
+      auto &text = value->second;
+      text.erase(std::find_if_not(text.rbegin(), text.rend(), whitespace).base(), text.end());
+    }
     bool_f(vars, "virtual_display_fast_fallback", video.virtual_display_fast_fallback);
     bool_f(vars, "virtual_display_keep_while_paused", video.virtual_display_keep_while_paused);
     int_between_f(vars, "virtual_display_max_clients", video.virtual_display_max_clients, {1, 8});
