@@ -2645,7 +2645,7 @@ namespace nvhttp {
             // A read-only probe can leave an unknown output alone. A forced
             // replacement would have to decide whether to keep it active.
             if (unclassified_output && needs_replacement) return false;
-            probe_live_desktop = !needs_replacement && (unclassified_output || *current == replacement_topology);
+            probe_live_desktop = !needs_replacement;
           } else {
             if (needs_replacement) return false;
             probe_live_desktop = true;

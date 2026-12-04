@@ -150,7 +150,9 @@ int main() {
   platf::dxgi::secure = true;
   display_device::attached = "virtual";
   check(ensure_virtual_display_ready(names, index) && names.at(index) == "virtual", "locked VDD opens by device ID");
-  check(ensure_virtual_display_ready(names, index) && names.size() == 2, "retry keeps one entry");
+  index = 0;
+  check(ensure_virtual_display_ready(names, index) && names.at(index) == "virtual" &&
+        std::count(names.begin(), names.end(), "virtual") == 1, "retry selects the existing virtual entry");
   index = 0;
   check(ensure_virtual_display_ready(names, index, false) && index == 0, "locked exact-output session is unchanged");
   config::target = "virtual"; index = 0;

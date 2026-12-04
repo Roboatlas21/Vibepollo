@@ -191,11 +191,21 @@ int main() {
   std::stop_source during_identity_lookup;
   display_device::cancel_identity_lookup = &during_identity_lookup;
   display_device::identity_lookups_before_stop = 2;
+  const auto before_cancelled_lookup = platf::attempts;
   assert(video::probe_capture({}, std::nullopt, during_identity_lookup.get_token()) == no_frame);
+  assert(during_identity_lookup.stop_requested() && platf::attempts == before_cancelled_lookup + 1); // Pin identity is checked after the first open.
+  std::stop_source before_exact_open;
+  display_device::cancel_identity_lookup = &before_exact_open;
+  display_device::identity_lookups_before_stop = 2;
+  const auto before_cancelled_exact = platf::attempts;
+  assert(video::probe_capture(exact, std::nullopt, before_exact_open.get_token(), "physical-id") == no_frame);
+  assert(before_exact_open.stop_requested() && platf::attempts == before_cancelled_exact);
   display_device::cancel_identity_lookup = nullptr;
   std::stop_source during_refresh;
   video::cancel_refresh = &during_refresh;
+  const auto before_cancelled_refresh = platf::attempts;
   assert(video::probe_capture({}, std::nullopt, during_refresh.get_token()) == no_frame);
+  assert(during_refresh.stop_requested() && platf::attempts == before_cancelled_refresh);
   video::cancel_refresh = nullptr;
   display_device::pinned_display_name.reset(); // The old name still opens a different monitor.
   assert(video::probe_capture({}) == display_unavailable);
@@ -649,6 +659,7 @@ bool lose_physical_after_sample = false;
 bool activate_monitor_after_sample = false;
 bool merge_live_clones_after_sample = false;
 bool split_saved_clones_after_sample = false;
+bool disable_monitor_after_sample = false;
 bool finish_probe_at_deadline = false;
 bool expire_first_physical_apply = false;
 bool physical_apply_may_have_written = false;
@@ -967,6 +978,10 @@ int main() {
   if (split_saved_clones_after_sample) {
    display_helper_integration::desktop = display_helper_integration::topology_t{{"physical-1"}, {"physical-2", "physical-3"}};
   }
+  if (disable_monitor_after_sample) {
+   display_helper_integration::desktop = display_helper_integration::topology_t{{"physical-1"}};
+   physical_active = false;
+  }
   if (attach_unknown_after_sample) display_helper_integration::desktop->back().push_back("unknown");
   if (lose_topology_after_sample) display_helper_integration::desktop.reset();
   fallback.display_apply_pending = display_apply_may_mutate;
@@ -1101,11 +1116,25 @@ int main() {
  second_physical_active = first_sample_stalls = true;
  assert(run_with_desktop({ready}, true) && config::physical_pin == "physical-1");
  first_sample_stalls = second_physical_active = false;
+ display_apply_may_mutate = true;
  assert(run_with_desktop({ready}, true) && last_physical_fallback);
  assert((calls == std::vector<std::string>{"clear_hint", "physical_apply", "physical_encoder", "capture"}));
  using display_helper_integration::topology_t;
  assert((display_helper_integration::applied_physical_topology == topology_t{{"physical-1"}, {"physical-2"}}));
+ display_apply_may_mutate = false;
+ second_physical_active = physical_active = true;
+ creation_ok = false;
+ disable_monitor_after_sample = true;
+ const auto saved_desktop_before_user_change = display_helper_integration::desktop;
+ assert(run_with_desktop({ready}, true) && config::physical_pin == "physical-1");
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
+ assert((display_helper_integration::desktop == topology_t{{"physical-1"}}));
+ disable_monitor_after_sample = false;
+ creation_ok = true;
+ display_helper_integration::desktop = saved_desktop_before_user_change;
+ second_physical_active = false;
  physical_active = false;
+ display_apply_may_mutate = true;
  config::video.output_name = "physical-1";
  assert(run_with_desktop({ready}, true) && !last_physical_fallback);
  creation_ok = false;
@@ -1118,17 +1147,20 @@ int main() {
  activate_monitor_after_sample = true;
  assert(run_with_desktop({ready}, true) && last_physical_fallback);
  assert((display_helper_integration::applied_physical_topology == topology_t{{"physical-1"}, {"physical-2", "physical-3"}}));
+ display_apply_may_mutate = false;
  display_helper_integration::desktop = topology_t{{"physical-1"}, {"physical-2"}};
  assert(run_with_desktop({ready}, true) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
  activate_monitor_after_sample = false;
  display_helper_integration::desktop = topology_t{{"physical-1", "selected-virtual"}, {"other-vdd"}, {"physical-2"}};
  merge_live_clones_after_sample = true;
+ display_apply_may_mutate = true;
  assert(run_with_desktop({ready}, true) && last_physical_fallback);
  assert((display_helper_integration::applied_physical_topology == topology_t{{"physical-1", "physical-2", "physical-3"}}));
  merge_live_clones_after_sample = false;
  display_helper_integration::desktop = topology_t{{"physical-1", "physical-2", "selected-virtual"}, {"other-vdd"}};
  split_saved_clones_after_sample = true;
+ display_apply_may_mutate = false;
  assert(run_with_desktop({ready}, true) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
  split_saved_clones_after_sample = false;
@@ -1153,6 +1185,7 @@ int main() {
  display_helper_integration::desktop->back().pop_back();
  second_physical_active = true;
  assert(run_with_desktop({capture_failed, ready}) && config::physical_pin == "physical-1");
+ display_apply_may_mutate = true;
  expire_first_physical_apply = true;
  assert(run_with_desktop({ready}, true) && config::physical_pin == "physical-1");
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
@@ -1182,6 +1215,7 @@ int main() {
  assert(last_physical_apply_deadline == capture_clock::time_point{std::chrono::milliseconds(1550)});
  restore_starts_after_sample = false;
  restore_starts_during_sample = true;
+ display_apply_may_mutate = false;
  restoring = false;
  assert(run_with_desktop({ready}, true) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
@@ -1201,9 +1235,9 @@ int main() {
  selected_display_active = true;
  assert(!run_with_desktop({capture_failed, capture_failed}) && !last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "create") == 2);
- assert(std::count(calls.begin(), calls.end(), "physical_apply") == 1);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
  assert(!run_with_desktop({capture_failed}, true) && !last_physical_fallback);
- assert(std::count(calls.begin(), calls.end(), "physical_apply") == 1);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
  using namespace std::chrono_literals;
  capture_clock::time = {};
  assert(rtsp_physical_fallback_t::restore_deadline(true) == capture_clock::time_point{4s});
@@ -1217,20 +1251,22 @@ int main() {
  assert(std::count(calls.begin(), calls.end(), "create") == 1);
  platf::dxgi::secure = false;
  creation_ok = creation_before_secure_retry;
+ display_apply_may_mutate = true;
  physical_probe_times = {1500ms, 200ms};
  assert(run_with_desktop({capture_failed, ready}, true) && last_physical_fallback);
- assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 1);
  creation_ok = true;
  assert(!run_with_desktop({capture_failed, capture_failed, capture_failed, capture_failed, capture_failed}, true) && !last_physical_fallback);
  assert(run_with_desktop({capture_failed, capture_failed, ready}, true) && last_physical_fallback);
- assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 1);
  creation_time = 2500ms;
  physical_probe_times = {1500ms, 200ms};
  assert(run_with_desktop({capture_failed, capture_failed, ready}, true) && last_physical_fallback);
- assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 1);
  creation_time = std::chrono::milliseconds(0);
  assert(run_with_desktop({capture_failed, ready}, true) && !last_physical_fallback);
  selected_display_active = false;
+ display_apply_may_mutate = false;
  protected_peer = true;
  assert(!run_with_desktop({}) && calls.empty());
  protected_peer = false;

@@ -159,9 +159,11 @@ PipeResult drain_timed_out_read(bool completed, size_t &bytesRead){
  using enum PipeResult;
 // RECEIVE_RESET
  auto _pipe=std::make_unique<int>(0), ctx=std::make_unique<int>(0);
- auto CancelIoEx=[](int*,int*) {};
+ int *cancelled_pipe=nullptr,*cancelled_context=nullptr;
+ auto CancelIoEx=[&](int *pipe,int *context) {cancelled_pipe=pipe;cancelled_context=context;};
  constexpr int wait_for_completion = 1;
- auto GetOverlappedResult=[&](int*,int*,DWORD *transferred,int wait){
+ auto GetOverlappedResult=[&](int *pipe,int *context,DWORD *transferred,int wait){
+  check(cancelled_pipe==pipe && cancelled_context==context,"read completion follows cancellation of the matching operation");
   check(wait == wait_for_completion,"timeout cleanup waits for completed or cancelled I/O");
   *transferred=completed?1:0;
   return completed;
@@ -172,9 +174,11 @@ bool finish_timed_out_connection(bool completed) {
  bool _connected = false;
  auto _pipe=std::make_unique<int>(0), storage=std::make_unique<int>(0);
  struct Context { int *value; int *get(){return value;} } ctx{storage.get()};
- auto CancelIoEx=[](int*,int*){};
+ int *cancelled_pipe=nullptr,*cancelled_context=nullptr;
+ auto CancelIoEx=[&](int *pipe,int *context) {cancelled_pipe=pipe;cancelled_context=context;};
  constexpr int wait_for_completion=1;
- auto GetOverlappedResult=[&](int*,int*,DWORD*,int wait) {
+ auto GetOverlappedResult=[&](int *pipe,int *context,DWORD*,int wait) {
+  check(cancelled_pipe==pipe && cancelled_context==context,"connection completion follows cancellation of the matching operation");
   check(wait == wait_for_completion,"connection cancellation drains native completion");
   return completed;
  };
