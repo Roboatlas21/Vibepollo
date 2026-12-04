@@ -1367,7 +1367,9 @@ int main() {
  assert(run_with_desktop({no_frame, ready}) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
  creation_ok = true;
- assert(!run_with_desktop({no_frame, no_frame}) && !last_physical_fallback);
+ assert(run_with_desktop({no_frame, no_frame, ready}) && last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
+ assert(!run_with_desktop({no_frame, no_frame, capture_failed}) && !last_physical_fallback);
  selected_display_active = false;
  second_physical_active = true;
  assert(run({ready}, true, false, false, true, std::nullopt, true, false, true));
