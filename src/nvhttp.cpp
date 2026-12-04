@@ -2536,6 +2536,7 @@ namespace nvhttp {
             physical_fallback->virtual_layout_applied |= applied;
             physical_fallback->display_apply_pending = !applied &&
               (physical_fallback->display_apply_pending || ticket.mutation_possible);
+            revert_display_configuration |= physical_fallback->display_apply_pending;
           }
         }
         const auto output = display_device::active_display_name_for_device_id(session->virtual_display_device_id);

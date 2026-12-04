@@ -199,10 +199,10 @@ void cancel(int phase){
  stop=true;int at_stop=state->calls;resume.set_value();
  // The subprocess timeout catches hangs without a scheduler-sensitive wall-clock bound.
  // Control-offer writes still have an independent native timeout.
+ worker.get();check(state->calls==at_stop,"stop prevents another nested native wait");
  if(phase==0)check(state->largest_control_wait<=50,"control connection uses the unscaled polling budget");
  if(phase==1)check(state->control_send_budget==5000,"record the unscaled native control-offer budget");
  if(phase==3)check(state->largest_peek_wait<=10,"ACK peek uses its unscaled native budget");
- worker.get();check(state->calls==at_stop,"stop prevents another nested native wait");
  if(phase==2)check(state->largest_ack_wait<=50,"ACK wait uses the cancellation polling budget");
  if(phase==4)check(state->largest_data_wait<=50,"data connect uses the cancellation polling budget");
  check(state->disconnects==0,"stop prevents data handoff of cancelled generation");

@@ -799,8 +799,9 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<platf
   selected_output_probed = true;
  }
  auto result = results.front(); results.erase(results.begin());
+ if (result == capture_probe_result_e::ready && rename_virtual_during_probe &&
+     config.capture_output == "selected-display") selected_display_renamed = true;
  if (result == capture_probe_result_e::ready && verified_output) {
-  if (rename_virtual_during_probe && config.capture_output == "selected-display") selected_display_renamed = true;
   *verified_output = selected_display_renamed ? "renamed-display" : *config.capture_output;
  }
  return result;
@@ -1012,6 +1013,7 @@ int main() {
   if (lose_physical_after_sample) physical_active = false;
   capture_clock::time += startup_elapsed;
   const auto result = recover_failed_capture_for_session(session, audio, output, hint, may_change, false, revert, &rearm, true, sample ? &fallback : nullptr, &encoder_failed, encoder_deferred);
+  if (!initial_display_apply_attempted && fallback.display_apply_pending) assert(revert);
   if (session->capture_display_recovery) assert(revert || fallback.used);
   if (fallback.used) assert(!rearm.pending() && !fallback.start_recovery_monitor);
   if (result && session->virtual_display && !fallback.used &&
@@ -1049,7 +1051,7 @@ int main() {
  selected_output_lookup_delay = std::chrono::milliseconds(0);
  rename_virtual_during_probe = true;
  assert(run_virtual({ready}));
- assert((calls == std::vector<std::string>{"capture"}));
+ assert(selected_display_renamed && (calls == std::vector<std::string>{"capture"}));
  rename_virtual_during_probe = selected_display_renamed = false;
  assert(run_virtual({capture_failed})); // An active virtual display may be on the secure desktop.
  assert(video::first_probed_output == "selected-display" && calls.size() == 1);
@@ -1066,6 +1068,9 @@ int main() {
  initial_display_apply_attempted = false;
  assert(run({ready}, true, false, false, true, "", true) && last_preapplied);
  assert((calls == std::vector<std::string>{"request", "apply", "capture"}));
+ apply_ok = false;
+ assert(run({ready}, true, false, false, true, "", true) && !last_preapplied);
+ apply_ok = true;
  display_helper_integration::helpers::request_available = false;
  assert(run({ready}, true, false, false, true, "", true) && !last_preapplied);
  assert((calls == std::vector<std::string>{"capture"}));

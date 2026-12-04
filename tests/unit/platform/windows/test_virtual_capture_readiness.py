@@ -159,6 +159,11 @@ int main() {
   check(ensure_virtual_display_ready(names, index) && index == 1, "named managed output uses its verified capture-list entry");
   names = {"physical"}; index = 0;
   check(ensure_virtual_display_ready(names, index) && names.at(index) == "virtual", "named VDD resolves independently of duplication enumeration");
+  display_device::attached.reset();
+  names = {"physical", "virtual"}; index = 0;
+  check(!ensure_virtual_display_ready(names, index), "withdrawn named VDD rejects a stale capture-list entry");
+  display_device::attached = "virtual";
+  check(ensure_virtual_display_ready(names, index) && names.at(index) == "virtual", "returning named VDD is verified again");
   config::target = "vdd-id";
   display_device::attached.reset();
   check(!ensure_virtual_display_ready(names, index), "withdrawn VDD cannot authorize the other monitor");

@@ -134,14 +134,23 @@ namespace display_helper_integration {
   std::int64_t now_steady_us() { return current_time_us; }
   void invalidate_apply_verification() {}
   namespace platf::display_helper_client {
+    int full_reverts = 0, bounded_reverts = 0;
+    std::chrono::steady_clock::time_point last_revert_deadline;
+    bool revert_observed_stop = false;
+    std::function<void()> before_revert_wait;
     bool send_revert(const std::string &, std::uint64_t *, bool *write_attempted) {
+      ++full_reverts;
       if (write_attempted) *write_attempted = fake::write_attempted;
       return fake::applied;
     }
-    bool send_revert_within(const std::string &, std::chrono::steady_clock::time_point,
-        const std::function<bool()> &, bool *write_attempted) {
+    bool send_revert_within(const std::string &, std::chrono::steady_clock::time_point deadline,
+        const std::function<bool()> &cancelled, bool *write_attempted) {
+      ++bounded_reverts;
+      last_revert_deadline = deadline;
+      if (before_revert_wait) before_revert_wait();
+      revert_observed_stop = cancelled && cancelled();
       if (write_attempted) *write_attempted = fake::write_attempted;
-      return fake::applied;
+      return fake::applied && !revert_observed_stop;
     }
   }
   bool apply_internal(const DisplayApplyRequest &request, bool, ApplyVerificationTicket *verification_ticket,
@@ -278,6 +287,18 @@ int main() {
   assert(!g_restore_expected);
   assert((fake::events == std::vector<std::string>{"apply", "hdr-restored", "verify", "retire-session", "applied"}));
   const DisplayApplyRequest restore_request {nullptr, {}, DisplayApplyAction::Revert};
+  {
+    namespace client = display_helper_integration::platf::display_helper_client;
+    fake::reset();
+    client::full_reverts = client::bounded_reverts = 0;
+    const auto deadline = std::chrono::steady_clock::now() + 100ms;
+    client::before_revert_wait = [] { fake::cancelled = true; };
+    assert(!apply(restore_request, &ticket, [] { return fake::cancelled; },
+                  ApplyRetryPolicy::StreamStart, deadline));
+    assert(client::full_reverts == 0 && client::bounded_reverts == 1 &&
+           client::last_revert_deadline == deadline && client::revert_observed_stop);
+    client::before_revert_wait = {};
+  }
   for (auto policy : {ApplyRetryPolicy::StreamStart, ApplyRetryPolicy::Full}) {
     fake::reset(); g_restore_expected = false;
     assert(apply(restore_request, &ticket, {}, policy) && ticket.mutation_possible);
