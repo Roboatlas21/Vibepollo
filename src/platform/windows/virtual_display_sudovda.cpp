@@ -4480,7 +4480,7 @@ namespace VDISPLAY_SUDOVDA {
     constexpr int kMaxInitializationAttempts = 3;
     const auto requested_uuid = guid_to_uuid(guid);
     const auto open_driver = [&] {
-      if (open_vdisplay_device_with_status(stop_token, allow_reinstall) != DRIVER_STATUS::OK) return false;
+      if (open_vdisplay_device_with_status(stop_token, allow_reinstall && !preserve_peer_displays, !preserve_peer_displays) != DRIVER_STATUS::OK) return false;
       if (!start_ping_thread_impl(proc::onVDisplayWatchdogFailed, stop_token)) {
         // A later launch must open a fresh handle and watchdog.
         closeVDisplayDevice();

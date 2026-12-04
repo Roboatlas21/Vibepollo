@@ -173,6 +173,11 @@ int main() {
   platf::display_t::reinit_once = platf::display_t::renumber_on_reinit = true;
   assert(video::probe_capture(exact, platf::adapter_id_t{1, 2}, std::stop_token{}, "physical-id") == ready);
   assert(platf::attempted_output == "renumbered");
+  const auto prior_name = exact.capture_output;
+  exact.capture_output.reset();
+  assert(video::probe_capture(exact, std::nullopt, std::stop_token{}, "physical-id") == ready);
+  assert(platf::attempted_output == "renumbered");
+  exact.capture_output = prior_name;
   platf::display_t::renumber_on_reinit = false;
   platf::display_t::reinit_once = platf::display_t::withdraw_on_reinit = true;
   const auto before_withdrawal = platf::attempts;
@@ -1831,6 +1836,33 @@ int main() {
 }
 '''
 
+
+peer_open = common + r'''
+enum class DRIVER_STATUS {OK,UNKNOWN};
+namespace VDISPLAY {enum class DRIVER_SELECTION {SUDOVDA};}
+namespace proc {
+ void onVDisplayWatchdogFailed(){}
+ void setVDisplayDriverStatus(DRIVER_STATUS,VDISPLAY::DRIVER_SELECTION){}
+}
+bool reinstall=false,recover=false,feeding=false;
+DRIVER_STATUS open_vdisplay_device_with_status(std::stop_token,bool install,bool recovery){
+ reinstall=install;recover=recovery;return DRIVER_STATUS::OK;
+}
+bool start_ping_thread_impl(std::function<void()>,std::stop_token){return true;}
+void closeVDisplayDevice(){}
+void setWatchdogFeedingEnabled(bool enabled){feeding=enabled;}
+void open(bool preserve_peer_displays) {
+ const bool allow_reinstall=true;
+ std::stop_token stop_token;
+''' + function(sudovda, '    const auto open_driver = [&]') + r''';
+ assert(open_driver());
+}
+int main() {
+ open(true);assert(!reinstall&&!recover&&feeding);
+ open(false);assert(reinstall&&recover&&feeding);
+}
+'''
+
 # Exercise the actual file parser and the narrow preference loading boundary.
 config_source = (root / 'src/config.cpp').read_text()
 config_start = config_source.index('    if (auto value = vars.find("virtual_display_fast_fallback")')
@@ -1862,7 +1894,7 @@ int main() {
 
 with tempfile.TemporaryDirectory(prefix='capture-launch-recovery-') as directory:
     directory = Path(directory)
-    for name, program in [('deadline timer', timer), ('override guard', override_guard), ('lease identity', lease_identity), ('watchdog admission', watchdog_admission), ('fallback preference', fallback_preference), ('classification', classification), ('WGC readiness', wgc_readiness), ('DXGI readiness', dxgi_readiness), ('frame-push readiness', frame_push_readiness), ('manual switch', manual_switch), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
+    for name, program in [('peer driver policy', peer_open), ('deadline timer', timer), ('override guard', override_guard), ('lease identity', lease_identity), ('watchdog admission', watchdog_admission), ('fallback preference', fallback_preference), ('classification', classification), ('WGC readiness', wgc_readiness), ('DXGI readiness', dxgi_readiness), ('frame-push readiness', frame_push_readiness), ('manual switch', manual_switch), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
         source = directory / f'{name}.cpp'
         binary = directory / name
         source.write_text(program)

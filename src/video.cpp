@@ -7620,17 +7620,20 @@ namespace video {
     int selected = -1;
     std::optional<physical_capture_target_t> capture_target;
     if (config.capture_source == capture_source_e::exact_output) {
-      if (!config.capture_output || config.capture_output->empty()) {
+      if (!output_device_id && (!config.capture_output || config.capture_output->empty())) {
         return capture_probe_result_e::display_unavailable;
       }
       // Enumeration filters Desktop Duplication failures such as access denied.
       // Open the exact recovery target even if that filter cannot see it; the
       // native open reports whether this is a display or secure-desktop error.
-      outputs.push_back(display_device::map_output_name(*config.capture_output));
+      const auto output = output_device_id ?
+        display_device::active_display_name_for_device_id(*output_device_id) :
+        std::optional<std::string>{display_device::map_output_name(*config.capture_output)};
       if (stop.stop_requested()) return capture_probe_result_e::no_frame;
-      if (outputs.back().empty()) {
+      if (!output || output->empty()) {
         return capture_probe_result_e::display_unavailable;
       }
+      outputs.push_back(*output);
       selected = 0;
     } else {
       refresh_displays(type, outputs, selected, std::nullopt, 0, &config, false, &capture_target);
