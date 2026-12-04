@@ -1647,6 +1647,15 @@ namespace nvhttp {
       bool display_apply_pending = false;
       bool used = false;
 
+      void start_monitor_after_admission() {
+        if (!start_recovery_monitor) return;
+        try {
+          start_recovery_monitor();
+        } catch (...) {
+          BOOST_LOG(warning) << "Unable to start virtual-display recovery monitoring for the admitted session.";
+        }
+      }
+
       static capture_clock::time_point snapshot_deadline(capture_clock::time_point normal) {
         // Leave the last second of the short virtual window for the desktop sample.
         return std::min(normal, normal - display_helper_integration::kStreamStartApplyVerificationTimeout + std::chrono::seconds(4));
@@ -2615,12 +2624,14 @@ namespace nvhttp {
       const auto virtual_deadline = physical_fallback ? physical_fallback->virtual_deadline() : capture_clock::time_point::max();
       const bool encoder_probe_failed = startup_encoder_failed && *startup_encoder_failed;
       const bool virtual_requested = session->virtual_display || session->virtual_display_failed;
-      if (virtual_requested && (session->virtual_display_failed || encoder_probe_failed) && try_physical_fallback()) {
+      // Only RTSP has a separate physical fallback probe to handle setup failure.
+      const bool virtual_startup_failed = virtual_requested &&
+                                          ((physical_fallback && session->virtual_display_failed) || encoder_probe_failed);
+      if (virtual_startup_failed && try_physical_fallback()) {
         return true;
       }
       if (capture_shutdown_requested()) return false;
-      const auto initial = virtual_requested && (session->virtual_display_failed || encoder_probe_failed) ?
-                             display_unavailable :
+      const auto initial = virtual_startup_failed ? display_unavailable :
                              (encoder_probe_failed ? encoder_unavailable : probe_session_capture(virtual_deadline));
       if (capture_shutdown_requested()) return false;
       const bool short_deadline_expired = virtual_requested && can_fall_back && physical_fallback->physical_capture_ready &&
@@ -6692,9 +6703,6 @@ namespace nvhttp {
         tree.put("root.gamesession", 0);
         return;
       }
-#ifdef _WIN32
-      if (physical_fallback.start_recovery_monitor) physical_fallback.start_recovery_monitor();
-#endif
 #if defined(_WIN32) || defined(__linux__)
       virtual_display_teardown_guard.disable();
 #endif
@@ -6707,6 +6715,9 @@ namespace nvhttp {
       revert_display_configuration = false;
       output_override_guard.disable();
       runtime_overrides_guard.disable();
+#ifdef _WIN32
+      physical_fallback.start_monitor_after_admission();
+#endif
       add_client_display_warning(tree, *launch_session, !no_active_sessions || is_input_only);
       if (!virtual_display_fallback_message.empty()) {
         add_client_warning(tree, proc::display_policy::virtual_display_unavailable_warning, virtual_display_fallback_message);
@@ -7506,16 +7517,6 @@ namespace nvhttp {
       tree.put("root.<xmlattr>.status_message", "RTSP pending session admission was rejected");
       return;
     }
-#ifdef _WIN32
-    if (physical_fallback.start_recovery_monitor) physical_fallback.start_recovery_monitor();
-    if (retained_recovery_pending) {
-      // The handler owns stream_lifecycle_mutex() from before the old capture
-      // finishes through pending RTSP publication and this recovery handoff.
-      // An idle finalizer therefore cannot cancel the replacement worker in
-      // between admission and publication.
-      BOOST_LOG(info) << "Rearmed retained normal virtual-display recovery after RTSP Resume admission.";
-    }
-#endif
 #if defined(_WIN32) || defined(__linux__)
     virtual_display_teardown_guard.disable();
 #endif
@@ -7528,6 +7529,16 @@ namespace nvhttp {
     output_override_guard.disable();
     runtime_overrides_guard.disable();
     revert_display_configuration = false;
+#ifdef _WIN32
+    physical_fallback.start_monitor_after_admission();
+    if (retained_recovery_pending) {
+      // The handler owns stream_lifecycle_mutex() from before the old capture
+      // finishes through pending RTSP publication and this recovery handoff.
+      // An idle finalizer therefore cannot cancel the replacement worker in
+      // between admission and publication.
+      BOOST_LOG(info) << "Rearmed retained normal virtual-display recovery after RTSP Resume admission.";
+    }
+#endif
     add_client_display_warning(tree, *launch_session, joining_existing_game_output || is_input_only);
     if (!virtual_display_fallback_message.empty()) {
       add_client_warning(tree, proc::display_policy::virtual_display_unavailable_warning, virtual_display_fallback_message);

@@ -28,6 +28,7 @@ common = r'''
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <sstream>
 #include <stop_token>
@@ -807,6 +808,13 @@ int main() {
  config::video.output_name.clear();
  // A disabled normal VDD mode must never veto actual display-failure recovery.
  assert(config::video.virtual_display_mode == config::video_t::virtual_display_mode_e::disabled);
+ auto browser_physical = std::make_shared<rtsp_stream::launch_session_t>();
+ browser_physical->virtual_display_failed = true;
+ restoring = true;
+ calls.clear(); config::output.reset(); video::results = {ready};
+ assert(recover_capture_display_for_webrtc(browser_physical, audio));
+ assert(!browser_physical->capture_display_recovery && calls == std::vector<std::string>{"capture"});
+ restoring = false;
  auto browser = std::make_shared<rtsp_stream::launch_session_t>();
  calls.clear(); config::output.reset(); video::results = {display_unavailable, ready};
  assert(recover_capture_display_for_webrtc(browser, audio));
@@ -823,6 +831,14 @@ int main() {
  rollback_capture_display_recovery(normal);
  assert(platf::virtual_display_cleanup::cleanups == 2);
 
+ rtsp_physical_fallback_t fallback {capture_clock::time_point{}};
+ bool monitor_started = false;
+ fallback.start_recovery_monitor = [&] {
+  monitor_started = true;
+  throw std::bad_alloc{};
+ };
+ fallback.start_monitor_after_admission();
+ assert(monitor_started);
 }
 '''
 
