@@ -77,6 +77,7 @@ namespace platf::dxgi {
       BOOST_LOG(debug) << "Frame-push initialization rejected: failed to allocate a matching four-slot consumer ring.";
       return -1;
     }
+    if (config.capture_probe_stop.stop_requested()) return -1;
     io_ = frame_push::open_frame_push_windows_io(target->control_device_path);
     if (!io_) {
       BOOST_LOG(debug) << "Frame-push initialization rejected: unable to open the selected driver control endpoint.";
@@ -84,7 +85,7 @@ namespace platf::dxgi {
     }
     transport_ = std::make_unique<frame_push::BoundedTransactionTransport>(io_);
     session_ = std::make_unique<frame_push::Session>(*transport_);
-    const auto status = session_->start(std::move(resources));
+    const auto status = session_->start(std::move(resources), config.capture_probe_stop);
     if (status != frame_push::Status::Ready) {
       BOOST_LOG(debug) << "Frame-push registration did not become ready (status=" << static_cast<int>(status) << "); using WGC fallback.";
       stop_session();

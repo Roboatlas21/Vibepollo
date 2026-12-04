@@ -44,14 +44,16 @@ namespace platf::frame_push {
                                          control_timeout_ms, resources);
   }
 
-  Status Session::start(std::shared_ptr<ConsumerResources> resources) {
+  Status Session::start(std::shared_ptr<ConsumerResources> resources, std::stop_token stop_token) {
     stop();
+    if (stop_token.stop_requested()) return Status::Stopped;
     if (!resources) return Status::InvalidTarget;
     const auto request = resources->request();
     if (!vdd::valid_frame_ring_request(request)) return Status::InvalidTarget;
     QueryTransport query {transport_};
     vdd::ControlClient client {query};
     const auto capabilities = client.query_frame_transport_capabilities();
+    if (stop_token.stop_requested()) return Status::Stopped;
     if (!capabilities.ok()) return Status::TransportError;
     if (!policy::supports_required_capability(capabilities.value.capabilities, capabilities.value.max_ring_slots, vdd::kFrameTransportCapabilityKeyedMutexRing, vdd::kFrameRingSlotCount)) {
       return Status::Unsupported;

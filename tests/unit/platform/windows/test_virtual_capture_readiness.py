@@ -67,11 +67,12 @@ namespace config {
 }
 namespace platf::dxgi { bool secure = false; bool is_secure_desktop_active() { return secure; } }
 namespace VDISPLAY {
-  std::optional<bool> is_any_managed_virtual_display_output(const std::string &id) { return id == "vdd-id"; }
+  std::optional<bool> is_any_managed_virtual_display_output(const std::string &id) { return id == "vdd-id" || id == "virtual"; }
 }
 namespace display_device {
   std::optional<std::string> attached;
   auto active_display_name_for_device_id(const std::string &id) {
+    if (id == "virtual") return std::optional<std::string>{};
     if (id != "vdd-id") throw "unexpected capture target";
     return attached;
   }
@@ -148,11 +149,15 @@ int main() {
   check(ensure_virtual_display_ready(names, index) && names.size() == 2, "retry keeps one entry");
   index = 0;
   check(ensure_virtual_display_ready(names, index, false) && index == 0, "locked exact-output session is unchanged");
+  config::target = "virtual"; index = 0;
+  check(ensure_virtual_display_ready(names, index) && index == 1, "named managed output uses its verified capture-list entry");
+  config::target = "vdd-id";
   display_device::attached.reset();
   check(!ensure_virtual_display_ready(names, index), "withdrawn VDD cannot authorize the other monitor");
   config::target = "vdd-id";
   display_device::attached = "virtual";
   config::physical_pin = true;
+  index = 0;
   check(ensure_virtual_display_ready(names, index) && index == 0, "locked physical pin remains physical");
   config::physical_pin = platf::dxgi::secure = false;
   display_device::attached.reset();

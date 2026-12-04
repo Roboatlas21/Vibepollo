@@ -764,7 +764,8 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<platf
    physical_probe_times.erase(physical_probe_times.begin());
   }
  } else if (std::count(calls.begin(), calls.end(), "capture") > 1) {
-  assert(config.capture_source == capture_source_e::exact_output && config.capture_output == "virtual");
+  assert(config.capture_source == capture_source_e::exact_output &&
+    (config.capture_output == "virtual" || config.capture_output == "selected-display"));
  } else {
   first_probed_output = config.capture_source == capture_source_e::exact_output ? config.capture_output : std::nullopt;
  }
@@ -1341,8 +1342,8 @@ int main() {
    assert((calls == std::vector<std::string>{"capture"}));
   }
   cache_ok = false;
-  assert(run_with_desktop({no_frame}, false, true) && !last_physical_fallback);
-  assert((calls == std::vector<std::string>{"capture", "encoder"}));
+  assert(run_with_desktop({no_frame, no_frame}, false, true) && !last_physical_fallback);
+  assert((calls == std::vector<std::string>{"capture", "encoder", "capture"}));
   // Losing the exact target after capture but during deferred encoder validation
   // invalidates the lock-screen retry. Fast mode is out of time, slow mode can recover.
   lose_display_during_encoder = true;
@@ -1399,8 +1400,8 @@ int main() {
  assert(!probe_rtsp_startup_encoder(virtual_session, expired));
  assert((calls == std::vector<std::string>{"capture"}));
  cache_ok = false;
- assert(run_with_desktop({ready}, false, true) && !last_encoder_failed && !last_physical_fallback);
- assert((calls == std::vector<std::string>{"capture", "encoder"}));
+ assert(run_with_desktop({ready, ready}, false, true) && !last_encoder_failed && !last_physical_fallback);
+ assert((calls == std::vector<std::string>{"capture", "encoder", "capture"}));
  cache_ok = true;
  selected_display_active = false;
  startup_elapsed = 0ms;
@@ -1620,11 +1621,14 @@ int main() {
   assert(response.strings.at("root.<xmlattr>.status_message") == "Virtual display client limit reached");
  }
  catalog_error = "Catalog inspection failed";
- launch = {}; resume = {};
- launch_call(false,launch); resume_call(false,false,resume);
- for (const auto &response : {launch,resume}) {
-  assert(response.numbers.at("root.<xmlattr>.status_code") == 503);
-  assert(response.strings.at("root.<xmlattr>.status_message") == catalog_error);
+ for (bool capacity : {false,true}) {
+  capacity_rejected = capacity;
+  launch = {}; resume = {};
+  launch_call(false,launch); resume_call(false,false,resume);
+  for (const auto &response : {launch,resume}) {
+   assert(response.numbers.at("root.<xmlattr>.status_code") == 503);
+   assert(response.strings.at("root.<xmlattr>.status_message") == catalog_error);
+  }
  }
 
 }
@@ -1761,6 +1765,32 @@ int main() {
 }
 '''
 
+
+config = (root / 'src/config.cpp').read_text(encoding='utf-8')
+setter_start = config.index('    std::uint64_t set_runtime_output_name_override_impl(')
+setter_guard_end = config.index('      // Increment for every publication', setter_start)
+override_guard = common + r'''
+#include <shared_mutex>
+#define _WIN32 1
+using runtime_output_override_lease_t = std::uint64_t;
+std::shared_mutex g_output_override_mutex;
+bool g_runtime_output_is_pinned_physical = true;
+std::optional<std::string> g_exclusive_private_capture;
+std::uint64_t g_runtime_output_override_lease = 5;
+''' + config[setter_start:setter_guard_end] + r'''
+ (void)output_name; (void)exclusive_private_capture; (void)pin_physical_capture;
+ (void)should_schedule_deferred_reapply;
+ lease = ++g_runtime_output_override_lease;
+ return lease;
+}
+int main() {
+ assert(set_runtime_output_name_override_impl("virtual",{},false,false,0,true)==0);
+ assert(g_runtime_output_override_lease==5);
+ g_runtime_output_is_pinned_physical=false;
+ assert(set_runtime_output_name_override_impl("virtual",{},false,false,0,true)==6);
+}
+'''
+
 # Exercise the actual file parser and the narrow preference loading boundary.
 config_source = (root / 'src/config.cpp').read_text()
 config_start = config_source.index('    if (auto value = vars.find("virtual_display_fast_fallback")')
@@ -1792,7 +1822,7 @@ int main() {
 
 with tempfile.TemporaryDirectory(prefix='capture-launch-recovery-') as directory:
     directory = Path(directory)
-    for name, program in [('lease identity', lease_identity), ('watchdog admission', watchdog_admission), ('fallback preference', fallback_preference), ('classification', classification), ('WGC readiness', wgc_readiness), ('DXGI readiness', dxgi_readiness), ('frame-push readiness', frame_push_readiness), ('manual switch', manual_switch), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
+    for name, program in [('override guard', override_guard), ('lease identity', lease_identity), ('watchdog admission', watchdog_admission), ('fallback preference', fallback_preference), ('classification', classification), ('WGC readiness', wgc_readiness), ('DXGI readiness', dxgi_readiness), ('frame-push readiness', frame_push_readiness), ('manual switch', manual_switch), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
         source = directory / f'{name}.cpp'
         binary = directory / name
         source.write_text(program)

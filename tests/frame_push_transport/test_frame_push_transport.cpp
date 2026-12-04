@@ -121,6 +121,7 @@ namespace {
     class Wire: public fp::TransactionTransport {
     public:
       explicit Wire(Fixture &f): f(f) {}
+      std::stop_source *cancel_after_capability = nullptr;
       bool exchange(std::uint32_t code, const void *in, std::size_t in_size,
                     void *out, std::size_t out_size, std::size_t &returned,
                     std::uint32_t &error, std::uint32_t timeout,
@@ -134,7 +135,9 @@ namespace {
           auto c = vdd::FrameTransportCapabilities {};
           c.capabilities = vdd::kFrameTransportCapabilityKeyedMutexRing; c.max_ring_slots = 4;
           if (bad_capability) ++c.version;
-          std::memcpy(out, &c, sizeof(c)); returned = sizeof(c); return true;
+          std::memcpy(out, &c, sizeof(c)); returned = sizeof(c);
+          if (cancel_after_capability) cancel_after_capability->request_stop();
+          return true;
         }
         if (code == vdd::kIoctlRegisterFrameRing) {
           EXPECT_EQ(in_size, sizeof(vdd::FrameRingRegisterRequest)); EXPECT_TRUE(retained);
@@ -337,6 +340,18 @@ TEST_F(Fixture, FailedImportConsumesCookieAndReleasesOnlyLocalBundle) {
   EXPECT_FALSE(inflight.can_publish());
   EXPECT_EQ(server.register_ring(peer, request, now).status, vdd::FrameWireStatus::StaleGeneration);
   inflight = {}; EXPECT_EQ(*importer.alive, 0);
+}
+TEST_F(Fixture, CancelledStartupDoesNotRegisterTheRing) {
+  for (bool cancelled_before_query : {false,true}) {
+    Wire wire {*this};
+    std::stop_source stop;
+    if (cancelled_before_query) stop.request_stop();
+    else wire.cancel_after_capability = &stop;
+    fp::Session session {wire};
+    EXPECT_EQ(session.start(std::make_shared<Resources>(request), stop.get_token()), fp::Status::Stopped);
+    EXPECT_EQ(std::count(wire.calls.begin(), wire.calls.end(), vdd::kIoctlRegisterFrameRing), 0);
+    if (cancelled_before_query) EXPECT_TRUE(wire.calls.empty());
+  }
 }
 TEST_F(Fixture, NativeDispatcherAndOldDriverKeepNewPathUnavailable) {
   for (bool legacy: {false, true}) {

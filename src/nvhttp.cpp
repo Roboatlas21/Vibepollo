@@ -1431,9 +1431,9 @@ namespace nvhttp {
             if (cancelled()) {
               return {};
             }
-            recovery_output_override_lease = config::set_runtime_output_name_override_with_lease(
-              recovery_session->virtual_display_device_id
-            );
+            const auto publication = config::set_runtime_virtual_output_if_unpinned(recovery_session->virtual_display_device_id);
+            if (publication == 0) return {};
+            recovery_output_override_lease = publication;
           }
           if (cancelled()) {
             return {};
@@ -2800,6 +2800,10 @@ namespace nvhttp {
           // Encoder validation can outlast a topology change, including during unlock.
           initial = display_unavailable;
           retry_locked_display = false;
+        } else {
+          // Encoder validation can change the memory backend (for example,
+          // frame-push VRAM to software WGC RAM). Verify that final backend.
+          initial = probe_session_capture(encoder_deadline);
         }
       }
       if (initial == ready || retry_locked_display) return true;

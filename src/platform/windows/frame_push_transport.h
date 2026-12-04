@@ -59,7 +59,7 @@ namespace platf::frame_push {
     ~Session();
     Session(const Session &) = delete;
     Session &operator=(const Session &) = delete;
-    Status start(std::shared_ptr<ConsumerResources> resources);
+    Status start(std::shared_ptr<ConsumerResources> resources, std::stop_token stop = {});
     Frame next(std::uint32_t timeout_ms);
     void stop();
     bool active() const { return resources_ != nullptr; }

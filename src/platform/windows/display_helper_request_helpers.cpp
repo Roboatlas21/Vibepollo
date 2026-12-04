@@ -109,6 +109,7 @@ namespace display_helper_integration::helpers {
       snapshot.client_display_refresh_millihz = session.client_display_refresh_millihz;
       snapshot.client_virtual_display_override = session.client_virtual_display_override;
       snapshot.virtual_display = session.virtual_display;
+      snapshot.virtual_display_request_resolved = session.virtual_display_request_resolved;
       snapshot.capture_display_recovery = session.capture_display_recovery;
       snapshot.resolution_override = session.resolution_override;
       snapshot.virtual_display_failed = session.virtual_display_failed;
@@ -906,7 +907,7 @@ namespace display_helper_integration::helpers {
     // A failed RTSP creation still has a virtual recovery attempt. Avoid
     // configuring the physical desktop before that attempt has run.
     if (session.virtual_display_request_resolved && session.virtual_display_failed &&
-        !session.capture_display_recovery && !video_config.virtual_display_fast_fallback) {
+        !session.capture_display_recovery) {
       return std::nullopt;
     }
     const auto effective_config_option =

@@ -271,9 +271,10 @@ int main() {
     fake::reset(); g_restore_expected = false;
     assert(apply(restore_request, &ticket, {}, policy) && ticket.mutation_possible);
     assert(g_restore_expected && g_restore_generation == 1 && g_last_revert_us == 123);
+    g_restore_expected = false;
     fake::applied = fake::write_attempted = false;
     assert(!apply(restore_request, &ticket, {}, policy) && !ticket.mutation_possible);
-    assert(g_restore_expected && g_restore_generation == 1 && g_last_revert_us == 123);
+    assert(!g_restore_expected && g_restore_generation == 1 && g_last_revert_us == 123);
     fake::reset(); g_restore_expected = false; fake::applied = false;
     assert(!apply(restore_request, &ticket, {}, policy) && ticket.mutation_possible);
     assert(g_restore_expected && g_restore_generation == 1 && g_last_revert_us == 123);

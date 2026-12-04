@@ -3101,7 +3101,8 @@ namespace config {
       std::optional<std::string> exclusive_private_capture = std::nullopt,
       bool replace_private_only = false,
       [[maybe_unused]] bool pin_physical_capture = false,
-      [[maybe_unused]] runtime_output_override_lease_t expected_physical_lease = 0
+      [[maybe_unused]] runtime_output_override_lease_t expected_physical_lease = 0,
+      [[maybe_unused]] bool preserve_physical_pin = false
     ) {
 #ifdef _WIN32
       bool should_schedule_deferred_reapply = false;
@@ -3111,6 +3112,7 @@ namespace config {
       std::unique_lock<std::shared_mutex> lock(g_output_override_mutex);
       if (replace_private_only && !g_exclusive_private_capture) return 0;
 #ifdef _WIN32
+      if (preserve_physical_pin && g_runtime_output_is_pinned_physical) return 0;
       if (expected_physical_lease != 0 &&
           (!g_runtime_output_is_pinned_physical || g_runtime_output_override_lease != expected_physical_lease)) return 0;
 #endif
@@ -3284,6 +3286,10 @@ namespace config {
 
   runtime_output_override_lease_t set_runtime_output_name_override_with_lease(std::string output_name, std::optional<std::string> exclusive_private_capture) {
     return set_runtime_output_name_override_impl(std::move(output_name), std::move(exclusive_private_capture));
+  }
+
+  runtime_output_override_lease_t set_runtime_virtual_output_if_unpinned(std::string device_id) {
+    return set_runtime_output_name_override_impl(std::move(device_id), std::nullopt, false, false, 0, true);
   }
 
   bool clear_runtime_output_name_override_if_lease(runtime_output_override_lease_t lease) {
