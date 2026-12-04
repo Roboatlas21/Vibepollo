@@ -76,7 +76,9 @@ inline std::optional<capture_output_identity_t> resolve_automatic_capture_output
 namespace boost { inline bool iequals(const std::string &a, const std::string &b) { return a == b; } }
 namespace config {
 static std::string active_output;
+static std::optional<std::string> physical_pin;
 inline std::string get_active_output_name() { return active_output; }
+inline auto runtime_physical_capture_output() { return physical_pin; }
 struct config_t {
   std::string encoder, adapter_name, adapter_pnp_id;
   int hevc_mode = 0, av1_mode = 0;
@@ -93,6 +95,7 @@ struct config_t {
 }
 namespace display_device {
 static bool active = false;
+static std::optional<std::string> physical_name;
 static int mapping_queries = 0, activity_queries = 0;
 static bool skip_recovery = false;
 static int recovery_queries = 0;
@@ -111,6 +114,10 @@ inline bool output_is_active(const std::string &) {
   ++activity_queries;
   if (!skip_recovery) ++recovery_queries;
   return active;
+}
+inline std::optional<std::string> active_display_name_for_device_id(const std::string &id) {
+  assert(id == "pinned-physical-id");
+  return physical_name;
 }
 }
 struct gate_t { bool quarantined = false; bool is_quarantined() const { return quarantined; } } native_amf_lifecycle_gate;
@@ -245,6 +252,20 @@ int main() {
   assert(!unresolved.adapter_identity_resolved && !(unresolved == hinted));
   assert(display_device::recovery_queries == recovery_queries);
   assert(platf::dxgi::capture_tests == 2);
+
+  // A physical pin uses the exact monitor and never inherits the virtual GPU hint.
+  reset();
+  config::physical_pin = "pinned-physical-id";
+  display_device::physical_name = "physical-display";
+  platf::mapped.luid = b;
+  state.pending_virtual_display_adapter_hint = a;
+  const auto physical_target = resolve_probe_target();
+  assert(physical_target.display_name == "physical-display");
+  assert(physical_target.required_adapter == (platf::adapter_id_t{0, 2}));
+  assert(build_probe_cache_key().adapter_identity == "luid=0:2");
+  display_device::physical_name.reset();
+  assert(!build_probe_cache_key().adapter_identity_resolved);
+  assert(platf::dxgi::capture_tests == 0);
 }
 '''
 with tempfile.TemporaryDirectory(prefix='encoder-probe-lookup-') as temp:
