@@ -188,6 +188,7 @@ for name, block in (("launch", launch_block), ("resume", resume_block), ("webrtc
     program += f"{result_type} {name}_startup(display_helper_integration::Session *launch_session) {{\n"
     program += r'''
   Tree tree;
+  [[maybe_unused]] bool revert_display_configuration = false;
   const auto display_startup_deadline = std::chrono::steady_clock::now() + 100ms;
   const std::function<bool()> display_startup_cancelled = [] { return display_helper_integration::fake::cancelled; };
 '''
@@ -200,6 +201,8 @@ for name, block in (("launch", launch_block), ("resume", resume_block), ("webrtc
   } physical_fallback {display_startup_deadline};
 '''
     program += block
+    if name == "resume":
+        program += '  assert(!physical_fallback.display_apply_pending || revert_display_configuration);\n'
     program += '  display_helper_integration::fake::events.emplace_back("capture");\n'
     if name == "webrtc":
         program += "  return std::nullopt;\n"

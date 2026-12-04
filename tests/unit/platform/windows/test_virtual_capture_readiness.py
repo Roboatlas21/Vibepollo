@@ -165,6 +165,8 @@ int main() {
   names = {"physical"};
 
   // Preference changes release a pending wait.
+  prefer_virtual = true;
+  check(!ensure_virtual_display_ready(names, index), "virtual preference starts a pending wait");
   prefer_virtual = false;
   check(ensure_virtual_display_ready(names, index) && index == 0, "physical preference ends wait");
   prefer_virtual = true;

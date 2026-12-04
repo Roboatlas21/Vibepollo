@@ -712,6 +712,7 @@ void applyHdrProfileToOutput(const char *, const char *, const char *id) {
  hdr_outputs.push_back(id);
 }
 }
+int creation_failures_remaining = 0;
 bool creation_ok = true, apply_ok = true, cache_ok = true, encoder_ok = true;
 bool pending_virtual_guid = false, delay_recovery_device = false;
 void apply_rtsp_framegen_refresh_policy(rtsp_stream::launch_session_t &, bool, bool) {}
@@ -895,7 +896,9 @@ void prepare_virtual_display_for_session(
  last_recovery_deadline = fallback ? fallback->limit_virtual_deadline(deadline) : deadline;
  capture_clock::time += creation_time;
  s->normal_vdd_identity_token = reserve_normal_identity ? 7 : 0;
- s->virtual_display_failed = !creation_ok || capture_clock::now() >= last_recovery_deadline;
+ const bool transient_failure = creation_failures_remaining > 0;
+ if (transient_failure) --creation_failures_remaining;
+ s->virtual_display_failed = !creation_ok || transient_failure || capture_clock::now() >= last_recovery_deadline;
  if (!s->virtual_display_failed) {
   if (delay_recovery_device) {
    s->virtual_display_guid_bytes[0] = 7;
@@ -1159,7 +1162,7 @@ int main() {
  topology_applied = false; physical_active = true;
  assert(!run_with_desktop({}) && std::count(calls.begin(), calls.end(), "physical_apply") == 2);
  topology_applied = true; physical_active = true; encoder_ok = false;
- assert(!run_with_desktop({}) && calls.back() == "physical_encoder");
+ assert(!run_with_desktop({}) && std::count(calls.begin(), calls.end(), "physical_encoder") > 0);
  encoder_ok = true; restore_starts_after_sample = true;
  assert(!run_with_desktop({}) && std::count(calls.begin(), calls.end(), "physical_apply") == 0);
  restore_accepts_disarm = true;
@@ -1192,7 +1195,7 @@ int main() {
  lose_topology_after_sample = display_apply_may_mutate = false;
  selected_display_active = true;
  assert(!run_with_desktop({capture_failed, capture_failed}) && !last_physical_fallback);
- assert(std::count(calls.begin(), calls.end(), "create") == 1);
+ assert(std::count(calls.begin(), calls.end(), "create") == 2);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 1);
  assert(!run_with_desktop({capture_failed}, true) && !last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 1);
@@ -1213,7 +1216,7 @@ int main() {
  assert(run_with_desktop({capture_failed, ready}, true) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
  creation_ok = true;
- assert(!run_with_desktop({capture_failed, capture_failed, capture_failed}, true) && !last_physical_fallback);
+ assert(!run_with_desktop({capture_failed, capture_failed, capture_failed, capture_failed, capture_failed}, true) && !last_physical_fallback);
  assert(run_with_desktop({capture_failed, capture_failed, ready}, true) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
  creation_time = 2500ms;
@@ -1239,6 +1242,13 @@ int main() {
  assert(!run({}, true, false, false, true, std::nullopt, true, false, true));
  config::video.adapter_pnp_id.clear();
  creation_ok = true;
+ const auto desktop_before_monitor_fence = display_helper_integration::desktop;
+ display_helper_integration::desktop = topology_t{{"physical-2"}};
+ pending_virtual_guid = true;
+ assert(run_with_desktop({ready}, true) && last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 1);
+ pending_virtual_guid = false;
+ display_helper_integration::desktop = desktop_before_monitor_fence;
  // An inconclusive desktop sample permits full virtual recovery even in fast
  // mode. A working physical output must still get a bounded check after 12.6s.
  const auto original_topology = display_helper_integration::desktop;
@@ -1369,6 +1379,16 @@ int main() {
  creation_time = 6s;
  assert(run_with_desktop({ready}) && last_physical_fallback);
  assert(last_recovery_deadline == capture_clock::time_point{5s});
+ // A transient failure before the short cutoff still has the normal window.
+ lose_physical_after_sample = true;
+ topology_applied = false;
+ startup_elapsed = 4500ms;
+ creation_time = 0ms;
+ creation_failures_remaining = 1;
+ assert(run_with_desktop({ready}) && !last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "create") == 2);
+ assert(last_recovery_deadline == capture_clock::time_point{8s});
+ physical_active = true;
  lose_physical_after_sample = true;
  topology_applied = false;
  startup_elapsed = 6s;
@@ -1791,6 +1811,26 @@ int main() {
 }
 '''
 
+
+timer = common + r'''
+#include <condition_variable>
+namespace mail {
+constexpr int shutdown=0;
+struct Event { bool peek() const { return false; } };
+struct Manager { template<class T> Event *event(int) { return nullptr; } } *man=nullptr;
+}
+using capture_clock=std::chrono::steady_clock;
+''' + function((root / 'src/nvhttp.cpp').read_text(), '    class capture_deadline_stop_t {') + r''';
+int main() {
+ const auto deadline=capture_clock::now()+std::chrono::milliseconds(10);
+ capture_deadline_stop_t stop{deadline};
+ const auto token=stop.token();
+ const auto timeout=deadline+std::chrono::seconds(1);
+ while(!token.stop_requested() && capture_clock::now()<timeout) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+ assert(token.stop_requested() && capture_clock::now()>=deadline);
+}
+'''
+
 # Exercise the actual file parser and the narrow preference loading boundary.
 config_source = (root / 'src/config.cpp').read_text()
 config_start = config_source.index('    if (auto value = vars.find("virtual_display_fast_fallback")')
@@ -1822,7 +1862,7 @@ int main() {
 
 with tempfile.TemporaryDirectory(prefix='capture-launch-recovery-') as directory:
     directory = Path(directory)
-    for name, program in [('override guard', override_guard), ('lease identity', lease_identity), ('watchdog admission', watchdog_admission), ('fallback preference', fallback_preference), ('classification', classification), ('WGC readiness', wgc_readiness), ('DXGI readiness', dxgi_readiness), ('frame-push readiness', frame_push_readiness), ('manual switch', manual_switch), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
+    for name, program in [('deadline timer', timer), ('override guard', override_guard), ('lease identity', lease_identity), ('watchdog admission', watchdog_admission), ('fallback preference', fallback_preference), ('classification', classification), ('WGC readiness', wgc_readiness), ('DXGI readiness', dxgi_readiness), ('frame-push readiness', frame_push_readiness), ('manual switch', manual_switch), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
         source = directory / f'{name}.cpp'
         binary = directory / name
         source.write_text(program)

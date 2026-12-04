@@ -2595,7 +2595,11 @@ namespace nvhttp {
         if (cancelled()) return false;
         const bool restore_pending = display_helper_integration::restore_in_progress(cancelled, deadline);
         if (cancelled() || (restore_pending && !can_fall_back)) return false;
-        const bool needs_replacement = restore_pending || physical_fallback->display_apply_pending;
+        const bool retiring_virtual_monitor = !protected_peers &&
+          std::any_of(session->virtual_display_guid_bytes.begin(), session->virtual_display_guid_bytes.end(),
+                      [](auto byte) { return byte != 0; });
+        const bool needs_replacement = restore_pending || physical_fallback->display_apply_pending || retiring_virtual_monitor;
+        if (needs_replacement && !can_fall_back) return false;
         auto candidates = physical_fallback->candidates;
         auto replacement_topology = physical_fallback->topology;
         bool probe_live_desktop = false;
@@ -2940,7 +2944,7 @@ namespace nvhttp {
       // A lost physical fallback can expose the rest of the normal window if
       // the exclusive attempt itself ran out of the short virtual budget.
       if (can_fall_back && physical_fallback->physical_capture_ready && recovery_deadline == virtual_deadline &&
-          capture_clock::now() >= recovery_deadline && capture_clock::now() < physical_fallback->normal_deadline &&
+          capture_clock::now() < physical_fallback->normal_deadline &&
           !capture_shutdown_requested() && !session->normal_vdd_capacity_rejected && session->virtual_display_catalog_error.empty()) {
         physical_fallback->physical_capture_ready = false;
         return try_virtual_recovery(physical_fallback->normal_deadline) || try_physical_fallback();
@@ -7550,6 +7554,7 @@ namespace nvhttp {
             display_helper_integration::ApplyRetryPolicy::StreamStart,
             physical_fallback.virtual_deadline());
           physical_fallback.display_apply_pending = !applied && ticket.mutation_possible;
+          revert_display_configuration |= physical_fallback.display_apply_pending;
           if (!applied) {
             BOOST_LOG(warning) << "Display helper: display setup did not complete. Checking capture readiness before resume.";
           }

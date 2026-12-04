@@ -351,6 +351,10 @@ TEST_F(Fixture, CancelledStartupDoesNotRegisterTheRing) {
     EXPECT_EQ(session.start(std::make_shared<Resources>(request), stop.get_token()), fp::Status::Stopped);
     EXPECT_EQ(std::count(wire.calls.begin(), wire.calls.end(), vdd::kIoctlRegisterFrameRing), 0);
     if (cancelled_before_query) EXPECT_TRUE(wire.calls.empty());
+    else {
+      EXPECT_NE(std::find(wire.calls.begin(), wire.calls.end(), vdd::kIoctlQueryFrameTransportCapabilities), wire.calls.end());
+      EXPECT_TRUE(stop.stop_requested());
+    }
   }
 }
 TEST_F(Fixture, NativeDispatcherAndOldDriverKeepNewPathUnavailable) {
