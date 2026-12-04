@@ -240,6 +240,7 @@ namespace VDISPLAY_SUNSHINE {
     std::condition_variable g_watchdog_wake_cv;
     std::uint64_t g_watchdog_wake_generation = 0;
     std::uint64_t g_watchdog_instance_generation = 0;
+    std::atomic<std::uint64_t> g_watchdog_feed_recovery_epoch {0};
     std::thread g_watchdog_thread;
     std::shared_ptr<sunshine_driver::WindowsControlTransport> g_watchdog_transport;
     std::function<void()> g_watchdog_fail_cb;
@@ -457,9 +458,10 @@ namespace VDISPLAY_SUNSHINE {
         return false;
       }
 
+      const auto recovery_epoch = g_watchdog_feed_recovery_epoch.load(std::memory_order_acquire);
       if (!watchdog_failure_callbacks().start(
             "watchdog-failure",
-            [fail_cb = std::move(fail_cb), generation](std::stop_token stop_token) {
+            [fail_cb = std::move(fail_cb), generation, recovery_epoch](std::stop_token stop_token) {
               const auto clear_pending = [] {
                 g_watchdog_failure_callback_pending.store(false, std::memory_order_release);
               };
@@ -471,7 +473,8 @@ namespace VDISPLAY_SUNSHINE {
               if (!borrowed_output_mutation) { clear_pending(); return; }
               std::lock_guard lifecycle_lock(g_watchdog_lifecycle_mutex);
               if (stop_token.stop_requested() || g_watchdog_stop_requested.load(std::memory_order_acquire) ||
-                  generation != g_watchdog_instance_generation) {
+                  generation != g_watchdog_instance_generation ||
+                  recovery_epoch != g_watchdog_feed_recovery_epoch.load(std::memory_order_acquire)) {
                 clear_pending();
                 return;
               }
@@ -6113,6 +6116,7 @@ namespace VDISPLAY_SUNSHINE {
             BOOST_LOG(error) << "Sunshine virtual display lease feed failed repeatedly; dispatching failure recovery.";
           }
         } else {
+          if (fail_count == 4) g_watchdog_feed_recovery_epoch.fetch_add(1, std::memory_order_acq_rel);
           fail_count = 0;
         }
 
@@ -6154,7 +6158,7 @@ namespace VDISPLAY_SUNSHINE {
       std::move(failCb),
       {},
       OpenRecoveryBehavior::recover_driver
-    );
+    ) || watchdog_thread_running();
   }
 
   void setWatchdogFeedingEnabled(bool enable) {

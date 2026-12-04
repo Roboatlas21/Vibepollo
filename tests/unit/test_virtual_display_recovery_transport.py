@@ -69,6 +69,7 @@ production_ping_start = extract_function(
     "static bool start_ping_thread_impl(\n    std::function<void()> failCb,",
 )
 production_dispatch_watchdog = extract_function(SOURCE, "bool dispatch_watchdog_fail_cb(")
+production_start_ping = extract_function(SOURCE, "bool startPingThread(std::function<void()> failCb) {")
 production_catalog_preflight = "\n".join(
     extract_function(SOURCE, signature)
     for signature in (
@@ -224,6 +225,7 @@ namespace VDISPLAY_SUNSHINE {
   std::atomic<std::int64_t> g_watchdog_grace_deadline_ns {0};
   std::uint64_t g_watchdog_wake_generation = 0;
   std::uint64_t g_watchdog_instance_generation = 0;
+  std::atomic<std::uint64_t> g_watchdog_feed_recovery_epoch {0};
   std::atomic_bool g_watchdog_failure_callback_pending {false};
   bool g_watchdog_start_in_progress = false;
   constexpr auto WATCHDOG_INIT_GRACE = 30s;
@@ -408,7 +410,7 @@ namespace VDISPLAY_SUNSHINE {
   }
 ''' + production_ensure_declaration + r'''
   static bool start_ping_thread_impl(std::function<void()>, std::stop_token, OpenRecoveryBehavior);
-''' + production_attempt + production_reset_transport + production_lock_watchdog + production_ensure + production_catalog_preflight + production_luid_equal + production_provenance_match + production_ping_start + r'''
+''' + production_attempt + production_reset_transport + production_lock_watchdog + production_ensure + production_catalog_preflight + production_luid_equal + production_provenance_match + production_ping_start + production_start_ping + r'''
 
   void reset_fixture() {
     stop_watchdog_thread();
@@ -534,6 +536,18 @@ namespace VDISPLAY_SUNSHINE {
           "cancellation during replacement preserves the active feeder");
   }
 
+  void test_replacement_failure_retains_existing_feeder() {
+    reset_fixture();
+    const auto original = replace_control_transport(std::make_unique<Transport>(Transport {1, true, true, 0}));
+    check(startPingThread([] {}), "feeder starts before replacement");
+    const auto watchdog = g_watchdog_transport;
+    open_succeeds = false;
+    check(startPingThread([] {}) && g_watchdog_transport == watchdog && control_transport_snapshot() == original,
+          "failed replacement can continue with the existing watchdog and control transport");
+    stop_watchdog_thread();
+    check(!startPingThread([] {}), "failed startup reports failure without an existing watchdog");
+  }
+
   void test_cancelled_health_check_keeps_cached_transport() {
     reset_fixture();
     auto cached = replace_control_transport(std::make_unique<Transport>(Transport {1, true, false, 0}));
@@ -563,23 +577,25 @@ namespace VDISPLAY_SUNSHINE {
     check(failures_handled == 1 && !control_transport_snapshot(), "current-generation failure closes the local transport and invokes its handler");
   }
 
-  void test_watchdog_keeps_feeding_when_failure_callback_is_denied() {
+  void test_watchdog_ignores_unauthorized_or_stale_failure(bool deny_mutation) {
     reset_fixture();
     replace_control_transport(std::make_unique<Transport>(Transport {1, true, true, 0}));
     failure_callbacks.pending = {};
     lease_owned = true;
     sunshine_driver::feed_calls = 0;
     sunshine_driver::feed_failures = 4;
-    bool mutation_denied = false;
+    bool rejected = false;
     int failures_handled = 0;
     std::promise<void> fed_again;
     auto resumed = fed_again.get_future();
     check_watchdog_wait = [&] {
-      if (auto callback = std::exchange(failure_callbacks.pending, {})) {
-        display_helper::borrow::helper_process().store(true);
+      const int callback_at_feed = deny_mutation ? 4 : 5;
+      if (sunshine_driver::feed_calls == callback_at_feed && failure_callbacks.pending) {
+        auto callback = std::exchange(failure_callbacks.pending, {});
+        display_helper::borrow::helper_process().store(deny_mutation);
         callback({});
         display_helper::borrow::helper_process().store(false);
-        mutation_denied = !g_watchdog_failure_callback_pending.load();
+        rejected = !g_watchdog_failure_callback_pending.load();
       }
       if (sunshine_driver::feed_calls == 5) {
         fed_again.set_value();
@@ -588,14 +604,15 @@ namespace VDISPLAY_SUNSHINE {
       return g_watchdog_stop_requested.load();
     };
     const bool started = start_ping_thread_impl([&] { ++failures_handled; }, {}, OpenRecoveryBehavior::transport_only);
-    const bool fed_after_denial = started && resumed.wait_for(1s) == std::future_status::ready;
+    const bool feed_resumed = started && resumed.wait_for(1s) == std::future_status::ready;
     stop_watchdog_thread();
     check_watchdog_wait = {};
     failure_callbacks.pending = {};
     g_watchdog_failure_callback_pending.store(false);
     sunshine_driver::feed_failures = 0;
-    check(fed_after_denial && mutation_denied && failures_handled == 0 && control_transport_snapshot(),
-          "watchdog continues feeding after its failure callback is denied");
+    check(feed_resumed && rejected && failures_handled == 0 && control_transport_snapshot(),
+          deny_mutation ? "watchdog continues feeding after its failure callback is denied" :
+                          "a successful feed invalidates the queued failure callback");
   }
 
   void test_unhealthy_recovery_reopens_and_recreates_for_stale_provenance() {
@@ -772,8 +789,10 @@ namespace VDISPLAY_SUNSHINE {
     test_cancelled_reopen_preserves_peer_watchdog();
     test_cancelled_ping_replacement_keeps_existing_feeder();
     test_cancelled_health_check_keeps_cached_transport();
+    test_replacement_failure_retains_existing_feeder();
     test_replacement_watchdog_rejects_superseded_failure();
-    test_watchdog_keeps_feeding_when_failure_callback_is_denied();
+    test_watchdog_ignores_unauthorized_or_stale_failure(true);
+    test_watchdog_ignores_unauthorized_or_stale_failure(false);
     test_unhealthy_recovery_reopens_and_recreates_for_stale_provenance();
     test_same_transport_with_changed_luid_still_recreates();
     test_health_gate_preserves_healthy_transport();

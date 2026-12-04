@@ -60,7 +60,13 @@ using namespace std::chrono_literals;
 using Time = std::chrono::steady_clock::time_point;
 struct physical_deadline_t {
   Time deadline;
+  mutable int samples = 0;
+  std::function<bool()> restore_pending {};
   Time limit_virtual_deadline(Time normal) const { return std::min(deadline, normal); }
+  void remember_desktop(const auto &) const {
+    assert(!restore_pending || !restore_pending());
+    ++samples;
+  }
 };
 Time fake_now = Time{} + 100s;
 Time clock_now() { return fake_now; }
@@ -300,6 +306,8 @@ namespace config { void set_runtime_output_name_override(std::optional<std::stri
 bool admit(Time display_startup_deadline, std::function<bool()> display_startup_cancelled,
            [[maybe_unused]] const std::function<void()> &disarm_startup_restore,
            [[maybe_unused]] const physical_deadline_t *physical_fallback = nullptr) {
+  [[maybe_unused]] const bool sample_physical_desktop = false, no_active_sessions = true, capture_display_recovery = false;
+  [[maybe_unused]] const int *launch_session = nullptr;
 ''' + admission_block + r'''
   return virtual_display_mutation_allowed;
 }
@@ -317,6 +325,7 @@ void production_mutation(Time display_startup_deadline, std::function<bool()> di
     std::optional<Time> virtual_display_ready_since;
     std::optional<bool> virtual_display_hdr_enabled;
   } session, *launch_session = &session;
+  [[maybe_unused]] const bool sample_physical_desktop = physical_fallback != nullptr, no_active_sessions = true, capture_display_recovery = false;
   const bool request_virtual_display = true;
   auto apply_framegen_refresh_policy = [](bool) {};
   auto apply_virtual_display_request = [&](bool requested) { if (requested) ++mutations; };
@@ -773,8 +782,9 @@ namespace VDISPLAY {
 }
 template<class... T> void stage_retained_rtsp_virtual_display_recovery(T &&...) {}
 namespace display_helper_integration {
-  bool disarm_pending_restore(const std::function<bool()> &, Time, bool = false) { return true; }
-  bool restore_in_progress(const std::function<bool()> &, Time) { return false; }
+  bool resume_restore_pending = true;
+  bool disarm_pending_restore(const std::function<bool()> &, Time, bool = false) { resume_restore_pending = false; return true; }
+  bool restore_in_progress(const std::function<bool()> &, Time) { return resume_restore_pending; }
   namespace request_policy {
     bool supersede_restore_for_virtual_display(const std::function<void()> &disarm, const std::function<bool()> &restoring) {
       disarm(); return !restoring();
@@ -793,12 +803,21 @@ void prepare_resume(ResumeSession &session, bool request_virtual_display) {
   auto reserve_normal_vdd_identity = [] { return identity_available; };
   auto apply_framegen_refresh_policy = [](bool) {};
   const auto display_startup_deadline = fake_now + 2s;
-  [[maybe_unused]] const physical_deadline_t *physical_fallback = nullptr;
+  [[maybe_unused]] const bool sample_physical_desktop = true, no_active_sessions = true, capture_display_recovery = false;
+  const physical_deadline_t baseline {display_startup_deadline, 0, [] { return display_helper_integration::resume_restore_pending; }};
+  [[maybe_unused]] const auto *physical_fallback = &baseline;
+  display_helper_integration::resume_restore_pending = true;
   const std::function<bool()> display_startup_cancelled = [] { return false; };
   [[maybe_unused]] const std::function<void()> disarm_startup_restore = [&] {
     (void) display_helper_integration::disarm_pending_restore(display_startup_cancelled, display_startup_deadline, true);
   };
-  auto apply_virtual_display_request = [&](bool requested) { if (requested) { ++creation_entries; session.virtual_display = true; } };
+  auto apply_virtual_display_request = [&](bool requested) {
+    if (requested) {
+      require(baseline.samples == 1, "resume did not sample the physical desktop before creation");
+      ++creation_entries;
+      session.virtual_display = true;
+    }
+  };
 ''' + block + '\n' + tail + r'''
 }
 int main() {

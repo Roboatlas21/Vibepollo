@@ -251,6 +251,7 @@ namespace VDISPLAY_SUDOVDA {
 
     std::uint64_t g_driver_handle_generation = 0;
     std::uint64_t g_watchdog_generation = 0;
+    std::atomic<std::uint64_t> g_watchdog_feed_recovery_epoch {0};
     std::optional<render_adapter_request_t> g_current_render_adapter_request;
     std::unordered_map<std::string, render_adapter_request_t> g_render_adapter_request_provenance;
     std::unordered_map<std::string, owned_display_identity_t> g_owned_display_identities;
@@ -405,9 +406,10 @@ namespace VDISPLAY_SUDOVDA {
         return false;
       }
 
+      const auto recovery_epoch = g_watchdog_feed_recovery_epoch.load(std::memory_order_acquire);
       if (!watchdog_failure_callbacks().start(
             "watchdog-failure",
-            [fail_cb = std::move(fail_cb), watchdog_generation](std::stop_token stop_token) {
+            [fail_cb = std::move(fail_cb), watchdog_generation, recovery_epoch](std::stop_token stop_token) {
               const auto clear_pending = [] {
                 g_watchdog_failure_callback_pending.store(false, std::memory_order_release);
               };
@@ -419,7 +421,8 @@ namespace VDISPLAY_SUDOVDA {
               if (!borrowed_output_mutation) { clear_pending(); return; }
               std::lock_guard operation_lock(g_virtual_display_operation_mutex);
               if (stop_token.stop_requested() || g_watchdog_stop_requested.load(std::memory_order_acquire) ||
-                  watchdog_generation != g_watchdog_generation) {
+                  watchdog_generation != g_watchdog_generation ||
+                  recovery_epoch != g_watchdog_feed_recovery_epoch.load(std::memory_order_acquire)) {
                 clear_pending();
                 return;
               }
@@ -3615,6 +3618,7 @@ namespace VDISPLAY_SUDOVDA {
             BOOST_LOG(error) << "SudoVDA watchdog ping failed repeatedly; dispatching failure recovery.";
           }
         } else {
+          if (fail_count == 4) g_watchdog_feed_recovery_epoch.fetch_add(1, std::memory_order_acq_rel);
           fail_count = 0;
         }
 

@@ -427,6 +427,7 @@ int main() {
 '''
 
 duplication = common + r'''
+#include <condition_variable>
 #include <cstdint>
 #include "src/platform/windows/capture_initialization.h"
 using namespace std::literals;
@@ -444,19 +445,24 @@ bool SUCCEEDED(int value) { return value >= 0; }
 namespace util { struct hex_t { auto to_string_view() const { return "error"; } }; hex_t hex(int) { return {}; } }
 namespace std::this_thread { void sleep_for(std::chrono::milliseconds) {} }
 void syncThreadDesktop() {}
-int device_result = 0, query_result = 0, duplication_result = 0;
+int device_result = 0, query_result = 0, duplication_result = 0, duplicate_attempts = 0;
+std::stop_source *cancel_duplication = nullptr;
 struct adapter_t { void *get() { return this; } };
 struct device_t { void *get() { return this; } };
 struct dup_t {};
 struct native_output_t {
  int QueryInterface(int, void **) { return query_result; }
- int DuplicateOutput(void *, dup_t *) { return duplication_result; }
+ int DuplicateOutput(void *, dup_t *) {
+  ++duplicate_attempts;
+  if (cancel_duplication) cancel_duplication->request_stop();
+  return duplication_result;
+ }
 } native_output;
 struct output_t { auto operator->() { return &native_output; } };
 using output1_t = output_t;
 template<class... Args> int D3D11CreateDevice(Args...) { return device_result; }
 namespace platf::dxgi {
-''' + function((root / 'src/platform/windows/display_base.cpp').read_text(), '  bool test_dxgi_duplication(') + r'''
+''' + function((root / 'src/platform/windows/display_base.cpp').read_text(), '  static bool wait_for_capture_retry(') + '\n' + function((root / 'src/platform/windows/display_base.cpp').read_text(), '  bool test_dxgi_duplication(') + r'''
 }
 int main() {
  adapter_t adapter; output_t output;
@@ -464,17 +470,23 @@ int main() {
   for (int status : {0, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, E_ACCESSDENIED, E_DEVICE_FAILED}) {
    duplication_result = status;
    platf::dxgi::capture_initialization_display_unavailable = true; // Every open clears stale reasons.
-   assert(platf::dxgi::test_dxgi_duplication(adapter, output, enumeration) == (status == 0));
+   assert(platf::dxgi::test_dxgi_duplication(adapter, output, enumeration, {}) == (status == 0));
    assert(!platf::dxgi::capture_initialization_display_unavailable);
   }
  }
  duplication_result = DXGI_ERROR_UNSUPPORTED;
  device_result = E_DEVICE_FAILED;
- assert(!platf::dxgi::test_dxgi_duplication(adapter, output, false));
+ assert(!platf::dxgi::test_dxgi_duplication(adapter, output, false, {}));
  assert(!platf::dxgi::capture_initialization_display_unavailable);
  device_result = 0; query_result = E_DEVICE_FAILED;
- assert(!platf::dxgi::test_dxgi_duplication(adapter, output, false));
+ assert(!platf::dxgi::test_dxgi_duplication(adapter, output, false, {}));
  assert(!platf::dxgi::capture_initialization_display_unavailable);
+ query_result = 0;
+ std::stop_source stop;
+ cancel_duplication = &stop;
+ const int attempts_before_cancel = duplicate_attempts;
+ assert(!platf::dxgi::test_dxgi_duplication(adapter, output, false, stop.get_token()));
+ assert(stop.stop_requested() && duplicate_attempts == attempts_before_cancel + 1);
 }
 '''
 
@@ -736,7 +748,12 @@ bool apply(const DisplayApplyRequest &request, ApplyVerificationTicket *ticket, 
   }
   return false;
  }
- return physical_active = topology_applied;
+ if (request.configuration->m_device_id == "physical-1") {
+  second_physical_active = topology_applied;
+ } else {
+  physical_active = topology_applied;
+ }
+ return topology_applied;
 }
 namespace helpers {
 std::optional<int> build_request_from_session(const config::video_t &, const rtsp_stream::launch_session_t &s, bool) {
@@ -946,6 +963,13 @@ int main() {
  assert((calls == std::vector<std::string>{"clear_hint", "physical_apply", "physical_encoder", "capture"}));
  using display_helper_integration::topology_t;
  assert((display_helper_integration::applied_physical_topology == topology_t{{"physical-1"}, {"physical-2"}}));
+ physical_active = false;
+ config::video.output_name = "physical-1";
+ assert(run_with_desktop({ready}, true) && config::physical_pin == "physical-1");
+ assert(second_physical_active && !physical_active);
+ physical_active = true;
+ second_physical_active = false;
+ config::video.output_name = "physical-name-2";
  activate_monitor_after_sample = true;
  assert(run_with_desktop({ready}, true) && last_physical_fallback);
  assert((display_helper_integration::applied_physical_topology == topology_t{{"physical-1"}, {"physical-2", "physical-3"}}));

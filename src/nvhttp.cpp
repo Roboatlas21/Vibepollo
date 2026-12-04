@@ -2102,11 +2102,6 @@ namespace nvhttp {
         }
       }
 
-      if (sample_physical_desktop && no_active_sessions && !capture_display_recovery &&
-          !display_startup_cancelled()) {
-        physical_fallback->remember_desktop(*launch_session);
-      }
-
       if (app_output_override) {
         config::set_runtime_output_name_override(*app_output_override);
         pending_output_override = *app_output_override;
@@ -2407,6 +2402,11 @@ namespace nvhttp {
                   return restore_cancelled() || restoring;
                 }
               );
+            if (sample_physical_desktop && no_active_sessions && !capture_display_recovery && !display_startup_cancelled()) {
+              // Sample only after DISARM has had a chance to settle the desktop,
+              // before creation can change the physical layout.
+              physical_fallback->remember_desktop(*launch_session);
+            }
             if (!virtual_display_mutation_allowed) {
               BOOST_LOG(warning) << "Display helper: virtual display creation deferred because physical display restoration is still in progress; using physical fallback for this session.";
               launch_session->virtual_display = false;
