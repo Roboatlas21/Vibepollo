@@ -2465,8 +2465,11 @@ namespace nvhttp {
       bool *startup_encoder_failed = nullptr,
       bool startup_encoder_deferred = false
     ) {
-      if (session->input_only || session->secondary_game_client || !may_change_display || has_stream_session_activity()) {
-        return true;
+      if (session->input_only) return true;
+      if (session->secondary_game_client || !may_change_display || has_stream_session_activity()) {
+        const bool encoder_ready = !startup_encoder_deferred || video::has_successful_encoder_probe();
+        if (!encoder_ready && startup_encoder_failed) *startup_encoder_failed = true;
+        return encoder_ready;
       }
       using enum video::capture_probe_result_e;
       auto capture_config = make_rtsp_capture_probe_config(*session);
@@ -6726,9 +6729,10 @@ namespace nvhttp {
             dispatch::include_request_identity_log_fields(trace_id), revert_display_configuration,
             nullptr, true, &physical_fallback, &encoder_probe_failed, !encoder_probe_result)) {
         tree.put("root.gamesession", 0);
-        tree.put("root.<xmlattr>.status_code", launch_session->normal_vdd_capacity_rejected ? 409 : 503);
-        tree.put("root.<xmlattr>.status_message", launch_session->normal_vdd_capacity_rejected ? "Virtual display client limit reached" :
-          (encoder_probe_failed ? "Failed to initialize a video encoder on the selected adapter." : "The requested display is unavailable for capture. Try again."));
+        tree.put("root.<xmlattr>.status_code", launch_session->virtual_display_catalog_error.empty() && launch_session->normal_vdd_capacity_rejected ? 409 : 503);
+        tree.put("root.<xmlattr>.status_message", !launch_session->virtual_display_catalog_error.empty() ? launch_session->virtual_display_catalog_error :
+          (launch_session->normal_vdd_capacity_rejected ? "Virtual display client limit reached" :
+            (encoder_probe_failed ? "Failed to initialize a video encoder on the selected adapter." : "The requested display is unavailable for capture. Try again.")));
         return;
       }
       if (physical_fallback.used) {
@@ -7628,9 +7632,10 @@ namespace nvhttp {
             !joining_existing_game_output, dispatch::include_request_identity_log_fields(trace_id),
             revert_display_configuration, &retained_resume_recovery_rearm, true, &physical_fallback, &encoder_probe_failed, !encoder_probe_result)) {
         tree.put("root.resume", 0);
-        tree.put("root.<xmlattr>.status_code", launch_session->normal_vdd_capacity_rejected ? 409 : 503);
-        tree.put("root.<xmlattr>.status_message", launch_session->normal_vdd_capacity_rejected ? "Virtual display client limit reached" :
-          (encoder_probe_failed ? "Failed to initialize a video encoder on the selected adapter." : "The requested display is unavailable for capture. Try again."));
+        tree.put("root.<xmlattr>.status_code", launch_session->virtual_display_catalog_error.empty() && launch_session->normal_vdd_capacity_rejected ? 409 : 503);
+        tree.put("root.<xmlattr>.status_message", !launch_session->virtual_display_catalog_error.empty() ? launch_session->virtual_display_catalog_error :
+          (launch_session->normal_vdd_capacity_rejected ? "Virtual display client limit reached" :
+            (encoder_probe_failed ? "Failed to initialize a video encoder on the selected adapter." : "The requested display is unavailable for capture. Try again.")));
         return;
       }
       if (physical_fallback.used) {

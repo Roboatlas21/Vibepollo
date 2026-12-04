@@ -975,6 +975,15 @@ int main() {
   last_identity_token = session->normal_vdd_identity_token;
   return result;
  };
+ active = true; cache_ok = false;
+ assert(!run({}, true, false, false, true, std::nullopt, true, false, false, true));
+ assert(last_encoder_failed && calls.empty());
+ cache_ok = true;
+ assert(run({}, true, false, false, true, std::nullopt, true, false, false, true));
+ active = false; cache_ok = false;
+ assert(!run({}, false, false, false, true, std::nullopt, true, false, false, true) && last_encoder_failed);
+ assert(run({}, true, true, false, true, std::nullopt, true, false, false, true)); // Input-only admission has no encoder.
+ cache_ok = true;
  assert(run({ready})); assert((calls == std::vector<std::string>{"capture"}));
  assert(run({capture_failed})); assert((calls == std::vector<std::string>{"capture"}));
  auto run_virtual = [&](std::vector<video::capture_probe_result_e> results, std::string device_id = "selected-virtual") {
@@ -1556,16 +1565,18 @@ classification_body = base_source[classification_start:classification_end]
 call_sites = common + r'''
 #include <map>
 namespace audio { struct display_change_hold_t {}; }
-namespace rtsp_stream { struct launch_session_t { bool input_only=false, normal_vdd_capacity_rejected=false; }; }
+namespace rtsp_stream { struct launch_session_t { bool input_only=false, normal_vdd_capacity_rejected=false; std::string virtual_display_catalog_error; }; }
 namespace dispatch { bool include_request_identity_log_fields(int) { return false; } }
 struct Tree {
  std::map<std::string, int> numbers;
  std::map<std::string, std::string> strings;
  void put(const char *name, int value) { numbers[name] = value; }
  void put(const char *name, const char *value) { strings[name] = value; }
+ void put(const char *name, const std::string &value) { strings[name] = value; }
 };
+std::string catalog_error;
 int probes=0; bool may_change_seen=true, recovery_succeeded=true, capacity_rejected=false;
-bool recover_failed_capture_for_session(const std::shared_ptr<rtsp_stream::launch_session_t> &session, audio::display_change_hold_t &, std::optional<std::string> &, std::optional<unsigned> &, bool may_change, bool, bool &, int *, bool, int *, bool *, bool) { ++probes;may_change_seen=may_change;session->normal_vdd_capacity_rejected=capacity_rejected;return recovery_succeeded; }
+bool recover_failed_capture_for_session(const std::shared_ptr<rtsp_stream::launch_session_t> &session, audio::display_change_hold_t &, std::optional<std::string> &, std::optional<unsigned> &, bool may_change, bool, bool &, int *, bool, int *, bool *, bool) { ++probes;may_change_seen=may_change;session->normal_vdd_capacity_rejected=capacity_rejected;session->virtual_display_catalog_error=catalog_error;return recovery_succeeded; }
 void launch_call(bool input, Tree &tree) {
  auto launch_session=std::make_shared<rtsp_stream::launch_session_t>();launch_session->input_only=input;
  audio::display_change_hold_t request_audio_hold;
@@ -1608,6 +1619,14 @@ int main() {
   assert(response.numbers.at("root.<xmlattr>.status_code") == 409);
   assert(response.strings.at("root.<xmlattr>.status_message") == "Virtual display client limit reached");
  }
+ catalog_error = "Catalog inspection failed";
+ launch = {}; resume = {};
+ launch_call(false,launch); resume_call(false,false,resume);
+ for (const auto &response : {launch,resume}) {
+  assert(response.numbers.at("root.<xmlattr>.status_code") == 503);
+  assert(response.strings.at("root.<xmlattr>.status_message") == catalog_error);
+ }
+
 }
 '''
 
