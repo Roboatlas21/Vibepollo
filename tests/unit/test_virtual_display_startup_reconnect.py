@@ -901,7 +901,7 @@ void prepare_virtual_display_for_session(
   VDISPLAY::policy::retained_resume_recovery_rearm_t *,
   const std::function<void()> &disarm_startup_restore,
   const std::function<bool()> &display_startup_cancelled, Time display_startup_deadline, bool, bool,
-  bool = false, bool = true, int = 0, std::function<void()> * = nullptr) {
+  bool = false, bool = true, int = 0, std::function<void()> * = nullptr, bool = true) {
   require(reset_calls == 1 || shutting_down || fake_now >= display_startup_deadline,
           "ordinary display preparation bypassed unconditional production preflight");
   entry_deadline = display_startup_deadline;

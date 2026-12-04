@@ -117,7 +117,8 @@ namespace VDISPLAY_SUDOVDA {
     bool allow_pending_enumeration = false,
     bool replace_existing = true,
     bool preserve_peer_displays = false,
-    std::stop_token stop_token = {}
+    std::stop_token stop_token = {},
+    bool allow_driver_reinstall = true
   );
   bool removeVirtualDisplay(const GUID &guid);
   static bool remove_virtual_display_impl(
@@ -172,7 +173,11 @@ namespace VDISPLAY_SUDOVDA {
     std::stop_token stop_token,
     bool allow_reinstall = true,
     bool allow_driver_recovery = true);
-  static bool start_ping_thread_impl(std::function<void()> fail_cb, std::stop_token stop_token);
+  static bool start_ping_thread_impl(
+    std::function<void()> fail_cb,
+    std::stop_token stop_token,
+    std::stop_token watchdog_stop
+  );
   static std::optional<VirtualDisplayCreationResult> create_virtual_display_with_stop(
     const char *s_client_uid,
     const char *s_client_name,
@@ -189,7 +194,8 @@ namespace VDISPLAY_SUDOVDA {
     bool replace_existing,
     bool preserve_peer_displays,
     bool allow_reinstall,
-    std::stop_token stop_token
+    std::stop_token stop_token,
+    bool start_launch_watchdog = false
   );
 
   namespace {
@@ -2745,7 +2751,7 @@ namespace VDISPLAY_SUDOVDA {
       // The old ping thread is still feeding a stale duplicated handle;
       // startPingThread stops it and duplicates the freshly opened handle.
       if (auto watchdog_fail_cb = copy_watchdog_fail_cb(); watchdog_fail_cb) {
-        if (!start_ping_thread_impl(std::move(watchdog_fail_cb), stop_token)) {
+        if (!start_ping_thread_impl(std::move(watchdog_fail_cb), stop_token, stop_token)) {
           BOOST_LOG(warning) << "Virtual display recovery: failed to restart watchdog ping thread for "
                              << state.describe_target();
         }
@@ -3333,8 +3339,11 @@ namespace VDISPLAY_SUDOVDA {
     std::stop_token stop_token,
     bool allow_reinstall,
     bool allow_driver_recovery) {
-    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
-    if (!borrowed_output_mutation) return DRIVER_STATUS::FAILED;
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(
+      display_helper::borrow::helper_process().load(std::memory_order_acquire),
+      [&] { return stop_token.stop_requested(); }
+    );
+    if (!borrowed_output_mutation || stop_token.stop_requested()) return DRIVER_STATUS::FAILED;
     proc::setVDisplayDriverStatus(DRIVER_STATUS::UNKNOWN, VDISPLAY::DRIVER_SELECTION::UNKNOWN);
     const auto status = open_vdisplay_device_impl(stop_token, allow_reinstall, allow_driver_recovery);
     proc::setVDisplayDriverStatus(status, VDISPLAY::DRIVER_SELECTION::SUDOVDA);
@@ -3479,8 +3488,11 @@ namespace VDISPLAY_SUDOVDA {
     return ensure_driver_is_ready_impl(RestartCooldownBehavior::skip);
   }
 
-  static bool start_ping_thread_impl(std::function<void()> failCb, std::stop_token stop_token) {
-    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+  static bool start_ping_thread_impl(std::function<void()> failCb, std::stop_token stop_token, std::stop_token watchdog_stop) {
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(
+      display_helper::borrow::helper_process().load(std::memory_order_acquire),
+      [&] { return stop_token.stop_requested(); }
+    );
     if (!borrowed_output_mutation) return false;
     std::lock_guard<std::recursive_mutex> operation_lock(g_virtual_display_operation_mutex);
     if (stop_token.stop_requested()) {
@@ -3545,7 +3557,7 @@ namespace VDISPLAY_SUDOVDA {
     const auto interval_ms = std::max<long long>(static_cast<long long>(watchdogOut.Timeout) * 1000ll / 3ll, 100ll);
     const auto sleep_duration = std::chrono::milliseconds(interval_ms);
 
-    std::thread ping_thread([sleep_duration, failure_cb = std::move(failure_cb), ping_handle, stop_token] {
+    std::thread ping_thread([sleep_duration, failure_cb = std::move(failure_cb), ping_handle, stop_token = watchdog_stop] {
       auto close_ping_handle = [ping_handle]() {
         if (ping_handle != INVALID_HANDLE_VALUE) {
           CloseHandle(ping_handle);
@@ -3618,7 +3630,7 @@ namespace VDISPLAY_SUDOVDA {
   }
 
   bool startPingThread(std::function<void()> failCb) {
-    return start_ping_thread_impl(std::move(failCb), {});
+    return start_ping_thread_impl(std::move(failCb), {}, {});
   }
 
   void setWatchdogFeedingEnabled(bool enable) {
@@ -4439,24 +4451,50 @@ namespace VDISPLAY_SUDOVDA {
     bool replace_existing,
     bool preserve_peer_displays,
     bool allow_reinstall,
-    std::stop_token stop_token
+    std::stop_token stop_token,
+    bool start_launch_watchdog
   ) {
-    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(
+      display_helper::borrow::helper_process().load(std::memory_order_acquire),
+      [&] { return stop_token.stop_requested(); }
+    );
     if (!borrowed_output_mutation) return std::nullopt;
-    std::lock_guard<std::recursive_mutex> operation_lock(g_virtual_display_operation_mutex);
+    std::unique_lock operation_lock(g_virtual_display_operation_mutex, std::defer_lock);
+    while (!operation_lock.try_lock()) {
+      if (wait_for_monitor_stop(stop_token, std::chrono::milliseconds(25))) return std::nullopt;
+    }
     if (stop_token.stop_requested()) {
       return std::nullopt;
     }
     (void) hdr_requested;
     constexpr int kMaxInitializationAttempts = 3;
     const auto requested_uuid = guid_to_uuid(guid);
+    auto open_driver = [&] {
+      if (open_vdisplay_device_with_status(stop_token, allow_reinstall) != DRIVER_STATUS::OK) {
+        return false;
+      }
+      // The launch deadline bounds setup. The watchdog is owned by the driver
+      // lifecycle after the new handle has been opened.
+      return !start_launch_watchdog ||
+             start_ping_thread_impl(proc::onVDisplayWatchdogFailed, stop_token, {});
+    };
+    if (start_launch_watchdog && SUDOVDA_DRIVER_HANDLE != INVALID_HANDLE_VALUE) {
+      bool watchdog_started;
+      {
+        std::lock_guard lock(g_watchdog_thread_mutex);
+        watchdog_started = g_watchdog_thread.joinable();
+      }
+      if (!watchdog_started && !start_ping_thread_impl(proc::onVDisplayWatchdogFailed, stop_token, {})) {
+        return std::nullopt;
+      }
+    }
 
     for (int attempt = 1; attempt <= kMaxInitializationAttempts; ++attempt) {
       if (stop_token.stop_requested()) {
         return std::nullopt;
       }
       if (SUDOVDA_DRIVER_HANDLE == INVALID_HANDLE_VALUE) {
-        if (open_vdisplay_device_with_status(stop_token, allow_reinstall) != DRIVER_STATUS::OK) {
+        if (!open_driver()) {
           BOOST_LOG(warning) << "Unable to open SudoVDA driver handle for virtual display creation.";
           return std::nullopt;
         }
@@ -4502,7 +4540,7 @@ namespace VDISPLAY_SUDOVDA {
           return std::nullopt;
         }
 
-        if (open_vdisplay_device_with_status(stop_token, allow_reinstall) != DRIVER_STATUS::OK) {
+        if (!open_driver()) {
           BOOST_LOG(warning) << "Failed to re-open SudoVDA driver after recovery.";
           return std::nullopt;
         }
@@ -4613,7 +4651,7 @@ namespace VDISPLAY_SUDOVDA {
         return std::nullopt;
       }
 
-      if (open_vdisplay_device_with_status(stop_token, allow_reinstall) != DRIVER_STATUS::OK) {
+      if (!open_driver()) {
         BOOST_LOG(warning) << "Failed to re-open SudoVDA driver after recovery.";
         return std::nullopt;
       }
@@ -4641,9 +4679,13 @@ namespace VDISPLAY_SUDOVDA {
     bool allow_pending_enumeration,
     bool replace_existing,
     bool preserve_peer_displays,
-    std::stop_token stop_token
+    std::stop_token stop_token,
+    bool allow_driver_reinstall
   ) {
-    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(
+      display_helper::borrow::helper_process().load(std::memory_order_acquire),
+      [&] { return stop_token.stop_requested(); }
+    );
     if (!borrowed_output_mutation) return {};
     if (!release_retained_ensure_display_for_stream(s_client_uid, stop_token)) {
       return std::nullopt;
@@ -4663,8 +4705,9 @@ namespace VDISPLAY_SUDOVDA {
       allow_pending_enumeration,
       replace_existing,
       preserve_peer_displays,
-      !stop_token.stop_possible(),
-      stop_token
+      allow_driver_reinstall,
+      stop_token,
+      stop_token.stop_possible()
     );
   }
 

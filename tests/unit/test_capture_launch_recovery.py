@@ -128,9 +128,12 @@ int main() {
   acquired.wait();
   std::stop_source contested;
   auto capture = std::async(std::launch::async, [&] { return video::probe_capture(exact, contested.get_token()); });
+  const auto while_contended = capture.wait_for(std::chrono::milliseconds(50));
+  contested.request_stop();
   const auto promptly = capture.wait_for(std::chrono::seconds(1));
   release_lock.set_value();
   competing_probe.join();
+  assert(while_contended == std::future_status::timeout);
   assert(promptly == std::future_status::ready && capture.get() == source_not_ready);
   const auto enumerations = video::enumerations;
   platf::capture_opens = false;
@@ -206,6 +209,66 @@ int main() {
 }
 '''
 
+interruptible_encoder = common + r'''
+#include <shared_mutex>
+#include "src/amf/amf_lifecycle.h"
+namespace config {
+std::shared_mutex mutex;
+auto acquire_apply_read_gate() { return std::shared_lock{mutex}; }
+}
+namespace util {
+template<class F> struct guard {
+ F action;
+ bool active = true;
+ ~guard() { if (active) action(); }
+ void disable() { active = false; }
+};
+template<class F> auto fail_guard(F action) { return guard<F>{action}; }
+}
+namespace platf {
+struct display_t { int width = 1920, height = 1080; };
+struct encode_device_t {};
+}
+using initialization_cancel_t = std::function<bool()>;
+using video::config_t;
+struct encoder_t { using codec_flags_t = int; };
+thread_local const int *capture_probe_hevc_mode = nullptr;
+int hevc_mode_for_capture() { return capture_probe_hevc_mode ? *capture_probe_hevc_mode : 7; }
+std::promise<void> entered, release_vendor, destroyed;
+auto released = release_vendor.get_future();
+struct encode_session_t { ~encode_session_t() { destroyed.set_value(); } };
+std::unique_ptr<platf::encode_device_t> make_encode_device(platf::display_t &, const encoder_t &, const video::config_t &) {
+ assert(capture_probe_hevc_mode && *capture_probe_hevc_mode == 7);
+ return std::make_unique<platf::encode_device_t>();
+}
+auto make_encode_session(platf::display_t *, const encoder_t &, const video::config_t &, int, int,
+ std::unique_ptr<platf::encode_device_t>, std::chrono::steady_clock::time_point, initialization_cancel_t,
+ void *, void *, void *, int) {
+ entered.set_value();
+ released.wait();
+ return std::make_unique<encode_session_t>();
+}
+''' + function(video_source, '  static std::unique_ptr<encode_session_t> make_interruptible_probe_session(') + r'''
+int main() {
+ using namespace std::chrono_literals;
+ auto started = entered.get_future();
+ auto reaped = destroyed.get_future();
+ std::stop_source stop;
+ auto display = std::make_shared<platf::display_t>();
+ encoder_t encoder;
+ auto probe = std::async(std::launch::async, [&] {
+  return make_interruptible_probe_session(display, encoder, {}, std::chrono::steady_clock::now() + 3s,
+    [&] { return stop.stop_requested(); }, 0);
+ });
+ assert(started.wait_for(2s) == std::future_status::ready);
+ stop.request_stop();
+ assert(probe.wait_for(1s) == std::future_status::ready && !probe.get());
+ assert(reaped.wait_for(0s) == std::future_status::timeout);
+ release_vendor.set_value();
+ assert(reaped.wait_for(1s) == std::future_status::ready);
+}
+'''
+
 duplication = common + r'''
 #include <cstdint>
 #include "src/platform/windows/capture_initialization.h"
@@ -260,7 +323,7 @@ int main() {
 
 recovery_helpers = http_source[
     http_source.index('    using capture_clock ='):
-    http_source.index('    rtsp_capture_startup_t begin_rtsp_capture_startup(')
+    http_source.index('    void prepare_virtual_display_for_session(')
 ].replace('using capture_clock = std::chrono::steady_clock;', 'using capture_clock = TestClock;')
 
 recovery = common + r'''
@@ -274,7 +337,15 @@ struct TestClock {
  static inline time_point current = std::chrono::steady_clock::now();
  static time_point now() { return current; }
 };
-namespace boost { bool iequals(const std::string &a, const std::string &b) { return a == b; } }
+namespace boost {
+bool iequals(const std::string &a, const std::string &b) { return a == b; }
+namespace algorithm {
+std::string trim_copy(const std::string &value) {
+ const auto first = value.find_first_not_of(' ');
+ return first == std::string::npos ? "" : value.substr(first, value.find_last_not_of(' ') - first + 1);
+}
+}
+}
 struct GUID { unsigned char bytes[16]; };
 namespace VDISPLAY {
 int cancellations = 0;
@@ -317,6 +388,8 @@ struct launch_session_t {
  bool requested_resolution_only = false;
  std::optional<std::string> physical_fallback_output;
  std::optional<int> virtual_display_ready_since, virtual_display_hdr_enabled;
+ struct app_metadata_t { bool virtual_screen; };
+ std::optional<app_metadata_t> app_metadata;
 };
 bool hdr_capture_required(const launch_session_t &, const config::video_t &) { return false; }
 }
@@ -418,7 +491,7 @@ void prepare_virtual_display_for_session(
  std::optional<unsigned> &, void *, const std::function<void()> &disarm,
  const std::function<bool()> &cancelled, std::chrono::steady_clock::time_point deadline,
  bool preserve, bool, bool skip_snapshot, bool reserve_normal_identity,
- std::stop_token, std::function<void()> *pending_monitor) {
+ std::stop_token, std::function<void()> *pending_monitor, bool) {
  assert(skip_snapshot);
  assert(idle && changes && !input_only && !preserve && !cancelled());
  assert(!s->output_name_override && !config::output && !output);
@@ -437,6 +510,12 @@ void prepare_virtual_display_for_session(
  }
 }
 void apply_rtsp_framegen_refresh_policy(rtsp_stream::launch_session_t &, bool, bool) {}
+namespace proc::display_policy {
+std::optional<bool> virtual_display_override(const rtsp_stream::launch_session_t &session) {
+ return session.client_virtual_display_override;
+}
+}
+framegen::stream_start_policy_t make_rtsp_framegen_policy(const rtsp_stream::launch_session_t &, bool) { return {}; }
 ''' + recovery_helpers + function(http_source, '    bool recover_failed_capture_for_session(') + r'''
 namespace util {
 template<class F> struct guard_t { F callback; ~guard_t() { callback(); } };
@@ -548,6 +627,17 @@ int main() {
 
  // Run the same launch/resume recovery code with an absolute startup clock.
  cache_ok = true;
+ rtsp_stream::launch_session_t explicit_virtual;
+ explicit_virtual.client_virtual_display_override = false;
+ explicit_virtual.output_name_override = " virtual-selection ";
+ physical_active = physical_capture_ready = true;
+ config::output = "physical-id";
+ auto explicit_startup = begin_rtsp_capture_startup(explicit_virtual, true);
+ assert(explicit_startup.physical_output == "physical-id" && explicit_startup.deadline() == TestClock::now() + 5s);
+ explicit_virtual.requested_resolution_only = true;
+ auto private_startup = begin_rtsp_capture_startup(explicit_virtual, true);
+ assert(!private_startup.physical_output && private_startup.deadline() == TestClock::now() + 8s);
+
  auto run_rtsp = [&](rtsp_capture_startup_t &startup, std::vector<video::capture_probe_result_e> results,
                      std::string virtual_id = {}) {
   calls.clear(); video::results = std::move(results);
@@ -818,7 +908,7 @@ assert (root / 'src/main.cpp').read_text().count('VDISPLAY::ensure_display(requi
 
 with tempfile.TemporaryDirectory(prefix='capture-launch-recovery-') as directory:
     directory = Path(directory)
-    for name, program in [('classification', classification), ('shared-physical-capture', shared_physical_capture), ('pending-virtual-apply', pending_virtual_apply), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
+    for name, program in [('classification', classification), ('shared-physical-capture', shared_physical_capture), ('pending-virtual-apply', pending_virtual_apply), ('interruptible-encoder', interruptible_encoder), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
         source = directory / f'{name}.cpp'
         binary = directory / name
         source.write_text(program)

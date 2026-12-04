@@ -2886,7 +2886,7 @@ namespace video {
   }
 #endif
 
-  static std::optional<int> probe_encoders_impl(safe::signal_t *shutdown);
+  static std::optional<int> probe_encoders_impl(safe::signal_t *shutdown, bool wait_for_probe = false);
 
   advertised_encoder_capabilities_t advertised_encoder_capabilities(
     const bool probe_before_negative,
@@ -7241,6 +7241,64 @@ namespace video {
     VUI_PARAMS = 0x01,  ///< VUI parameters
   };
 
+#ifdef _WIN32
+  static std::unique_ptr<encode_session_t> make_interruptible_probe_session(
+    const std::shared_ptr<platf::display_t> &display,
+    const encoder_t &encoder,
+    const config_t &capture_config,
+    std::chrono::steady_clock::time_point deadline,
+    const initialization_cancel_t &cancelled,
+    encoder_t::codec_flags_t probe_flags
+  ) {
+    // A vendor call may outlive its deadline. Keep its display and device
+    // alive on the worker, and allow only one such probe to be outstanding.
+    static std::atomic_flag initialization_active;
+    if (cancelled() || initialization_active.test_and_set(std::memory_order_acquire)) {
+      return {};
+    }
+    auto release_on_error = util::fail_guard([] { initialization_active.clear(std::memory_order_release); });
+    auto handoff = std::make_shared<amf::lifecycle::worker_handoff_t<std::unique_ptr<encode_session_t>>>();
+    std::stop_source abandon;
+    std::thread worker;
+    try {
+      worker = std::thread([display, &encoder, capture_config, probe_flags, handoff,
+                            hevc_mode = hevc_mode_for_capture(), stop = abandon.get_token()] {
+        auto release = util::fail_guard([] { initialization_active.clear(std::memory_order_release); });
+        capture_probe_hevc_mode = &hevc_mode;
+        std::unique_ptr<encode_session_t> session;
+        try {
+          // Encoder options reference the active config. Protect those reads
+          // even if the waiting RTSP request has already returned.
+          auto gate = config::acquire_apply_read_gate();
+          if (!stop.stop_requested()) {
+            if (auto device = make_encode_device(*display, encoder, capture_config); device && !stop.stop_requested()) {
+              session = make_encode_session(
+                display.get(), encoder, capture_config, display->width, display->height,
+                std::move(device), std::chrono::steady_clock::time_point::max(), {},
+                nullptr, nullptr, nullptr, probe_flags
+              );
+            }
+          }
+        } catch (...) {
+          BOOST_LOG(warning) << "Video probe encoder initialization failed.";
+        }
+        handoff->publish(std::move(session));
+      });
+    } catch (const std::system_error &) {
+      return {};
+    }
+    release_on_error.disable();
+    auto result = handoff->accept_until(deadline, cancelled);
+    if (!result) {
+      abandon.request_stop();
+      worker.detach();
+      return {};
+    }
+    worker.join();
+    return std::move(*result);
+  }
+#endif
+
   int validate_config(
     std::shared_ptr<platf::display_t> disp,
     const encoder_t &encoder,
@@ -7297,18 +7355,25 @@ namespace video {
         } else
 #endif
         {
-          auto encode_device = make_encode_device(*disp, encoder, config);
-          if (encode_device && !cancelled()) {
-            amf::lifecycle::initialization_failure_e failure = amf::lifecycle::initialization_failure_e::device_or_capture;
-            session = make_encode_session(
-              disp.get(), encoder, config, disp->width, disp->height,
-              std::move(encode_device), probe_deadline, cancelled, nullptr, nullptr, &failure, probe_flags);
 #ifdef _WIN32
-            if (&encoder == &amdvce_experimental && config.videoFormat == 0) {
-              amf_retry = !session && (failure == amf::lifecycle::initialization_failure_e::encoder_create ||
-                                       failure == amf::lifecycle::initialization_failure_e::encoder_init);
-            }
+          if (shutdown && !amf_probe) {
+            session = make_interruptible_probe_session(disp, encoder, config, probe_deadline, cancelled, probe_flags);
+          } else
 #endif
+          {
+            auto encode_device = make_encode_device(*disp, encoder, config);
+            if (encode_device && !cancelled()) {
+              amf::lifecycle::initialization_failure_e failure = amf::lifecycle::initialization_failure_e::device_or_capture;
+              session = make_encode_session(
+                disp.get(), encoder, config, disp->width, disp->height,
+                std::move(encode_device), probe_deadline, cancelled, nullptr, nullptr, &failure, probe_flags);
+#ifdef _WIN32
+              if (&encoder == &amdvce_experimental && config.videoFormat == 0) {
+                amf_retry = !session && (failure == amf::lifecycle::initialization_failure_e::encoder_create ||
+                                         failure == amf::lifecycle::initialization_failure_e::encoder_init);
+              }
+#endif
+            }
           }
         }
         if (!session) {
@@ -7439,8 +7504,8 @@ namespace video {
     const auto cancelled = [&] { return backend_probe && backend_probe->stop_requested(); };
     std::unique_lock lock(encoder_probe_mutex, std::defer_lock);
     if (backend_probe && backend_probe->stop_possible()) {
-      if (cancelled() || !lock.try_lock()) {
-        return capture_probe_result_e::source_not_ready;
+      while (!cancelled() && !lock.try_lock()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
       }
     } else {
       lock.lock();
@@ -7858,10 +7923,17 @@ namespace video {
     return 1;
   }
 
-  static std::optional<int> probe_encoders_impl(safe::signal_t *shutdown) {
+  static std::optional<int> probe_encoders_impl(safe::signal_t *shutdown, bool wait_for_probe) {
     const auto cancelled = [shutdown]() { return shutdown && shutdown->peek(); };
     std::unique_lock lock(encoder_probe_mutex, std::defer_lock);
-    if (shutdown) {
+    if (wait_for_probe) {
+      while (!cancelled() && !lock.try_lock()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      if (cancelled()) {
+        return std::nullopt;
+      }
+    } else if (shutdown) {
       // A discovery request can still answer from the cache while another
       // probe owns the encoder. Never queue behind a driver during shutdown.
       if (cancelled() || !lock.try_lock() || cancelled()) {
@@ -8338,7 +8410,7 @@ namespace video {
     }
     safe::signal_t cancelled;
     const std::stop_callback stop {stop_token, [&] { cancelled.raise(true); }};
-    return probe_encoders_impl(&cancelled).value_or(-1);
+    return probe_encoders_impl(&cancelled, true).value_or(-1);
   }
 #endif
 

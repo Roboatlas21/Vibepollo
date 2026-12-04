@@ -5840,8 +5840,11 @@ namespace VDISPLAY_SUNSHINE {
     std::stop_token stop_token,
     OpenRecoveryBehavior recovery_behavior
   ) {
-    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
-    if (!borrowed_output_mutation) return DRIVER_STATUS::FAILED;
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(
+      display_helper::borrow::helper_process().load(std::memory_order_acquire),
+      [&] { return stop_token.stop_requested(); }
+    );
+    if (!borrowed_output_mutation || stop_token.stop_requested()) return DRIVER_STATUS::FAILED;
     proc::setVDisplayDriverStatus(VDISPLAY::DRIVER_STATUS::UNKNOWN, VDISPLAY::DRIVER_SELECTION::UNKNOWN);
     const auto status = open_vdisplay_device_impl(stop_token, recovery_behavior);
     proc::setVDisplayDriverStatus(status, VDISPLAY::DRIVER_SELECTION::VIBESHINE);
@@ -7845,9 +7848,15 @@ namespace VDISPLAY_SUNSHINE {
     bool requested_resolution_only,
     std::stop_token stop_token
   ) {
-    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(
+      display_helper::borrow::helper_process().load(std::memory_order_acquire),
+      [&] { return stop_token.stop_requested(); }
+    );
     if (!borrowed_output_mutation) return std::nullopt;
-    std::lock_guard<std::recursive_mutex> operation_lock(g_virtual_display_operation_mutex);
+    std::unique_lock operation_lock(g_virtual_display_operation_mutex, std::defer_lock);
+    while (!operation_lock.try_lock()) {
+      if (wait_for_monitor_stop(stop_token, std::chrono::milliseconds(25))) return std::nullopt;
+    }
     if (stop_token.stop_requested()) {
       return std::nullopt;
     }
@@ -8181,8 +8190,11 @@ namespace VDISPLAY_SUNSHINE {
     bool requested_resolution_only,
     std::stop_token stop_token
   ) {
-    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
-    if (!borrowed_output_mutation) return {};
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(
+      display_helper::borrow::helper_process().load(std::memory_order_acquire),
+      [&] { return stop_token.stop_requested(); }
+    );
+    if (!borrowed_output_mutation || stop_token.stop_requested()) return {};
     if (requested_resolution_only && !supportsRequestedResolutionCatalog()) return std::nullopt;
     if (!release_retained_ensure_display_for_stream(guid, s_client_uid, stop_token)) {
       return std::nullopt;

@@ -1702,7 +1702,10 @@ namespace nvhttp {
         return startup;
       }
       const auto virtual_mode = session.virtual_display_mode_override.value_or(config::video.virtual_display_mode);
+      const bool explicit_virtual_output = session.output_name_override &&
+                                           VDISPLAY::is_virtual_display_selection(boost::algorithm::trim_copy(*session.output_name_override));
       if (virtual_mode == config::video_t::virtual_display_mode_e::disabled &&
+          !explicit_virtual_output &&
           !proc::display_policy::virtual_display_override(session).value_or(false) &&
           !(session.app_metadata && session.app_metadata->virtual_screen) &&
           !VDISPLAY::is_virtual_display_selection(config::video.output_name) &&
@@ -1736,7 +1739,8 @@ namespace nvhttp {
       const bool capture_display_recovery = false,
       const bool reserve_normal_identity = true,
       std::stop_token stop_token = std::stop_token(),
-      std::function<void()> *pending_recovery_monitor = nullptr
+      std::function<void()> *pending_recovery_monitor = nullptr,
+      const bool allow_driver_reinstall = true
     ) {
       request_audio_hold.capture_if_empty_and_attach(launch_session->audio_context_guard);
 
@@ -2253,7 +2257,8 @@ namespace nvhttp {
             !shared_mode,
             preserve_owned_peers || !remote_display_topology::instance().protected_remote_monitor_client_ids().empty(),
             launch_session->requested_resolution_only,
-            stop_token
+            stop_token,
+            allow_driver_reinstall
           );
           if (display_info) {
             launch_session->virtual_display = true;
@@ -2464,7 +2469,7 @@ namespace nvhttp {
         if (!protected_peers && startup->physical_output &&
             !display_device::active_display_name_for_device_id(*startup->physical_output)) {
           // The attempted exclusive layout may have deactivated the desktop.
-          abandon_virtual_target();
+          display_helper_integration::clear_pending_virtual_apply(session->id);
           fallback_changed_topology = true;
           revert_display_configuration = true;
           display_helper_integration::DisplayTopologyDefinition physical_topology;
@@ -2594,7 +2599,8 @@ namespace nvhttp {
           true,
           reserve_normal_identity,
           recovery_stop.token(),
-          startup ? &startup->pending_recovery_monitor : nullptr
+          startup ? &startup->pending_recovery_monitor : nullptr,
+          !can_fall_back || !startup->physical_output
         );
         if (cancelled() || session->virtual_display_device_id.empty() || session->virtual_display_failed || !session->virtual_display || session->normal_vdd_capacity_rejected || !session->virtual_display_catalog_error.empty()) {
           return false;
@@ -6148,8 +6154,7 @@ namespace nvhttp {
 #ifdef _WIN32
       auto capture_startup = begin_rtsp_capture_startup(*launch_session, no_active_sessions);
       const auto display_startup_deadline = capture_startup.deadline();
-      capture_deadline_stop_t display_creation_stop(capture_startup.physical_output ?
-        display_startup_deadline : capture_clock::time_point::max());
+      capture_deadline_stop_t display_creation_stop(display_startup_deadline);
       const auto display_startup_cancelled = [display_startup_deadline] {
         const auto shutdown_event = mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr;
         return (shutdown_event && shutdown_event->peek()) ||
@@ -6243,7 +6248,8 @@ namespace nvhttp {
         false,
         true,
         display_creation_stop.token(),
-        &capture_startup.pending_recovery_monitor
+        &capture_startup.pending_recovery_monitor,
+        !capture_startup.physical_output
       );
       if (requested_app && !launch_session->normal_vdd_capacity_rejected && launch_session->virtual_display_catalog_error.empty()) {
         // The stream can still start on the existing display, so never refuse
@@ -7006,8 +7012,7 @@ namespace nvhttp {
 #ifdef _WIN32
     auto capture_startup = begin_rtsp_capture_startup(*launch_session, no_active_sessions && !joining_existing_game_output);
     const auto display_startup_deadline = capture_startup.deadline();
-    capture_deadline_stop_t display_creation_stop(capture_startup.physical_output ?
-      display_startup_deadline : capture_clock::time_point::max());
+    capture_deadline_stop_t display_creation_stop(display_startup_deadline);
     const auto display_startup_cancelled = [display_startup_deadline] {
       const auto shutdown_event = mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr;
       return (shutdown_event && shutdown_event->peek()) ||
@@ -7109,7 +7114,8 @@ namespace nvhttp {
         false,
         true,
         display_creation_stop.token(),
-        &capture_startup.pending_recovery_monitor
+        &capture_startup.pending_recovery_monitor,
+        !capture_startup.physical_output
       );
     }
     if (!joining_existing_game_output && !launch_session->normal_vdd_capacity_rejected && launch_session->virtual_display_catalog_error.empty()) {
