@@ -249,7 +249,7 @@ namespace VDISPLAY_SUNSHINE {
   int adapter_recoveries = 0;
   bool shared_catalog_allowed = true;
   int device_count = 1;
-  bool lease_owned = false;
+  std::atomic_bool lease_owned {false};
 
   namespace VDISPLAY::catalog_policy {
     enum class inspection { unknown, absent, matches, replace_owned };
@@ -330,7 +330,7 @@ namespace VDISPLAY_SUNSHINE {
 ''' + production_dispatch_watchdog + r'''
 
   struct Lease { std::uint64_t lease_id = 1; };
-  struct LeaseTracker { std::vector<Lease> all() const { return lease_owned ? std::vector<Lease>{{}} : std::vector<Lease>{}; } };
+  struct LeaseTracker { std::vector<Lease> all() const { return lease_owned.load() ? std::vector<Lease>{{}} : std::vector<Lease>{}; } };
   LeaseTracker &driver_lease_tracker() { static LeaseTracker tracker; return tracker; }
 
   std::stop_source *cancel_during_reopen = nullptr;

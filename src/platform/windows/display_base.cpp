@@ -815,6 +815,8 @@ namespace platf::dxgi {
     const std::optional<LUID> &required_adapter_luid,
     const bool preserve_capture_for_input_geometry
   ) {
+    const auto &probe_stop = config.capture_probe_stop;
+    if (probe_stop.stop_requested()) return -1;
     static std::once_flag windows_cpp_once_flag;
 
     std::call_once(windows_cpp_once_flag, []() {
@@ -919,7 +921,6 @@ namespace platf::dxgi {
     bool matched_attached_output = false;
     bool enumeration_failed = false;
     adapter_t::pointer adapter_p;
-    const auto &probe_stop = config.capture_probe_stop;
     for (int tries = 0; tries < 2; ++tries) {
       if (probe_stop.stop_requested()) return -1;
       for (int x = 0;; ++x) {

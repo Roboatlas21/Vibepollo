@@ -41,6 +41,7 @@ code = r'''
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <cwchar>
 #include <functional>
 #include <future>
@@ -115,7 +116,14 @@ class NativePipe:public INamedPipe {
   }
   else{
    ++state->connections;
-   if(state->immediate_connect_failure){state->attempts.push_back(TestClock::now());return;}
+   if(state->immediate_connect_failure){
+    if(state->attempts.size()==8){
+     std::cerr<<"FAIL: immediate connection errors did not back off before retrying\n";
+     std::exit(EXIT_FAILURE);
+    }
+    state->attempts.push_back(TestClock::now());
+    return;
+   }
    state->operation(0,timeout);connected=state->connections>=state->connect_after;
   }
  }
