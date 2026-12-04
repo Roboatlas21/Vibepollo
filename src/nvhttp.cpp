@@ -2557,7 +2557,6 @@ namespace nvhttp {
       const bool may_fall_back = physical_fallback && physical_fallback->sampled && !protected_peers;
       const bool can_fall_back = may_fall_back && !physical_fallback->candidates.empty();
       bool physical_probe_allowed = true;
-      bool physical_probe_timed_out = false;
       // Layout APPLY and capture verification share this allowance. The full
       // helper timeout would consume the remaining launch and recovery window.
       constexpr auto physical_timeout = std::chrono::seconds(2);
@@ -2594,7 +2593,6 @@ namespace nvhttp {
         auto account_for_physical_probe = util::fail_guard([&] {
           const auto finished = capture_clock::now();
           physical_budget -= std::min(physical_budget, finished - started);
-          physical_probe_timed_out |= finished >= deadline;
         });
         if (cancelled()) return false;
         const bool restore_pending = display_helper_integration::restore_in_progress(cancelled, deadline);
@@ -2702,9 +2700,7 @@ namespace nvhttp {
             std::min(remaining / 2, std::chrono::duration_cast<capture_clock::duration>(std::chrono::milliseconds(500)));
           const auto probe_deadline = deadline - reserve;
           const auto probe_expired = [&] {
-            const bool expired = capture_clock::now() >= probe_deadline;
-            physical_probe_timed_out |= expired;
-            return expired || capture_shutdown_requested();
+            return capture_clock::now() >= probe_deadline || capture_shutdown_requested();
           };
           if (!layout_restored) {
             request.configuration->m_device_id = candidate;
@@ -2888,11 +2884,9 @@ namespace nvhttp {
           reserve_normal_identity,
           physical_fallback
         );
-        // An unverified or timed-out monitor can become usable during recovery
-        // even when creation fails. All probes still share one physical budget.
-        if (!has_verified_physical || physical_probe_timed_out || (session->virtual_display && !session->virtual_display_failed)) {
-          physical_probe_allowed = true;
-        }
+        // A monitor can become usable during recovery even when creation fails.
+        // Any retry still shares the original physical probe budget.
+        physical_probe_allowed = physical_budget > capture_clock::duration::zero();
         if (cancelled() || session->virtual_display_failed || !session->virtual_display || session->normal_vdd_capacity_rejected ||
             !session->virtual_display_catalog_error.empty() || !resolve_session_virtual_device(deadline)) {
           return false;

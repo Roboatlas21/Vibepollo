@@ -656,6 +656,7 @@ bool attach_unknown_after_sample = false, display_apply_may_mutate = false;
 bool lose_topology_after_sample = false, first_sample_stalls = false;
 bool recovery_at_capacity = false, recovery_catalog_rejected = false;
 bool lose_physical_after_sample = false;
+bool restore_physical_during_recovery = false;
 bool activate_monitor_after_sample = false;
 bool merge_live_clones_after_sample = false;
 bool split_saved_clones_after_sample = false;
@@ -911,6 +912,7 @@ void prepare_virtual_display_for_session(
  }
  last_recovery_deadline = fallback ? fallback->limit_virtual_deadline(deadline) : deadline;
  capture_clock::time += creation_time;
+ if (restore_physical_during_recovery) physical_active = true;
  s->normal_vdd_identity_token = reserve_normal_identity ? 7 : 0;
  const bool transient_failure = creation_failures_remaining > 0;
  if (transient_failure) --creation_failures_remaining;
@@ -1176,7 +1178,7 @@ int main() {
  recovery_catalog_rejected = false;
  creation_ok = false;
  assert(run_with_desktop({ready}) && last_physical_fallback);
- assert(!run_with_desktop({capture_failed}) && !config::physical_pin);
+ assert(!run_with_desktop({capture_failed, capture_failed}) && !config::physical_pin);
  attach_unknown_after_sample = true;
  display_apply_may_mutate = true;
  assert(!run_with_desktop({}, true) && !config::physical_pin);
@@ -1198,7 +1200,7 @@ int main() {
  physical_apply_may_have_written = false;
  display_helper_integration::desktop = desktop_before_timed_apply;
  topology_applied = false; physical_active = true;
- assert(!run_with_desktop({}) && std::count(calls.begin(), calls.end(), "physical_apply") == 2);
+ assert(!run_with_desktop({}) && std::count(calls.begin(), calls.end(), "physical_apply") == 4);
  topology_applied = true; physical_active = true; encoder_ok = false;
  assert(!run_with_desktop({}) && std::count(calls.begin(), calls.end(), "physical_encoder") > 0);
  encoder_ok = true; restore_starts_after_sample = true;
@@ -1233,10 +1235,10 @@ int main() {
  display_helper_integration::desktop = saved_desktop;
  lose_topology_after_sample = display_apply_may_mutate = false;
  selected_display_active = true;
- assert(!run_with_desktop({capture_failed, capture_failed}) && !last_physical_fallback);
+ assert(!run_with_desktop({capture_failed, capture_failed, capture_failed, capture_failed}) && !last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "create") == 2);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
- assert(!run_with_desktop({capture_failed}, true) && !last_physical_fallback);
+ assert(!run_with_desktop({capture_failed, capture_failed, capture_failed}, true) && !last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
  using namespace std::chrono_literals;
  capture_clock::time = {};
@@ -1470,6 +1472,11 @@ int main() {
  physical_active = true;
  selected_display_active = true;
  creation_ok = false;
+ lose_physical_after_sample = restore_physical_during_recovery = true;
+ assert(run_with_desktop({ready}, true) && last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "create") >= 1);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
+ lose_physical_after_sample = restore_physical_during_recovery = false;
  assert(run_with_desktop({no_frame, ready}) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
  creation_ok = true;
