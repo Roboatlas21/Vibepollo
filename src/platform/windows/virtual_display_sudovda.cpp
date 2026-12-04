@@ -3611,9 +3611,8 @@ namespace VDISPLAY_SUDOVDA {
         if (!PingDriver(ping_handle)) {
           if (fail_count < 4) ++fail_count;
           if (fail_count == 4 && dispatch_watchdog_fail_cb(failure_cb, watchdog_generation)) {
-            close_ping_handle();
+            // Mutation access can be denied, so let the watchdog retry.
             BOOST_LOG(error) << "SudoVDA watchdog ping failed repeatedly; dispatching failure recovery.";
-            return;
           }
         } else {
           fail_count = 0;

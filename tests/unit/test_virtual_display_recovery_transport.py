@@ -163,12 +163,13 @@ namespace sunshine_driver {
   struct device_info { std::wstring device_path; bool openable; };
   std::vector<device_info> enumerate_control_devices(std::uint32_t *error);
   open_result open_first_control_device();
-  struct feed_result { bool ok() const { return true; } int status = 0; unsigned long native_error = 0; };
+  int feed_calls = 0, feed_failures = 0;
+  struct feed_result { bool successful; bool ok() const { return successful; } int status = 0; unsigned long native_error = 0; };
   struct LeaseRequest { std::uint64_t lease_id = 0; std::uint32_t requested_timeout_ms = 0; };
   struct ControlClient {
     WindowsControlTransport &transport;
     explicit ControlClient(WindowsControlTransport &value): transport(value) {}
-    feed_result feed_lease(const LeaseRequest &) { return {}; }
+    feed_result feed_lease(const LeaseRequest &) { return {++feed_calls > feed_failures}; }
   };
 }
 
@@ -303,7 +304,10 @@ namespace VDISPLAY_SUNSHINE {
   }
   std::int64_t steady_ticks_from_time(std::chrono::steady_clock::time_point) { return 1; }
   bool within_grace_period(std::chrono::steady_clock::time_point) { return false; }
-  bool wait_for_watchdog_state_change(std::chrono::milliseconds, std::uint64_t &) { return true; }
+  std::function<bool()> check_watchdog_wait;
+  bool wait_for_watchdog_state_change(std::chrono::milliseconds, std::uint64_t &) {
+    return check_watchdog_wait ? check_watchdog_wait() : true;
+  }
   std::stop_source *cancel_waiting_watchdog = nullptr;
   bool wait_for_monitor_stop(std::stop_token token, std::chrono::steady_clock::duration) {
     if (cancel_waiting_watchdog) cancel_waiting_watchdog->request_stop();
@@ -492,7 +496,7 @@ namespace VDISPLAY_SUNSHINE {
     lock.unlock();
     const bool started = startup.get();
     cancel_waiting_watchdog = nullptr;
-    check(finished_while_locked && !started && device_open_count == 0,
+    check(finished_while_locked && !started && cancellation.stop_requested() && device_open_count == 0,
           "cancelled watchdog startup leaves the contended recovery lock and driver untouched");
   }
 
@@ -557,6 +561,41 @@ namespace VDISPLAY_SUNSHINE {
     check(dispatch_watchdog_fail_cb(fail, generation), "replacement can queue its own failure");
     failure_callbacks.pending({});
     check(failures_handled == 1 && !control_transport_snapshot(), "current-generation failure closes the local transport and invokes its handler");
+  }
+
+  void test_watchdog_keeps_feeding_when_failure_callback_is_denied() {
+    reset_fixture();
+    replace_control_transport(std::make_unique<Transport>(Transport {1, true, true, 0}));
+    failure_callbacks.pending = {};
+    lease_owned = true;
+    sunshine_driver::feed_calls = 0;
+    sunshine_driver::feed_failures = 4;
+    bool mutation_denied = false;
+    int failures_handled = 0;
+    std::promise<void> fed_again;
+    auto resumed = fed_again.get_future();
+    check_watchdog_wait = [&] {
+      if (auto callback = std::exchange(failure_callbacks.pending, {})) {
+        display_helper::borrow::helper_process().store(true);
+        callback({});
+        display_helper::borrow::helper_process().store(false);
+        mutation_denied = !g_watchdog_failure_callback_pending.load();
+      }
+      if (sunshine_driver::feed_calls == 5) {
+        fed_again.set_value();
+        return true;
+      }
+      return g_watchdog_stop_requested.load();
+    };
+    const bool started = start_ping_thread_impl([&] { ++failures_handled; }, {}, OpenRecoveryBehavior::transport_only);
+    const bool fed_after_denial = started && resumed.wait_for(1s) == std::future_status::ready;
+    stop_watchdog_thread();
+    check_watchdog_wait = {};
+    failure_callbacks.pending = {};
+    g_watchdog_failure_callback_pending.store(false);
+    sunshine_driver::feed_failures = 0;
+    check(fed_after_denial && mutation_denied && failures_handled == 0 && control_transport_snapshot(),
+          "watchdog continues feeding after its failure callback is denied");
   }
 
   void test_unhealthy_recovery_reopens_and_recreates_for_stale_provenance() {
@@ -734,6 +773,7 @@ namespace VDISPLAY_SUNSHINE {
     test_cancelled_ping_replacement_keeps_existing_feeder();
     test_cancelled_health_check_keeps_cached_transport();
     test_replacement_watchdog_rejects_superseded_failure();
+    test_watchdog_keeps_feeding_when_failure_callback_is_denied();
     test_unhealthy_recovery_reopens_and_recreates_for_stale_provenance();
     test_same_transport_with_changed_luid_still_recreates();
     test_health_gate_preserves_healthy_transport();

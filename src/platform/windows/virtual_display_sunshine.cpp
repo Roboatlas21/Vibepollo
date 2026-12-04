@@ -6109,8 +6109,8 @@ namespace VDISPLAY_SUNSHINE {
         if (!feed_ok) {
           if (fail_count < 4) ++fail_count;
           if (fail_count == 4 && dispatch_watchdog_fail_cb(failure_cb, generation)) {
+            // Mutation access can be denied, so let the watchdog retry.
             BOOST_LOG(error) << "Sunshine virtual display lease feed failed repeatedly; dispatching failure recovery.";
-            return;
           }
         } else {
           fail_count = 0;
