@@ -130,7 +130,7 @@ namespace VDISPLAY {
   DRIVER_STATUS openVDisplayDevice();
   bool ensure_driver_is_ready();
   bool startPingThread(std::function<void()> failCb);
-  void setWatchdogFeedingEnabled(bool enable);
+  void setWatchdogFeedingEnabled(bool enable, bool reconnect = true);
   bool setRenderAdapterByLuid(
     const LUID &adapter_luid,
     const std::wstring &adapter_name,

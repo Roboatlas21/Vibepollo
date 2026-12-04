@@ -24,6 +24,7 @@ def function(source, signature):
 
 common = r'''
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
@@ -240,21 +241,33 @@ struct nvenc_encode_device_t : encode_device_t { int initialization_settings = -
 }
 using initialization_cancel_t = std::function<bool()>;
 using video::config_t;
-struct encoder_t { using codec_flags_t = int; };
+struct encoder_t {
+ using codec_flags_t = int;
+ mutable std::atomic_flag probe_initialization_active {};
+ bool stalls = true;
+};
 struct avcodec_settings_t {};
 avcodec_settings_t snapshot_avcodec_settings(const encoder_t &, const config_t &) { return {}; }
 thread_local const int *capture_probe_hevc_mode = nullptr;
 int hevc_mode_for_capture() { return capture_probe_hevc_mode ? *capture_probe_hevc_mode : 7; }
 std::promise<void> entered, release_vendor, destroyed;
 auto released = release_vendor.get_future();
-struct encode_session_t { ~encode_session_t() { destroyed.set_value(); } };
+struct encode_session_t {
+ bool tracked = true;
+ ~encode_session_t() { if (tracked) destroyed.set_value(); }
+};
 std::unique_ptr<platf::encode_device_t> make_encode_device(platf::display_t &, const encoder_t &, const video::config_t &) {
  assert(capture_probe_hevc_mode && *capture_probe_hevc_mode == 7);
  return std::make_unique<platf::encode_device_t>();
 }
-auto make_encode_session(platf::display_t *, const encoder_t &, const video::config_t &, int, int,
+auto make_encode_session(platf::display_t *, const encoder_t &encoder, const video::config_t &, int, int,
  std::unique_ptr<platf::encode_device_t>, std::chrono::steady_clock::time_point, initialization_cancel_t,
  void *, void *, void *, int, const avcodec_settings_t *) {
+ if (!encoder.stalls) {
+  auto session = std::make_unique<encode_session_t>();
+  session->tracked = false;
+  return session;
+ }
  entered.set_value();
  released.wait();
  return std::make_unique<encode_session_t>();
@@ -275,6 +288,12 @@ int main() {
  stop.request_stop();
  assert(probe.wait_for(1s) == std::future_status::ready && !probe.get());
  assert(reaped.wait_for(0s) == std::future_status::timeout);
+ encoder_t fallback;
+ fallback.stalls = false;
+ auto independent = make_interruptible_probe_session(
+   display, fallback, {}, std::chrono::steady_clock::now() + 1s, [] { return false; }, 0
+ );
+ assert(independent);
  release_vendor.set_value();
  assert(reaped.wait_for(1s) == std::future_status::ready);
 }
@@ -407,15 +426,18 @@ bool hdr_capture_required(const launch_session_t &, const config::video_t &) { r
 namespace audio { struct display_change_hold_t {}; }
 namespace mail {
 constexpr int shutdown = 0;
-struct event_t { bool peek() { return false; } };
-struct man_t { template<class T> event_t *event(int) { static event_t e; return &e; } };
+struct event_t {
+ std::atomic_bool active = false;
+ bool peek() { return active.load(); }
+};
+struct man_t { event_t shutdown_event; template<class T> event_t *event(int) { return &shutdown_event; } };
 man_t *man = nullptr;
 }
 bool active = false, protected_peer = false;
 bool has_stream_session_activity() { return active; }
 bool selected_display_active = true, recovery_display_active = true, lose_display_during_open = false;
 bool physical_active = false, physical_capture_ready = false;
-bool deactivate_virtual_on_restore = false, encoder_uses_stop_token = false;
+bool deactivate_virtual_on_restore = false, encoder_uses_stop_token = false, encoder_deadline_expired = false;
 std::chrono::milliseconds creation_delay {};
 std::chrono::milliseconds selected_capture_delay {};
 TestClock::time_point last_creation_deadline;
@@ -460,6 +482,7 @@ bool has_successful_encoder_probe() { return cache_ok; }
 int probe_encoders(std::stop_token stop = {}) {
  calls.push_back("encoder");
  encoder_uses_stop_token = stop.stop_possible();
+ encoder_deadline_expired = stop.stop_requested();
  return !encoder_ok;
 }
 }
@@ -545,6 +568,25 @@ bool run(const char *, bool restore) { assert(restore); ++cleanups; return true;
 int main() {
  using enum video::capture_probe_result_e;
  audio::display_change_hold_t audio;
+ std::stop_source expired_display;
+ expired_display.request_stop();
+ rtsp_stream::launch_session_t physical_session;
+ assert(!rtsp_startup_encoder_probe_failed(physical_session, expired_display.get_token()));
+ assert(encoder_uses_stop_token && !encoder_deadline_expired);
+ mail::man_t host;
+ mail::man = &host;
+ {
+  capture_deadline_stop_t startup_stop(TestClock::now() + 5s);
+  const auto token = startup_stop.token();
+  assert(!token.stop_requested());
+  host.shutdown_event.active = true;
+  const auto wait_until = std::chrono::steady_clock::now() + 1s;
+  while (!token.stop_requested() && std::chrono::steady_clock::now() < wait_until) {
+   std::this_thread::sleep_for(5ms);
+  }
+  assert(token.stop_requested());
+ }
+ mail::man = nullptr;
  bool last_preapplied = false;
  unsigned last_identity_token = 0;
  auto run = [&](std::vector<video::capture_probe_result_e> results, bool may_change = true, bool input = false, bool secondary = false, bool use_pin = true, std::optional<std::string> virtual_id = std::nullopt) {

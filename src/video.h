@@ -286,6 +286,9 @@ namespace video {
     }
 
     uint32_t flags;
+#ifdef _WIN32
+    mutable std::atomic_flag probe_initialization_active {};
+#endif
   };
 
   struct encode_session_t {

@@ -506,7 +506,7 @@ namespace VDISPLAY_SUNSHINE {
   DRIVER_STATUS openVDisplayDevice();
   bool ensure_driver_is_ready();
   bool startPingThread(std::function<void()> failCb);
-  void setWatchdogFeedingEnabled(bool enable);
+  void setWatchdogFeedingEnabled(bool enable, bool reconnect);
   bool renderAdapterRequestProvenanceMatches(
     const GUID &guid,
     const LUID &requested_luid,
@@ -699,11 +699,9 @@ namespace VDISPLAY {
     return use_sunshine_driver() ? VDISPLAY_SUNSHINE::startPingThread(std::move(failCb)) : VDISPLAY_SUDOVDA::startPingThread(std::move(failCb));
   }
 
-  void setWatchdogFeedingEnabled(bool enable) {
-    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
-    if (!borrowed_output_mutation) return ;
+  void setWatchdogFeedingEnabled(bool enable, bool reconnect) {
     if (use_sunshine_driver()) {
-      VDISPLAY_SUNSHINE::setWatchdogFeedingEnabled(enable);
+      VDISPLAY_SUNSHINE::setWatchdogFeedingEnabled(enable, reconnect);
     } else {
       VDISPLAY_SUDOVDA::setWatchdogFeedingEnabled(enable);
     }

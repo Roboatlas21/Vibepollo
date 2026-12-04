@@ -1600,14 +1600,20 @@ namespace nvhttp {
     public:
       explicit capture_deadline_stop_t(capture_clock::time_point deadline):
           source_(deadline == capture_clock::time_point::max() ? std::stop_source {std::nostopstate} : std::stop_source {}) {
-        if (deadline <= capture_clock::now()) {
+        if (deadline <= capture_clock::now() || capture_shutdown_requested()) {
           source_.request_stop();
         } else if (source_.stop_possible()) {
-          timer_ = std::jthread([deadline, source = source_](std::stop_token stop) mutable {
+          const auto shutdown = mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr;
+          timer_ = std::jthread([deadline, source = source_, shutdown](std::stop_token stop) mutable {
             std::condition_variable_any cv;
             std::mutex mutex;
             std::unique_lock lock(mutex);
-            cv.wait_until(lock, stop, deadline, [] { return false; });
+            while (!stop.stop_requested() && !(shutdown && shutdown->peek())) {
+              const auto now = std::chrono::steady_clock::now();
+              if (now >= deadline) break;
+              const auto wake = shutdown ? std::min(deadline, now + std::chrono::milliseconds(25)) : deadline;
+              cv.wait_until(lock, stop, wake, [] { return false; });
+            }
             if (!stop.stop_requested()) {
               source.request_stop();
             }
@@ -1623,6 +1629,16 @@ namespace nvhttp {
       std::stop_source source_;
       std::jthread timer_;
     };
+
+    bool rtsp_startup_encoder_probe_failed(const rtsp_stream::launch_session_t &session, std::stop_token display_stop) {
+      if (session.virtual_display || session.virtual_display_failed) {
+        return video::probe_encoders(display_stop) != 0;
+      }
+      // Physical-only streams still need an actual encoder probe even when
+      // best-effort display preparation used the whole display deadline.
+      capture_deadline_stop_t encoder_stop(capture_clock::now() + display_helper_integration::kStreamStartApplyVerificationTimeout);
+      return video::probe_encoders(encoder_stop.token()) != 0;
+    }
 
     video::config_t session_capture_probe_config(const rtsp_stream::launch_session_t &session) {
       video::config_t capture_config {};
@@ -2330,7 +2346,7 @@ namespace nvhttp {
                                       enable_watchdog_on_admission = stop_token.stop_possible(),
                                       include_identity_log_fields]() mutable {
               if (enable_watchdog_on_admission) {
-                VDISPLAY::setWatchdogFeedingEnabled(true);
+                VDISPLAY::setWatchdogFeedingEnabled(true, false);
               }
               schedule_rtsp_virtual_display_recovery_monitor(
                 std::move(recovery_session), std::move(recovery_params), include_identity_log_fields
@@ -2559,7 +2575,6 @@ namespace nvhttp {
           (can_fall_back && session->virtual_display_failed && try_physical_fallback())) {
         return true;
       }
-      fallback_changed_topology = false;
       const auto probe_starting_display = [&] {
         if (!startup || !session->virtual_display) {
           return probe_session_capture();
@@ -6437,7 +6452,7 @@ namespace nvhttp {
 #ifdef _WIN32
       bool encoder_probe_failed = false;
       if (!video::has_successful_encoder_probe()) {
-        encoder_probe_failed = video::probe_encoders(display_creation_stop.token());
+        encoder_probe_failed = rtsp_startup_encoder_probe_failed(*launch_session, display_creation_stop.token());
       } else {
         BOOST_LOG(debug) << "Launch encoder probe skipped (matching selected-GPU cache).";
       }
@@ -7342,7 +7357,7 @@ namespace nvhttp {
 #ifdef _WIN32
       bool encoder_probe_failed = false;
       if (!video::has_successful_encoder_probe()) {
-        encoder_probe_failed = video::probe_encoders(display_creation_stop.token());
+        encoder_probe_failed = rtsp_startup_encoder_probe_failed(*launch_session, display_creation_stop.token());
       } else {
         BOOST_LOG(debug) << "Resume encoder probe skipped (matching selected-GPU cache).";
       }

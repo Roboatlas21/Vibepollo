@@ -215,6 +215,7 @@ namespace VDISPLAY_SUDOVDA {
     std::thread g_watchdog_thread;
     std::function<void()> g_watchdog_fail_cb;
     std::atomic_bool g_watchdog_failure_callback_pending {false};
+    std::atomic_bool g_watchdog_running {false};
     std::atomic<std::int64_t> g_last_teardown_ns {0};
     std::atomic<std::int64_t> g_last_restart_failure_ns {0};
     std::atomic<bool> g_reinstall_attempted {false};
@@ -255,6 +256,7 @@ namespace VDISPLAY_SUDOVDA {
     };
 
     std::uint64_t g_driver_handle_generation = 0;
+    std::uint64_t g_watchdog_generation = 0;
     std::optional<render_adapter_request_t> g_current_render_adapter_request;
     std::unordered_map<std::string, render_adapter_request_t> g_render_adapter_request_provenance;
     std::unordered_map<std::string, owned_display_identity_t> g_owned_display_identities;
@@ -361,6 +363,7 @@ namespace VDISPLAY_SUDOVDA {
     }
 
     void stop_watchdog_thread() {
+      ++g_watchdog_generation;
       g_watchdog_stop_requested.store(true, std::memory_order_release);
 
       std::thread watchdog_thread;
@@ -394,7 +397,11 @@ namespace VDISPLAY_SUDOVDA {
       g_watchdog_fail_cb = fail_cb;
     }
 
-    void dispatch_watchdog_fail_cb(std::shared_ptr<const std::function<void()>> fail_cb) {
+    void dispatch_watchdog_fail_cb(
+      std::shared_ptr<const std::function<void()>> fail_cb,
+      std::uint64_t driver_generation,
+      std::uint64_t watchdog_generation
+    ) {
       if (!fail_cb || !*fail_cb) {
         return;
       }
@@ -407,16 +414,23 @@ namespace VDISPLAY_SUDOVDA {
 
       if (!watchdog_failure_callbacks().start(
             "watchdog-failure",
-            [fail_cb = std::move(fail_cb)](std::stop_token stop_token) {
-              const auto clear_pending = [] {
+            [fail_cb = std::move(fail_cb), driver_generation, watchdog_generation](std::stop_token stop_token) {
+              auto clear_pending = util::fail_guard([] {
                 g_watchdog_failure_callback_pending.store(false, std::memory_order_release);
-              };
+              });
               if (stop_token.stop_requested()) {
-                clear_pending();
                 return;
               }
               auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(true, [&] { return stop_token.stop_requested(); });
-              if (!borrowed_output_mutation) { clear_pending(); return; }
+              if (!borrowed_output_mutation) return;
+              std::unique_lock operation_lock(g_virtual_display_operation_mutex, std::defer_lock);
+              while (!operation_lock.try_lock()) {
+                if (wait_for_monitor_stop(stop_token, std::chrono::milliseconds(25))) return;
+              }
+              if (stop_token.stop_requested() || driver_generation != g_driver_handle_generation ||
+                  watchdog_generation != g_watchdog_generation) {
+                return;
+              }
               try {
                 if (*fail_cb) {
                   (*fail_cb)();
@@ -426,7 +440,6 @@ namespace VDISPLAY_SUDOVDA {
               } catch (...) {
                 BOOST_LOG(error) << "SudoVDA watchdog failure callback threw an unknown exception.";
               }
-              clear_pending();
             }
           )) {
         g_watchdog_failure_callback_pending.store(false, std::memory_order_release);
@@ -3560,7 +3573,14 @@ namespace VDISPLAY_SUDOVDA {
     const auto interval_ms = std::max<long long>(static_cast<long long>(watchdogOut.Timeout) * 1000ll / 3ll, 100ll);
     const auto sleep_duration = std::chrono::milliseconds(interval_ms);
 
-    std::thread ping_thread([sleep_duration, failure_cb = std::move(failure_cb), ping_handle] {
+    g_watchdog_running.store(true, std::memory_order_release);
+    auto start_failed = util::fail_guard([ping_handle] {
+      g_watchdog_running.store(false, std::memory_order_release);
+      CloseHandle(ping_handle);
+    });
+    std::thread ping_thread([sleep_duration, failure_cb = std::move(failure_cb), ping_handle,
+                            driver_generation = g_driver_handle_generation, watchdog_generation = g_watchdog_generation] {
+      auto inactive = util::fail_guard([] { g_watchdog_running.store(false, std::memory_order_release); });
       auto close_ping_handle = [ping_handle]() {
         if (ping_handle != INVALID_HANDLE_VALUE) {
           CloseHandle(ping_handle);
@@ -3607,8 +3627,9 @@ namespace VDISPLAY_SUDOVDA {
           fail_count += 1;
           if (fail_count > 3) {
             close_ping_handle();
+            g_watchdog_running.store(false, std::memory_order_release);
             BOOST_LOG(error) << "SudoVDA watchdog ping failed repeatedly; dispatching failure recovery.";
-            dispatch_watchdog_fail_cb(failure_cb);
+            dispatch_watchdog_fail_cb(failure_cb, driver_generation, watchdog_generation);
             return;
           }
         } else {
@@ -3621,6 +3642,7 @@ namespace VDISPLAY_SUDOVDA {
         }
       }
     });
+    start_failed.disable();
 
     {
       std::lock_guard<std::mutex> lock(g_watchdog_thread_mutex);
@@ -3635,8 +3657,6 @@ namespace VDISPLAY_SUDOVDA {
   }
 
   void setWatchdogFeedingEnabled(bool enable) {
-    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
-    if (!borrowed_output_mutation) return ;
     if (enable) {
       const auto deadline = std::chrono::steady_clock::now() + WATCHDOG_INIT_GRACE;
       g_watchdog_grace_deadline_ns.store(steady_ticks_from_time(deadline), std::memory_order_release);
@@ -4480,12 +4500,8 @@ namespace VDISPLAY_SUDOVDA {
              start_ping_thread_impl(proc::onVDisplayWatchdogFailed, stop_token);
     };
     if (start_launch_watchdog && SUDOVDA_DRIVER_HANDLE != INVALID_HANDLE_VALUE) {
-      bool watchdog_started;
-      {
-        std::lock_guard lock(g_watchdog_thread_mutex);
-        watchdog_started = g_watchdog_thread.joinable();
-      }
-      if (!watchdog_started && !start_ping_thread_impl(proc::onVDisplayWatchdogFailed, stop_token)) {
+      if (!g_watchdog_running.load(std::memory_order_acquire) &&
+          !start_ping_thread_impl(proc::onVDisplayWatchdogFailed, stop_token)) {
         return std::nullopt;
       }
     }
@@ -4752,14 +4768,17 @@ namespace VDISPLAY_SUDOVDA {
     std::stop_token stop_token,
     bool allow_driver_recovery
   ) {
-    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    const std::stop_token reopen_stop_token = cancel_recovery_monitor ? stop_token : std::stop_token {};
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(
+      display_helper::borrow::helper_process().load(std::memory_order_acquire),
+      [&] { return reopen_stop_token.stop_requested(); }
+    );
     if (!borrowed_output_mutation) return false;
     const auto guid_uuid = guid_to_uuid(guid);
     // A recovery-owned rollback must complete removal even after its monitor
     // has been stopped. If the device handle went stale at that instant,
     // reopening solely to remove the just-created display prevents an orphan.
     // Keep the original no-reinstall policy for cancellation-aware recovery.
-    const std::stop_token reopen_stop_token = cancel_recovery_monitor ? stop_token : std::stop_token {};
     // Always cancel profile work for a display being removed. The recovery
     // monitor may already have completed, so its stop token alone is not a
     // sufficient lifetime boundary for this deferred work.
@@ -4770,7 +4789,11 @@ namespace VDISPLAY_SUDOVDA {
     if (cancel_recovery_monitor) {
       abort_recovery_monitor(guid_uuid);
     }
-    std::lock_guard<std::recursive_mutex> operation_lock(g_virtual_display_operation_mutex);
+    std::unique_lock operation_lock(g_virtual_display_operation_mutex, std::defer_lock);
+    while (!operation_lock.try_lock()) {
+      if (wait_for_monitor_stop(reopen_stop_token, std::chrono::milliseconds(25))) return false;
+    }
+    if (reopen_stop_token.stop_requested()) return false;
     // Resolve only this GUID's published identity. A driver-owned probe may
     // not have one yet; falling back to another virtual display would make
     // cleanup wait on an unrelated desktop target.

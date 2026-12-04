@@ -110,7 +110,7 @@ namespace VDISPLAY_SUNSHINE {
   DRIVER_STATUS openVDisplayDevice();
   bool ensure_driver_is_ready();
   bool startPingThread(std::function<void()> failCb);
-  void setWatchdogFeedingEnabled(bool enable);
+  void setWatchdogFeedingEnabled(bool enable, bool reconnect = true);
   bool setRenderAdapterByLuid(const LUID &adapter_luid, const std::wstring &adapter_name, std::uint64_t dedicated_video_memory, std::uint64_t shared_system_memory);
   bool setRenderAdapterByName(const std::wstring &adapterName);
   bool setRenderAdapterWithMostDedicatedMemory();
@@ -6115,7 +6115,11 @@ namespace VDISPLAY_SUNSHINE {
     );
   }
 
-  void setWatchdogFeedingEnabled(bool enable) {
+  void setWatchdogFeedingEnabled(bool enable, bool reconnect) {
+    if (!reconnect) {
+      set_watchdog_feed_requested(enable, enable);
+      return;
+    }
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
     if (!borrowed_output_mutation) return ;
     std::lock_guard<std::recursive_mutex> lifecycle_lock(g_watchdog_lifecycle_mutex);
@@ -8303,6 +8307,7 @@ namespace VDISPLAY_SUNSHINE {
     // monitor may already have completed, so its stop token alone is not a
     // sufficient lifetime boundary for this deferred work.
     deferred_hdr_profile_workers().request_stop(guid_uuid.string());
+    deferred_scale_workers().request_stop(guid_uuid.string());
     if (cancel_recovery_monitor && stop_token.stop_requested()) {
       return false;
     }

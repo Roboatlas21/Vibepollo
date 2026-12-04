@@ -7263,13 +7263,13 @@ namespace video {
     const initialization_cancel_t &cancelled,
     encoder_t::codec_flags_t probe_flags
   ) {
-    // A vendor call may outlive its deadline. Keep its display and device
-    // alive on the worker, and allow only one such probe to be outstanding.
-    static std::atomic_flag initialization_active;
+    // A vendor call may outlive its deadline. Fence repeated probes of this
+    // encoder while leaving independent hardware and software encoders usable.
+    auto &initialization_active = encoder.probe_initialization_active;
     if (cancelled() || initialization_active.test_and_set(std::memory_order_acquire)) {
       return {};
     }
-    auto release_on_error = util::fail_guard([] { initialization_active.clear(std::memory_order_release); });
+    auto release_on_error = util::fail_guard([&initialization_active] { initialization_active.clear(std::memory_order_release); });
     auto handoff = std::make_shared<amf::lifecycle::worker_handoff_t<std::unique_ptr<encode_session_t>>>();
     std::stop_source abandon;
     const auto avcodec_settings = snapshot_avcodec_settings(encoder, capture_config);
@@ -7278,7 +7278,7 @@ namespace video {
     try {
       worker = std::thread([display, &encoder, capture_config, probe_flags, handoff, avcodec_settings, nvenc_settings,
                             hevc_mode = hevc_mode_for_capture(), stop = abandon.get_token()] {
-        auto release = util::fail_guard([] { initialization_active.clear(std::memory_order_release); });
+        auto release = util::fail_guard([&encoder] { encoder.probe_initialization_active.clear(std::memory_order_release); });
         capture_probe_hevc_mode = &hevc_mode;
         std::unique_ptr<encode_session_t> session;
         try {
