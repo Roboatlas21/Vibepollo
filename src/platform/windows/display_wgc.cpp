@@ -264,32 +264,34 @@ namespace platf::dxgi {
     }
   }
 
-  static bool probe_wgc_capture(ipc_session_t *session, unsigned width, unsigned height, std::stop_token stop) {
-    if (!session || stop.stop_requested()) return false;
+  static capture_e probe_wgc_capture(ipc_session_t *session, unsigned width, unsigned height, std::stop_token stop) {
+    if (stop.stop_requested()) return capture_e::interrupted;
+    if (!session) return capture_e::error;
     const std::stop_callback interrupt {stop, [session] { session->request_stop(); }};
     session->initialize_if_needed();
-    const auto healthy = [&] {
-      return !stop.stop_requested() && session->is_initialized() &&
-             !session->should_reinit() && !session->should_swap_to_dxgi();
+    const auto status = [&] {
+      if (stop.stop_requested()) return capture_e::interrupted;
+      return session->is_initialized() && !session->should_reinit() && !session->should_swap_to_dxgi() ?
+               capture_e::ok : capture_e::reinit;
     };
-    if (!healthy()) return false;
+    if (const auto initialized = status(); initialized != capture_e::ok) return initialized;
     // Initialization can already have the most recent frame of a static desktop.
     const auto frame = session->frame_record();
     std::uint64_t frame_id = 0;
     std::uint64_t frame_qpc = 0;
     const bool published = frame && frame->read(frame_id, frame_qpc) && frame_id != 0;
     D3D11_TEXTURE2D_DESC desc {};
-    if (!session->peek_shared_texture_desc(desc) || desc.Width != width || desc.Height != height) return false;
-    if (published) return healthy();
-    while (healthy()) {
+    if (!session->peek_shared_texture_desc(desc) || desc.Width != width || desc.Height != height) return capture_e::reinit;
+    if (published) return status();
+    for (;;) {
+      if (const auto current = status(); current != capture_e::ok) return current;
       const auto result = session->wait_for_frame(std::chrono::milliseconds(250));
-      if (result == capture_e::ok) return healthy();
-      if (result != capture_e::timeout || !stop.stop_possible()) break;
+      if (result == capture_e::ok) return status();
+      if (result != capture_e::timeout || !stop.stop_possible()) return result;
     }
-    return false;
   }
 
-  bool display_wgc_ipc_vram_t::probe_capture_ready(std::stop_token stop) {
+  capture_e display_wgc_ipc_vram_t::probe_capture_ready(std::stop_token stop) {
     return probe_wgc_capture(_ipc_session.get(), width_before_rotation, height_before_rotation, stop);
   }
 
@@ -683,7 +685,7 @@ namespace platf::dxgi {
     }
   }
 
-  bool display_wgc_ipc_ram_t::probe_capture_ready(std::stop_token stop) {
+  capture_e display_wgc_ipc_ram_t::probe_capture_ready(std::stop_token stop) {
     return probe_wgc_capture(_ipc_session.get(), width_before_rotation, height_before_rotation, stop);
   }
 

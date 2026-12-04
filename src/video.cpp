@@ -7495,7 +7495,9 @@ namespace video {
       }
       selected = 0;
     } else {
-      refresh_displays(type, outputs, selected);
+      std::optional<platf::adapter_id_t> pinned_adapter;
+      refresh_displays(type, outputs, selected, std::nullopt, 0, &config, false, &pinned_adapter);
+      if (!physical_adapter) physical_adapter = pinned_adapter;
     }
     if (outputs.empty() || selected < 0 || selected >= static_cast<int>(outputs.size())) {
       return capture_probe_result_e::display_unavailable;
@@ -7507,8 +7509,12 @@ namespace video {
       if (physical_adapter && display->capture_adapter_id() != physical_adapter) {
         return capture_probe_result_e::capture_failed;
       }
-      if (readiness_probe && !display->probe_capture_ready(*readiness_probe)) {
-        return capture_probe_result_e::no_frame;
+      if (readiness_probe) {
+        const auto status = display->probe_capture_ready(*readiness_probe);
+        if (status == platf::capture_e::timeout || status == platf::capture_e::interrupted) {
+          return capture_probe_result_e::no_frame;
+        }
+        if (status != platf::capture_e::ok) return capture_probe_result_e::capture_failed;
       }
       return capture_probe_result_e::ready;
     }

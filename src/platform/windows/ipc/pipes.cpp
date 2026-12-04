@@ -724,9 +724,15 @@ namespace platf::dxgi {
       const auto timeout = std::chrono::milliseconds(milliseconds > 0 ? milliseconds : 5000);
       const auto deadline = std::chrono::steady_clock::now() + timeout;
       while (!stop_requested() && !pipe.is_connected()) {
-        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        const auto started = std::chrono::steady_clock::now();
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - started);
         if (remaining.count() <= 0) break;
-        pipe.wait_for_client_connection(static_cast<int>(std::min(remaining, std::chrono::milliseconds(50)).count()));
+        const auto slice = std::min(remaining, std::chrono::milliseconds(50));
+        pipe.wait_for_client_connection(static_cast<int>(slice.count()));
+        if (!stop_requested() && !pipe.is_connected()) {
+          const auto idle = started + slice - std::chrono::steady_clock::now();
+          if (idle > std::chrono::steady_clock::duration::zero()) std::this_thread::sleep_for(idle);
+        }
       }
     }
 

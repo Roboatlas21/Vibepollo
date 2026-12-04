@@ -1647,6 +1647,11 @@ namespace nvhttp {
       bool display_apply_pending = false;
       bool used = false;
 
+      static capture_clock::time_point snapshot_deadline(capture_clock::time_point normal) {
+        // Leave the last second of the short virtual window for the desktop sample.
+        return std::min(normal, normal - display_helper_integration::kStreamStartApplyVerificationTimeout + std::chrono::seconds(4));
+      }
+
       capture_clock::time_point physical_host_deadline() const {
         return normal_deadline - display_helper_integration::kStreamStartApplyVerificationTimeout + std::chrono::seconds(5);
       }
@@ -2057,9 +2062,11 @@ namespace nvhttp {
       // queryDisplayConfig(QueryType::All) calls during display discovery can activate
       // external dummy plugs, which would pollute the snapshot used for session restore.
       if (no_active_sessions && !capture_display_recovery) {
+        const auto snapshot_deadline = physical_fallback && request_virtual_display ?
+          rtsp_physical_fallback_t::snapshot_deadline(display_startup_deadline) : display_startup_deadline;
         if (!display_helper_integration::snapshot_current_display_state(
               display_startup_cancelled,
-              display_startup_deadline)) {
+              snapshot_deadline)) {
           BOOST_LOG(warning) << "Display helper snapshot before session start was not accepted.";
         }
       }
@@ -2614,7 +2621,6 @@ namespace nvhttp {
         if (capture_shutdown_requested() || capture_clock::now() >= physical_fallback->normal_deadline) return false;
         physical_fallback->physical_capture_ready = false;
       }
-      if (initial == capture_failed && virtual_requested && try_physical_fallback()) return true;
       if (initial != display_unavailable && initial != no_frame && !physical_attempted && !short_deadline_expired) {
         // Preserve locked-desktop and transient backend recovery. Encoder
         // failures are handled by the independent encoder-validation path.
@@ -2624,108 +2630,121 @@ namespace nvhttp {
         return false;
       }
 
-      BOOST_LOG(warning) << "Capture initialization failed because its display is unavailable; retrying with a session-owned exclusive virtual display.";
-      revert_display_configuration = true;
-      session->capture_display_recovery = true;
-      if (retained_rearm) {
-        *retained_rearm = {};
-      }
-      if (std::any_of(session->virtual_display_guid_bytes.begin(), session->virtual_display_guid_bytes.end(), [](const auto byte) {
-            return byte != 0;
-          })) {
-        GUID previous_guid {};
-        std::memcpy(&previous_guid, session->virtual_display_guid_bytes.data(), sizeof(previous_guid));
-        VDISPLAY::cancel_virtual_display_recovery_monitor(previous_guid);
-      }
-      session->output_name_override.reset();
-      session->virtual_display = true;
-      session->client_requests_virtual_display = true;
-      session->client_virtual_display_override = true;
-      session->virtual_display_mode_override = config::video_t::virtual_display_mode_e::per_client;
-      session->virtual_display_layout_override = config::video_t::virtual_display_layout_e::exclusive;
-      session->dd_config_option_override = config::video_t::dd_t::config_option_e::ensure_only_display;
-      session->virtual_display_preparation_override = true;
-      session->display_preparation_client_virtual_override = true;
-      session->display_config_preapplied = false;
-      config::set_runtime_output_name_override(std::nullopt);
-      pending_output_override.reset();
-      if (pending_adapter_hint) {
-        (void) video::clear_pending_virtual_display_adapter_hint(*pending_adapter_hint);
-        pending_adapter_hint.reset();
-      }
       // Recovery shares virtual startup's deadline if a physical monitor worked.
       // Headless startup retains its own bounded exclusive recovery attempt.
-      const auto deadline = short_deadline_expired ? physical_fallback->normal_deadline :
+      const auto recovery_deadline = short_deadline_expired ? physical_fallback->normal_deadline :
         (can_fall_back && physical_fallback->physical_capture_ready ? virtual_deadline :
            capture_clock::now() + display_helper_integration::kStreamStartApplyVerificationTimeout);
-      const auto cancelled = [deadline] {
-        return capture_shutdown_requested() || capture_clock::now() >= deadline;
-      };
-      const auto disarm = make_stream_start_restore_disarm(cancelled, deadline);
-      prepare_virtual_display_for_session(
-        session,
-        audio_hold,
-        true,
-        true,
-        false,
-        pending_output_override,
-        pending_adapter_hint,
-        nullptr,
-        disarm,
-        cancelled,
-        deadline,
-        false,
-        include_identity_log_fields,
-        true,
-        reserve_normal_identity,
-        physical_fallback
-      );
-      // Creation can change capture readiness. A timed-out monitor can also
-      // become ready during this retry, even if virtual creation failed.
-      if ((session->virtual_display && !session->virtual_display_failed) || physical_probe_timed_out) {
-        physical_probe_allowed = true;
-      }
-      if (cancelled() || session->virtual_display_device_id.empty() || session->virtual_display_failed || !session->virtual_display || session->normal_vdd_capacity_rejected || !session->virtual_display_catalog_error.empty()) {
-        return try_physical_fallback();
-      }
-      auto request = display_helper_integration::helpers::build_request_from_session(
-        config::video,
-        *session,
-        include_identity_log_fields
-      );
-      if (!request) {
-        return try_physical_fallback();
-      }
-      display_helper_integration::ApplyVerificationTicket ticket;
-      session->display_config_preapplied = display_helper_integration::apply(
-        *request,
-        &ticket,
-        cancelled,
-        display_helper_integration::ApplyRetryPolicy::StreamStart,
-        deadline
-      );
-      if (physical_fallback) physical_fallback->display_apply_pending |= ticket.mutation_possible;
-      if (!session->display_config_preapplied) {
-        BOOST_LOG(warning) << "Exclusive display setup was not confirmed; checking capture on the recovery display before failing.";
-      }
-      // The virtual display can select another render adapter. Never carry the
-      // synthetic encoder result from the failed physical target into it.
-      if (cancelled()) return try_physical_fallback();
-      if (!video::has_successful_encoder_probe()) {
-        capture_deadline_stop_t stop(deadline);
-        if ((physical_fallback ? video::probe_startup_encoder(stop.token()) : video::probe_encoders()) || cancelled()) {
-          return try_physical_fallback();
+      const auto try_virtual_recovery = [&](capture_clock::time_point deadline) {
+        BOOST_LOG(warning) << "Capture initialization failed because its display is unavailable; retrying with a session-owned exclusive virtual display.";
+        revert_display_configuration = true;
+        session->capture_display_recovery = true;
+        if (retained_rearm) {
+          *retained_rearm = {};
         }
+        if (std::any_of(session->virtual_display_guid_bytes.begin(), session->virtual_display_guid_bytes.end(), [](const auto byte) {
+              return byte != 0;
+            })) {
+          GUID previous_guid {};
+          std::memcpy(&previous_guid, session->virtual_display_guid_bytes.data(), sizeof(previous_guid));
+          VDISPLAY::cancel_virtual_display_recovery_monitor(previous_guid);
+        }
+        session->output_name_override.reset();
+        session->virtual_display = true;
+        session->client_requests_virtual_display = true;
+        session->client_virtual_display_override = true;
+        session->virtual_display_mode_override = config::video_t::virtual_display_mode_e::per_client;
+        session->virtual_display_layout_override = config::video_t::virtual_display_layout_e::exclusive;
+        session->dd_config_option_override = config::video_t::dd_t::config_option_e::ensure_only_display;
+        session->virtual_display_preparation_override = true;
+        session->display_preparation_client_virtual_override = true;
+        session->display_config_preapplied = false;
+        config::set_runtime_output_name_override(std::nullopt);
+        pending_output_override.reset();
+        if (pending_adapter_hint) {
+          (void) video::clear_pending_virtual_display_adapter_hint(*pending_adapter_hint);
+          pending_adapter_hint.reset();
+        }
+        const auto cancelled = [deadline] {
+          return capture_shutdown_requested() || capture_clock::now() >= deadline;
+        };
+        const auto disarm = make_stream_start_restore_disarm(cancelled, deadline);
+        prepare_virtual_display_for_session(
+          session,
+          audio_hold,
+          true,
+          true,
+          false,
+          pending_output_override,
+          pending_adapter_hint,
+          nullptr,
+          disarm,
+          cancelled,
+          deadline,
+          false,
+          include_identity_log_fields,
+          true,
+          reserve_normal_identity,
+          physical_fallback
+        );
+        // Creation can change capture readiness. A timed-out monitor can also
+        // become ready during this retry, even if virtual creation failed.
+        if ((session->virtual_display && !session->virtual_display_failed) || physical_probe_timed_out) {
+          physical_probe_allowed = true;
+        }
+        if (cancelled() || session->virtual_display_device_id.empty() || session->virtual_display_failed || !session->virtual_display || session->normal_vdd_capacity_rejected || !session->virtual_display_catalog_error.empty()) {
+          return false;
+        }
+        auto request = display_helper_integration::helpers::build_request_from_session(
+          config::video,
+          *session,
+          include_identity_log_fields
+        );
+        if (!request) {
+          return false;
+        }
+        display_helper_integration::ApplyVerificationTicket ticket;
+        session->display_config_preapplied = display_helper_integration::apply(
+          *request,
+          &ticket,
+          cancelled,
+          display_helper_integration::ApplyRetryPolicy::StreamStart,
+          deadline
+        );
+        if (physical_fallback) physical_fallback->display_apply_pending |= ticket.mutation_possible;
+        if (!session->display_config_preapplied) {
+          BOOST_LOG(warning) << "Exclusive display setup was not confirmed; checking capture on the recovery display before failing.";
+        }
+        // The virtual display can select another render adapter. Never carry the
+        // synthetic encoder result from the failed physical target into it.
+        if (cancelled()) return false;
+        if (!video::has_successful_encoder_probe()) {
+          capture_deadline_stop_t stop(deadline);
+          if ((physical_fallback ? video::probe_startup_encoder(stop.token()) : video::probe_encoders()) || cancelled()) {
+            return false;
+          }
+        }
+        // A delayed or deferred APPLY still needs a capture check on the recovered output.
+        const auto retry = probe_session_capture(deadline);
+        // Secure-desktop/IPC failures retain the normal runtime retry behavior;
+        // only another display failure (or a missing encoder) rejects recovery.
+        if (!cancelled() && (retry == ready || (retry == capture_failed && !physical_attempted))) {
+          if (startup_encoder_failed) *startup_encoder_failed = false;
+          return true;
+        }
+        return false;
+      };
+      if (try_virtual_recovery(recovery_deadline) || try_physical_fallback()) return true;
+
+      // A lost physical fallback can expose the rest of the normal window if
+      // the exclusive attempt itself ran out of the short virtual budget.
+      if (can_fall_back && physical_fallback->physical_capture_ready && recovery_deadline == virtual_deadline &&
+          capture_clock::now() >= recovery_deadline && capture_clock::now() < physical_fallback->normal_deadline &&
+          !capture_shutdown_requested() && !session->normal_vdd_capacity_rejected && session->virtual_display_catalog_error.empty()) {
+        physical_fallback->physical_capture_ready = false;
+        return try_virtual_recovery(physical_fallback->normal_deadline) || try_physical_fallback();
       }
-      // A delayed or deferred APPLY still needs a capture check on the recovered output.
-      const auto retry = probe_session_capture(deadline);
-      // Secure-desktop/IPC failures retain the normal runtime retry behavior;
-      // only another display failure (or a missing encoder) rejects recovery.
-      if (!cancelled() && (retry == ready || (retry == capture_failed && !physical_attempted))) {
-        if (startup_encoder_failed) *startup_encoder_failed = false;
-        return true;
-      }
-      return try_physical_fallback();
+      return false;
     }
 
   }  // namespace
@@ -6250,7 +6269,8 @@ namespace nvhttp {
       };
       const auto disarm_startup_restore = make_stream_start_restore_disarm(
         display_startup_cancelled,
-        display_startup_deadline
+        no_active_sessions && !is_input_only ?
+          rtsp_physical_fallback_t::snapshot_deadline(display_startup_deadline) : display_startup_deadline
       );
       // Recover stale restore IPC before any other session display work.
       request_audio_hold.before(disarm_startup_restore);
@@ -7101,7 +7121,8 @@ namespace nvhttp {
     };
     const auto disarm_startup_restore = make_stream_start_restore_disarm(
       display_startup_cancelled,
-      display_startup_deadline
+      allow_session_display_changes && !launch_session->input_only ?
+        rtsp_physical_fallback_t::snapshot_deadline(display_startup_deadline) : display_startup_deadline
     );
     if (allow_session_display_changes) {
       // The admission path also uses this attempt for on-demand recreation.

@@ -27,6 +27,7 @@ helpers = source[source.index('    constexpr uint32_t kMaxHandshakeFrameLen'):so
 factory = source[source.index('  std::unique_ptr<INamedPipe> AnonymousPipeFactory::create_server'):source.index('  std::unique_ptr<INamedPipe> AnonymousPipeFactory::create_client')]
 classes = source[source.index('  class PrefetchedPipe:'):source.index('  std::unique_ptr<INamedPipe> AnonymousPipeFactory::handshake_server')]
 classes = classes.replace('std::chrono::steady_clock', 'TestClock')
+classes = classes.replace('std::this_thread::sleep_for', 'TestClock::sleep_for')
 pending_read = source.index('  PipeResult WinPipe::handle_pending_receive_operation(')
 read_timeout_start = source.index('      CancelIoEx(_pipe.get(), ctx.get());', pending_read)
 read_timeout_end = source.index('      return Timeout;', read_timeout_start) + len('      return Timeout;')
@@ -59,8 +60,11 @@ template<size_t N> void wcsncpy_s(wchar_t (&out)[N], const wchar_t* in, int){std
 #endif
 struct TestClock {
  using time_point=std::chrono::steady_clock::time_point;
+ using duration=std::chrono::steady_clock::duration;
  static inline auto origin=std::chrono::steady_clock::now();
- static time_point now(){return time_point((std::chrono::steady_clock::now()-origin)*100);}
+ static inline std::atomic<duration::rep> elapsed_sleeps{0};
+ static time_point now(){return time_point((std::chrono::steady_clock::now()-origin)*100+duration(elapsed_sleeps));}
+ static void sleep_for(duration delay){elapsed_sleeps.fetch_add(delay.count());}
 };
 namespace platf::dxgi {
 constexpr uint8_t ACK_MSG=2;
@@ -71,6 +75,7 @@ std::wstring utf8_to_wide(const std::string& s){return std::wstring(s.begin(),s.
 std::string generate_guid(){return "data";}
 struct State {
  int phase=-1;bool entered_once=false,framed=false,send_fail=false;std::atomic_int calls{0};
+ bool immediate_connect_failure=false;
  int connect_after=1,data_connect_after=1,largest_data_wait=0,largest_ack_wait=0;
  int connections=0,sends=0,acks=0,peeks=0,data_connections=0,disconnects=0;
  std::promise<void> entered;std::shared_future<void> resume;
@@ -103,7 +108,11 @@ class NativePipe:public INamedPipe {
    state->operation(4,wait);
    connected=state->data_connections>=state->data_connect_after;
   }
-  else{++state->connections;state->operation(0,timeout);connected=state->connections>=state->connect_after;}
+  else{
+   ++state->connections;
+   if(state->immediate_connect_failure)return;
+   state->operation(0,timeout);connected=state->connections>=state->connect_after;
+  }
  }
  void disconnect() override {++state->disconnects;connected=false;}
  bool is_connected() override {return connected;}
@@ -170,6 +179,9 @@ int main(){
  auto slow=std::make_shared<State>();slow->connect_after=3;auto delayed=make_pipe(slow,live);
  delayed->wait_for_client_connection(5000);
  check(slow->connections==3&&delayed->is_connected(),"slow connection survives bounded polling");
+ auto unavailable=std::make_shared<State>();unavailable->immediate_connect_failure=true;
+ auto missing=make_pipe(unavailable,live);missing->wait_for_client_connection(200);
+ check(!missing->is_connected()&&unavailable->connections<=4,"fast connection errors are paced");
  auto slow_data=std::make_shared<State>();slow_data->data_connect_after=3;auto delayed_data=make_pipe(slow_data,live);
  delayed_data->wait_for_client_connection(5000);
  check(slow_data->data_connections==3&&slow_data->largest_data_wait<=50&&slow_data->disconnects==1,
