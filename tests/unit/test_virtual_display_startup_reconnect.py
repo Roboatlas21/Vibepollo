@@ -118,16 +118,19 @@ def admission(preflight=False):
           return [=] { (void) display_helper_integration::disarm_pending_restore(cancelled, deadline, true); };
         }'''
     ordered_wrappers = ''
-    for index in range(2):
+    for index, route in enumerate(('launch', 'resume')):
         # New comments differ, so find the actual .before boundary relative to
         # the corresponding production cancellation predicate instead.
         predicate_start = nvhttp.index(startup_predicates[index])
-        preflight_start = predicate_start
-        if 'const auto restore_preflight_deadline' in nvhttp:
-            preflight_start = nvhttp.rfind('request_audio_hold.before(', 0, predicate_start)
-            assert preflight_start >= 0
-        before = statement(nvhttp, 'request_audio_hold.before(', preflight_start)
+        route_definition = re.search(r'\bvoid ' + route + r'\([^\n;]*\)\s*\{', nvhttp)
+        assert route_definition and route_definition.start() < predicate_start
         apply_start = nvhttp.index('auto request = display_helper_integration::helpers::build_request_from_session', predicate_start)
+        if 'const auto restore_preflight_deadline' in nvhttp:
+            preflight_start = nvhttp.rfind('request_audio_hold.before(', route_definition.end(), predicate_start)
+        else:
+            preflight_start = nvhttp.find('request_audio_hold.before(', predicate_start, apply_start)
+        assert preflight_start >= 0, f'{route} is missing its startup preflight'
+        before = statement(nvhttp, 'request_audio_hold.before(', preflight_start)
         preapply_start = nvhttp.rfind('disarm_startup_restore();', predicate_start, apply_start)
         if preapply_start >= 0:
             preapply = statement(nvhttp, 'disarm_startup_restore(', preapply_start)
@@ -860,6 +863,7 @@ namespace VDISPLAY::policy { using retained_resume_recovery_rearm_t = int; }
 namespace rtsp_stream {
   struct launch_session_t {
     bool input_only = false, display_config_preapply_attempted = false, display_config_preapplied = false;
+    bool virtual_display = false;
     std::shared_ptr<void> audio_context_guard;
   };
 }
@@ -892,6 +896,7 @@ struct capture_startup_t {
   std::optional<std::string> physical_output;
   std::function<void()> pending_recovery_monitor;
   bool snapshot_attempted = false;
+  bool virtual_apply_attempted = false;
   Time deadline() const { return started + display_helper_integration::kStreamStartApplyVerificationTimeout; }
 };
 constexpr auto kVirtualDisplayFallbackBudget = display_helper_integration::kStreamStartApplyVerificationTimeout;

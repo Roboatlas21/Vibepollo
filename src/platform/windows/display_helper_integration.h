@@ -166,7 +166,8 @@ namespace display_helper_integration {
   bool snapshot_current_display_state(
     std::function<bool()> cancellation_predicate = {},
     std::chrono::steady_clock::time_point operation_deadline =
-      std::chrono::steady_clock::time_point::max());
+      std::chrono::steady_clock::time_point::max(),
+    bool require_saved_snapshot = false);
 
   // Enumerate display devices via helper (or return nullopt on failure).
   std::optional<display_device::EnumeratedDeviceList> enumerate_devices(

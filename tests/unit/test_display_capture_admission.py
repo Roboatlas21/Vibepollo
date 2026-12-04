@@ -154,7 +154,11 @@ for name, block in (("launch", launch_block), ("resume", resume_block), ("webrtc
   const auto display_startup_deadline = std::chrono::steady_clock::now() + 100ms;
   const std::function<bool()> display_startup_cancelled = [] { return display_helper_integration::fake::cancelled; };
 '''
+    if name != "webrtc":
+        program += '  struct { bool virtual_apply_attempted = false; } capture_startup;\n'
     program += block
+    if name != "webrtc":
+        program += '  assert(capture_startup.virtual_apply_attempted == (launch_session->virtual_display && display_helper_integration::fake::has_request));\n'
     program += '  display_helper_integration::fake::events.emplace_back("capture");\n'
     if name == "webrtc":
         program += "  return std::nullopt;\n"

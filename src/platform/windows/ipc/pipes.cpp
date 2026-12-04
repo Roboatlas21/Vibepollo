@@ -706,10 +706,9 @@ namespace platf::dxgi {
       } else {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
         while (!stop_requested() && !control_->is_connected()) {
-          const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-            deadline - std::chrono::steady_clock::now()
-          );
-          if (remaining <= std::chrono::milliseconds::zero()) break;
+          const auto now = std::chrono::steady_clock::now();
+          if (now >= deadline) break;
+          const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
           control_->wait_for_client_connection(static_cast<int>(
             std::min(remaining, std::chrono::milliseconds(50)).count()
           ));

@@ -3432,7 +3432,7 @@ namespace VDISPLAY_SUDOVDA {
       if (!instance_id) {
         // Device node is completely missing. Attempt to reinstall the driver
         // as a last resort before giving up (once per process lifetime).
-        if (!allow_reinstall) {
+        if (!allow_reinstall || stop_token.stop_possible()) {
           BOOST_LOG(warning) << "SudoVDA device node is missing during cancellation-aware recovery; refusing to reinstall it automatically.";
           return false;
         }
@@ -4481,17 +4481,24 @@ namespace VDISPLAY_SUDOVDA {
     constexpr int kMaxInitializationAttempts = 3;
     const auto requested_uuid = guid_to_uuid(guid);
     auto open_driver = [&] {
-      if (open_vdisplay_device_with_status(stop_token, allow_reinstall) != DRIVER_STATUS::OK) {
-        return false;
+      if (!start_launch_watchdog) {
+        return open_vdisplay_device_with_status(stop_token, allow_reinstall) == DRIVER_STATUS::OK;
       }
-      // The launch deadline bounds setup. The watchdog is owned by the driver
-      // lifecycle after the new handle has been opened.
-      return !start_launch_watchdog ||
-             start_ping_thread_impl(proc::onVDisplayWatchdogFailed, stop_token);
+      proc::setVDisplayDriverStatus(DRIVER_STATUS::UNKNOWN, VDISPLAY::DRIVER_SELECTION::UNKNOWN);
+      // Opening validates and replaces a cached stale handle before
+      // watchdog setup. Publish readiness only once both have succeeded.
+      auto status = open_vdisplay_device_impl(stop_token, allow_reinstall);
+      if (status == DRIVER_STATUS::OK &&
+          !start_ping_thread_impl(proc::onVDisplayWatchdogFailed, stop_token)) {
+        closeVDisplayDevice();
+        status = DRIVER_STATUS::FAILED;
+      }
+      proc::setVDisplayDriverStatus(status, VDISPLAY::DRIVER_SELECTION::SUDOVDA);
+      return status == DRIVER_STATUS::OK;
     };
     if (start_launch_watchdog && SUDOVDA_DRIVER_HANDLE != INVALID_HANDLE_VALUE) {
       if (!g_watchdog_running.load(std::memory_order_acquire) &&
-          !start_ping_thread_impl(proc::onVDisplayWatchdogFailed, stop_token)) {
+          !open_driver()) {
         return std::nullopt;
       }
     }

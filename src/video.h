@@ -534,7 +534,8 @@ namespace video {
   // initialization failure authorizes session-owned display recovery.
   capture_probe_result_e probe_capture(
     const config_t &config,
-    std::optional<std::stop_token> backend_probe = std::nullopt
+    std::optional<std::stop_token> backend_probe = std::nullopt,
+    bool wait_for_backend_ready = true
   );
   int probe_encoders(std::stop_token stop_token);
 #endif

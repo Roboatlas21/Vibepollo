@@ -88,7 +88,7 @@ void refresh_displays(int, std::vector<std::string> &outputs, int &selected) {
   // Normal capture's refresh supplies an automatic open when no names exist.
   outputs = {""}; selected = 0;
 }
-capture_probe_result_e probe_capture(const config_t &, std::optional<std::stop_token> = std::nullopt);
+capture_probe_result_e probe_capture(const config_t &, std::optional<std::stop_token> = std::nullopt, bool = true);
 ''' + function((root / 'src/video.cpp').read_text(), '  capture_probe_result_e probe_capture(') + r'''
 }
 int main() {
@@ -109,6 +109,7 @@ int main() {
   exact.capture_output = "virtual";
   assert(video::probe_capture(exact) == ready);
   assert(video::probe_capture(exact, std::stop_token {}) == source_not_ready);
+  assert(video::probe_capture(exact, std::stop_token {}, false) == ready);
   platf::backend_ready = true;
   assert(video::probe_capture(exact, std::stop_token {}) == ready);
   std::stop_source timeout;
@@ -129,7 +130,7 @@ int main() {
   });
   acquired.wait();
   std::stop_source contested;
-  auto capture = std::async(std::launch::async, [&] { return video::probe_capture(exact, contested.get_token()); });
+  auto capture = std::async(std::launch::async, [&] { return video::probe_capture(exact, contested.get_token(), false); });
   const auto while_contended = capture.wait_for(std::chrono::milliseconds(50));
   contested.request_stop();
   const auto promptly = capture.wait_for(std::chrono::seconds(1));
@@ -296,6 +297,12 @@ int main() {
  assert(independent);
  release_vendor.set_value();
  assert(reaped.wait_for(1s) == std::future_status::ready);
+ const auto deadline = std::chrono::steady_clock::now() + 1s;
+ while (encoder.probe_initialization_active.test(std::memory_order_acquire) &&
+        std::chrono::steady_clock::now() < deadline) {
+  std::this_thread::yield();
+ }
+ assert(!encoder.probe_initialization_active.test(std::memory_order_acquire));
 }
 '''
 
@@ -438,6 +445,7 @@ bool has_stream_session_activity() { return active; }
 bool selected_display_active = true, recovery_display_active = true, lose_display_during_open = false;
 bool physical_active = false, physical_capture_ready = false;
 bool can_restore_topology = true, shutdown_during_capture = false;
+bool snapshot_saved = true;
 bool deactivate_virtual_on_restore = false, encoder_uses_stop_token = false, encoder_deadline_expired = false;
 std::chrono::milliseconds creation_delay {};
 std::chrono::milliseconds selected_capture_delay {};
@@ -461,10 +469,11 @@ bool creation_ok = true, apply_ok = true, cache_ok = true, encoder_ok = true;
 namespace video {
 std::vector<capture_probe_result_e> results;
 std::optional<std::string> first_probed_output;
-capture_probe_result_e probe_capture(const config_t &config, std::optional<std::stop_token> backend_probe = std::nullopt) {
+capture_probe_result_e probe_capture(const config_t &config, std::optional<std::stop_token> backend_probe = std::nullopt,
+                                     bool wait_for_backend_ready = true) {
  assert(config.framerate == 60 && config.framerateX100 == 6000);
  if (config.capture_output == "physical-out") {
-  assert(backend_probe && config.capture_source == capture_source_e::exact_output && ::config::output == "physical-id");
+  assert(backend_probe && wait_for_backend_ready && config.capture_source == capture_source_e::exact_output && ::config::output == "physical-id");
   calls.push_back("physical capture");
   return physical_capture_ready ? capture_probe_result_e::ready : capture_probe_result_e::source_not_ready;
  }
@@ -496,8 +505,9 @@ bool clear_pending_virtual_apply(std::uint32_t id, const std::function<bool()> &
  if (pending_virtual_apply == id) pending_virtual_apply.reset();
  return true;
 }
-bool snapshot_current_display_state(const std::function<bool()> &cancelled, TestClock::time_point) {
- return !cancelled();
+bool snapshot_current_display_state(const std::function<bool()> &cancelled, TestClock::time_point, bool require_saved_snapshot) {
+ assert(require_saved_snapshot);
+ return snapshot_saved && !cancelled();
 }
 std::optional<std::vector<std::vector<std::string>>> capture_physical_topology() {
  if (physical_active) return std::vector<std::vector<std::string>>{{"physical-id"}};
@@ -704,6 +714,11 @@ int main() {
  explicit_virtual.output_name_override = " virtual-selection ";
  physical_active = physical_capture_ready = true;
  config::output = "physical-id";
+ snapshot_saved = false;
+ calls.clear();
+ auto unconfirmed_snapshot = begin_rtsp_capture_startup(explicit_virtual, true, TestClock::now());
+ assert(!unconfirmed_snapshot.physical_output && !unconfirmed_snapshot.snapshot_attempted && calls.empty());
+ snapshot_saved = true;
  auto explicit_startup = begin_rtsp_capture_startup(explicit_virtual, true, TestClock::now());
  assert(explicit_startup.physical_output == "physical-id" && explicit_startup.deadline() == TestClock::now() + 5s);
  explicit_virtual.requested_resolution_only = true;
@@ -734,6 +749,10 @@ int main() {
  auto with_physical = [](std::chrono::milliseconds already_elapsed) {
   return rtsp_capture_startup_t {TestClock::now() - already_elapsed, {{"physical-id"}}, "physical-id", [] { ++scheduled_monitors; }};
  };
+ auto assert_physical_fallback = [&](rtsp_capture_startup_t &startup, std::vector<video::capture_probe_result_e> results) {
+  const auto [accepted, output] = run_rtsp(startup, std::move(results));
+  assert(accepted && output == "physical-id");
+ };
  physical_active = physical_capture_ready = true;
  creation_delay = 2500ms;
  auto on_time = with_physical(2s);
@@ -743,7 +762,7 @@ int main() {
  assert(std::count(calls.begin(), calls.end(), "physical capture") == 0);
 
  auto too_late = with_physical(3500ms);
- assert(run_rtsp(too_late, {}).second == "physical-id");
+ assert_physical_fallback(too_late, {});
  assert(last_creation_deadline == too_late.started + 5s);
  assert(std::count(calls.begin(), calls.end(), "capture") == 0);
  assert(std::count(calls.begin(), calls.end(), "physical capture") == 1 && VDISPLAY::cancellations > 0);
@@ -752,20 +771,25 @@ int main() {
  creation_delay = 0ms;
  physical_active = false;
  const auto rollbacks_before = identity_rollbacks;
- assert(run_rtsp(recovery_fails, {source_not_ready}).second == "physical-id");
+ assert_physical_fallback(recovery_fails, {source_not_ready});
  assert(TestClock::now() < recovery_fails.deadline() && restored_topologies == 1);
  assert(identity_rollbacks == rollbacks_before + 1);
 
- physical_active = false;
+ auto pending_apply = with_physical(5s);
+ pending_apply.virtual_apply_attempted = true;
+ assert_physical_fallback(pending_apply, {});
+ assert(restored_topologies == 2 && !pending_apply.virtual_apply_attempted);
+
  can_restore_topology = false;
  auto restore_fails = with_physical(8s);
- assert(!run_rtsp(restore_fails, {}).first && restored_topologies == 2);
+ restore_fails.virtual_apply_attempted = true;
+ assert(!run_rtsp(restore_fails, {}).first && restored_topologies == 3);
  assert(std::count(calls.begin(), calls.end(), "physical capture") == 0);
- can_restore_topology = physical_active = true;
+ can_restore_topology = true;
 
  auto encoder_cache_miss = with_physical(5s);
  cache_ok = false;
- assert(run_rtsp(encoder_cache_miss, {}).second == "physical-id");
+ assert_physical_fallback(encoder_cache_miss, {});
  assert(encoder_uses_stop_token);
  cache_ok = true;
 

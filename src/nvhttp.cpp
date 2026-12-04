@@ -1708,6 +1708,7 @@ namespace nvhttp {
       std::optional<std::string> physical_output;
       std::function<void()> pending_recovery_monitor;
       bool snapshot_attempted = false;
+      bool virtual_apply_attempted = false;
 
       capture_clock::time_point deadline() const {
         return physical_output ? started + kVirtualDisplayFallbackBudget :
@@ -1738,7 +1739,9 @@ namespace nvhttp {
       // Classifying physical outputs can enumerate inactive devices. Preserve
       // the desktop before that query can activate a connected dummy plug.
       const auto deadline = started + kVirtualDisplayFallbackBudget;
-      startup.snapshot_attempted = display_helper_integration::snapshot_current_display_state(capture_shutdown_requested, deadline);
+      startup.snapshot_attempted = display_helper_integration::snapshot_current_display_state(
+        capture_shutdown_requested, deadline, true
+      );
       if (!startup.snapshot_attempted) {
         BOOST_LOG(warning) << "Display helper snapshot before capture preflight was not accepted.";
         return startup;
@@ -2452,7 +2455,7 @@ namespace nvhttp {
       }
       auto probe_session_capture = [&](std::optional<std::stop_token> backend_probe = std::nullopt) {
         if (!session->virtual_display) {
-          return video::probe_capture(capture_config);
+          return video::probe_capture(capture_config, backend_probe, false);
         }
 
         // A normal capture probe can succeed on the physical desktop while the
@@ -2504,32 +2507,39 @@ namespace nvhttp {
         physical_attempted = true;
         const auto deadline = capture_clock::now() + std::chrono::seconds(1);
         capture_deadline_stop_t probe_stop(deadline);
-        const auto cancelled = [&] { return capture_shutdown_requested() || probe_stop.token().stop_requested(); };
-        bool pending_cleared = false;
+        const auto cancelled = [&] {
+          return capture_shutdown_requested() || capture_clock::now() >= deadline || probe_stop.token().stop_requested();
+        };
         clear_adapter_hint();
-        const auto preferred = startup->physical_output.value_or(config::video.output_name);
+        if (startup->virtual_apply_attempted && (protected_peers || !startup->physical_output)) {
+          // Without a safe replacement topology the helper could still
+          // finish the previous virtual APPLY after we admit physical capture.
+          return false;
+        }
+        if (!display_helper_integration::clear_pending_virtual_apply(session->id, cancelled, deadline) || cancelled()) {
+          return false;
+        }
         if (!protected_peers && startup->physical_output &&
-            !display_device::active_display_name_for_device_id(*startup->physical_output)) {
-          // The attempted exclusive layout may have deactivated the desktop.
-          pending_cleared = display_helper_integration::clear_pending_virtual_apply(session->id, cancelled, deadline);
-          if (!pending_cleared || cancelled()) {
-            return false;
-          }
+            (startup->virtual_apply_attempted ||
+             !display_device::active_display_name_for_device_id(*startup->physical_output))) {
+          // A verified replacement APPLY supersedes the earlier virtual
+          // transaction once the helper's active mutation has settled.
           fallback_changed_topology = true;
           revert_display_configuration = true;
           if (!display_helper_integration::restore_physical_capture_topology(
                 startup->physical_topology, *startup->physical_output, cancelled, deadline)) {
             return false;
           }
+          startup->virtual_apply_attempted = false;
         }
         const auto topology = display_helper_integration::capture_physical_topology();
         if (!topology || cancelled()) {
           return false;
         }
         recheck_virtual_encoder = true;
+        const auto preferred = startup->physical_output.value_or(config::video.output_name);
         auto output = probe_physical_capture_output(capture_config, *topology, preferred, probe_stop.token(), true);
-        if (!output || cancelled() ||
-            (!pending_cleared && !display_helper_integration::clear_pending_virtual_apply(session->id, cancelled, deadline))) {
+        if (!output || cancelled()) {
           return false;
         }
         cancel_virtual_recovery();
@@ -2580,11 +2590,11 @@ namespace nvhttp {
         return true;
       }
       const auto probe_starting_display = [&] {
-        if (!startup || !session->virtual_display) {
+        if (!startup) {
           return probe_session_capture();
         }
         capture_deadline_stop_t probe_stop(startup->deadline());
-        if (std::exchange(recheck_virtual_encoder, false) &&
+        if (session->virtual_display && std::exchange(recheck_virtual_encoder, false) &&
             !video::has_successful_encoder_probe() && video::probe_encoders(probe_stop.token())) {
           return encoder_unavailable;
         }
@@ -2670,6 +2680,9 @@ namespace nvhttp {
         );
         if (!request) {
           return false;
+        }
+        if (startup) {
+          startup->virtual_apply_attempted = true;
         }
         session->display_config_preapplied = display_helper_integration::apply(
           *request,
@@ -6403,6 +6416,7 @@ namespace nvhttp {
         if (request) {
           // Wait for display setup when possible, but keep locked-desktop access
           // available when setup fails, times out, or is deferred until unlock.
+          capture_startup.virtual_apply_attempted = launch_session->virtual_display;
           const bool applied = display_helper_integration::apply(
             *request,
             nullptr,
@@ -7306,6 +7320,7 @@ namespace nvhttp {
 
         if (request) {
           // Display setup is best effort; a locked desktop must remain reachable.
+          capture_startup.virtual_apply_attempted = launch_session->virtual_display;
           const bool applied = display_helper_integration::apply(
             *request,
             nullptr,

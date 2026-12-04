@@ -140,12 +140,13 @@ namespace platf::display_helper_client {
   bool send_snapshot_current_and_wait(const std::string &json_payload = {}, int timeout_ms = 3000);
 
   // Bounded stream-start snapshot. Connection, write, and any v2 completion
-  // wait all share operation_deadline; legacy/unknown helpers remain
-  // dispatch-only.
+  // wait share operation_deadline. When confirmation is required, also try
+  // a tagged snapshot on an unknown connection and require its saved reply.
   bool send_snapshot_current_within(
     const std::string &json_payload,
     std::chrono::steady_clock::time_point operation_deadline,
-    std::function<bool()> cancellation_predicate = {});
+    std::function<bool()> cancellation_predicate = {},
+    bool require_saved_snapshot = false);
 
   // Reset helper-side persistence/state (best-effort)
   bool send_reset();

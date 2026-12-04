@@ -2089,7 +2089,8 @@ namespace platf::display_helper_client {
   bool send_snapshot_current_within(
     const std::string &json_payload,
     const std::chrono::steady_clock::time_point operation_deadline,
-    std::function<bool()> cancellation_predicate) {
+    std::function<bool()> cancellation_predicate,
+    bool require_saved_snapshot) {
     BOOST_LOG(debug) << "Display helper IPC: bounded SNAPSHOT_CURRENT request queued";
     // The snapshot shares the caller's stream-start budget while holding the
     // single response reader, so it keeps the same per-stage cap the unbounded
@@ -2117,6 +2118,9 @@ namespace platf::display_helper_client {
       return false;
     }
     const auto protocol = current_apply_response_protocol(session);
+    if (require_saved_snapshot && protocol == ApplyResponseProtocol::Legacy) {
+      return false;
+    }
     const auto cancelled = [session, wait_generation, operation_cancelled] {
       return operation_cancelled() ||
              !session_is_current(session) ||
@@ -2125,7 +2129,7 @@ namespace platf::display_helper_client {
 
     std::vector<uint8_t> payload;
     std::optional<std::uint64_t> request_id;
-    if (protocol == ApplyResponseProtocol::V2) {
+    if (protocol == ApplyResponseProtocol::V2 || require_saved_snapshot) {
       request_id = next_auxiliary_request_id().fetch_add(1, std::memory_order_relaxed);
       try {
         auto snapshot_json = nlohmann::json::parse(
@@ -2186,6 +2190,7 @@ namespace platf::display_helper_client {
             *request_id,
             cancelled
           )) {
+        remember_apply_response_protocol(session, ApplyResponseProtocol::V2);
         return *result;
       }
     }

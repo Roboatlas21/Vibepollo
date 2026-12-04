@@ -2993,7 +2993,8 @@ namespace display_helper_integration {
 
   bool snapshot_current_display_state(
     std::function<bool()> cancellation_predicate,
-    const std::chrono::steady_clock::time_point operation_deadline) {
+    const std::chrono::steady_clock::time_point operation_deadline,
+    bool require_saved_snapshot) {
     std::unique_lock<std::mutex> execution_lock(pending_apply_execution_mutex(), std::defer_lock);
     if (!lock_pending_apply_execution(execution_lock, cancellation_predicate, operation_deadline)) {
       return false;
@@ -3019,12 +3020,11 @@ namespace display_helper_integration {
     }
     BOOST_LOG(info) << "Display helper: sending SNAPSHOT_CURRENT request.";
     const auto payload = build_snapshot_exclude_payload();
-    // Wire behavior is selected from the helper that actually answered APPLY,
-    // not from a configuration value that may have changed while a helper was
-    // being reused. An unknown connection dispatches in pipe order; APPLY has
-    // its own pre-apply baseline fallback if that snapshot is not yet saved.
-    const bool bounded =
-      operation_deadline != std::chrono::steady_clock::time_point::max();
+    // Select wire behavior from the live helper. Where the caller will
+    // enumerate devices immediately afterward, it needs a saved snapshot.
+    // Other callers can queue a snapshot ahead of their own APPLY.
+    const bool bounded = require_saved_snapshot ||
+                         operation_deadline != std::chrono::steady_clock::time_point::max();
     const bool v2_helper =
       !bounded &&
       platf::display_helper_client::uses_v2_response_protocol();
@@ -3033,7 +3033,8 @@ namespace display_helper_integration {
         platf::display_helper_client::send_snapshot_current_within(
           payload,
           operation_deadline,
-          cancellation_predicate
+          cancellation_predicate,
+          require_saved_snapshot
         ) :
         (v2_helper ?
            platf::display_helper_client::send_snapshot_current_and_wait(payload) :

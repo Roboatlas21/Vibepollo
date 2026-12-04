@@ -7376,6 +7376,13 @@ namespace video {
           } else
 #endif
           {
+#ifdef _WIN32
+            // The probe mutex serializes callers. A detached vendor call can
+            // still own this encoder after its caller released that mutex.
+            if (encoder.probe_initialization_active.test(std::memory_order_acquire)) {
+              return util::false_v<util::optional_t<int>>;
+            }
+#endif
             auto encode_device = make_encode_device(*disp, encoder, config);
             if (encode_device && !cancelled()) {
               amf::lifecycle::initialization_failure_e failure = amf::lifecycle::initialization_failure_e::device_or_capture;
@@ -7514,7 +7521,8 @@ namespace video {
 #ifdef _WIN32
   capture_probe_result_e probe_capture(
     const config_t &config,
-    std::optional<std::stop_token> backend_probe
+    std::optional<std::stop_token> backend_probe,
+    bool wait_for_backend_ready
   ) {
     const auto cancelled = [&] { return backend_probe && backend_probe->stop_requested(); };
     std::unique_lock lock(encoder_probe_mutex, std::defer_lock);
@@ -7560,7 +7568,7 @@ namespace video {
     }
     auto display = platf::display(type, outputs[selected], config);
     if (display) {
-      if (backend_probe) {
+      if (backend_probe && wait_for_backend_ready) {
         const auto windows_display = std::dynamic_pointer_cast<platf::dxgi::display_base_t>(display);
         if (windows_display && !windows_display->probe_capture_ready(*backend_probe)) {
           return capture_probe_result_e::source_not_ready;
