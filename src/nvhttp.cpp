@@ -2503,37 +2503,33 @@ namespace nvhttp {
             // Preserve newly attached outputs, including their clone group when
             // it contains a saved physical monitor. Probe only known physical IDs.
             for (const auto &group : *current) {
-              std::vector<std::string> additions;
+              std::vector<std::string> live_clone;
+              bool has_new_output = false;
               for (const auto &id : group) {
                 const auto saved = std::find_if(replacement_topology.begin(), replacement_topology.end(), [&](const auto &existing) {
                   return std::find(existing.begin(), existing.end(), id) != existing.end();
                 });
-                if (saved != replacement_topology.end()) continue;
-                const auto managed = VDISPLAY::is_any_managed_virtual_display_output(id);
-                if (managed == true) continue;
-                additions.push_back(id);
-                if (managed == false) candidates.push_back(id);
+                if (saved == replacement_topology.end()) {
+                  const auto managed = VDISPLAY::is_any_managed_virtual_display_output(id);
+                  if (managed == true) continue;
+                  if (managed == false) candidates.push_back(id);
+                  has_new_output = true;
+                }
+                live_clone.push_back(id);
               }
-              if (additions.empty()) continue;
+              if (!has_new_output) continue;
+              // Move only the saved outputs that share this live clone group.
               auto destination = replacement_topology.end();
-              for (auto saved = replacement_topology.begin(); saved != replacement_topology.end();) {
-                const bool shares_clone = std::ranges::any_of(*saved, [&](const auto &id) {
-                  return std::find(group.begin(), group.end(), id) != group.end();
+              for (auto saved = replacement_topology.begin(); saved != replacement_topology.end(); ++saved) {
+                const auto moved = std::erase_if(*saved, [&](const auto &id) {
+                  return std::find(live_clone.begin(), live_clone.end(), id) != live_clone.end();
                 });
-                if (!shares_clone) {
-                  ++saved;
-                } else if (destination == replacement_topology.end()) {
-                  destination = saved++;
-                } else {
-                  destination->insert(destination->end(), saved->begin(), saved->end());
-                  saved = replacement_topology.erase(saved);
+                if (moved != 0 && destination == replacement_topology.end()) {
+                  destination = saved->empty() ? saved : std::next(saved);
                 }
               }
-              if (destination == replacement_topology.end()) {
-                replacement_topology.push_back(std::move(additions));
-              } else {
-                destination->insert(destination->end(), additions.begin(), additions.end());
-              }
+              replacement_topology.insert(destination, std::move(live_clone));
+              std::erase_if(replacement_topology, [](const auto &saved) { return saved.empty(); });
             }
             probe_live_desktop = !physical_fallback->display_apply_pending && *current == replacement_topology;
           }
@@ -2653,6 +2649,7 @@ namespace nvhttp {
       const auto initial = virtual_startup_failed ? display_unavailable :
                              (encoder_probe_failed ? encoder_unavailable : probe_session_capture(virtual_deadline));
       if (capture_shutdown_requested()) return false;
+      if (initial == ready) return true;
       const bool short_deadline_expired = virtual_requested && can_fall_back && physical_fallback->physical_capture_ready &&
                                           capture_clock::now() >= virtual_deadline;
       if (short_deadline_expired) {
@@ -2774,7 +2771,7 @@ namespace nvhttp {
         const auto retry = probe_session_capture(deadline);
         // Ordinary secure-desktop/IPC failures can still use runtime retry.
         // After a failed physical probe require a verified frame from recovery.
-        if (!cancelled() && (retry == ready || (retry == capture_failed && !physical_attempted))) {
+        if (!capture_shutdown_requested() && (retry == ready || (!cancelled() && retry == capture_failed && !physical_attempted))) {
           if (startup_encoder_failed) *startup_encoder_failed = false;
           return true;
         }

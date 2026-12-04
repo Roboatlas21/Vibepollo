@@ -394,15 +394,15 @@ namespace VDISPLAY_SUDOVDA {
       g_watchdog_fail_cb = fail_cb;
     }
 
-    void dispatch_watchdog_fail_cb(std::shared_ptr<const std::function<void()>> fail_cb, std::uint64_t watchdog_generation) {
+    bool dispatch_watchdog_fail_cb(std::shared_ptr<const std::function<void()>> fail_cb, std::uint64_t watchdog_generation) {
       if (!fail_cb || !*fail_cb) {
-        return;
+        return false;
       }
       bool expected = false;
       if (!g_watchdog_failure_callback_pending.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         // A callback is already closing this driver. Replacing it would make
         // the watchdog wait on a callback that may itself be joining it.
-        return;
+        return false;
       }
 
       if (!watchdog_failure_callbacks().start(
@@ -437,7 +437,9 @@ namespace VDISPLAY_SUDOVDA {
           )) {
         g_watchdog_failure_callback_pending.store(false, std::memory_order_release);
         BOOST_LOG(error) << "SudoVDA watchdog: failed to queue failure callback.";
+        return false;
       }
+      return true;
     }
 
     bool should_skip_restart_attempt(std::chrono::steady_clock::time_point now, std::chrono::milliseconds &cooldown_remaining) {
@@ -3606,11 +3608,10 @@ namespace VDISPLAY_SUDOVDA {
         }
 
         if (!PingDriver(ping_handle)) {
-          fail_count += 1;
-          if (fail_count > 3) {
+          if (fail_count < 4) ++fail_count;
+          if (fail_count == 4 && dispatch_watchdog_fail_cb(failure_cb, watchdog_generation)) {
             close_ping_handle();
             BOOST_LOG(error) << "SudoVDA watchdog ping failed repeatedly; dispatching failure recovery.";
-            dispatch_watchdog_fail_cb(failure_cb, watchdog_generation);
             return;
           }
         } else {

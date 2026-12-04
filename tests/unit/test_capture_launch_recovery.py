@@ -439,10 +439,18 @@ bool recovery_at_capacity = false, recovery_catalog_rejected = false;
 bool lose_physical_after_sample = false;
 bool activate_monitor_after_sample = false;
 bool merge_live_clones_after_sample = false;
+bool split_saved_clones_after_sample = false;
+bool finish_probe_at_deadline = false;
 bool sampling_desktop = false;
 struct capture_clock : std::chrono::steady_clock {
  static inline time_point time;
- static time_point now() { return time; }
+ static inline std::chrono::milliseconds advance_after_read {};
+ static time_point now() {
+  const auto current = time;
+  time += advance_after_read;
+  advance_after_read = {};
+  return current;
+ }
 };
 std::chrono::milliseconds creation_time {0};
 std::chrono::milliseconds startup_elapsed {0};
@@ -472,6 +480,7 @@ std::optional<std::string> active_display_name_for_device_id(const std::string &
  if (device_id == "selected-virtual" && selected_display_active) {
   if (selected_output_probed) {
    capture_clock::time += selected_output_lookup_delay;
+   if (finish_probe_at_deadline) capture_clock::advance_after_read = std::chrono::milliseconds(1);
    selected_output_probed = false;
   }
   return "selected-display";
@@ -526,7 +535,9 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<platf
   first_probed_output = config.capture_source == capture_source_e::exact_output ? config.capture_output : std::nullopt;
  }
  if (config.capture_output == "selected-display" && lose_display_during_open) selected_display_active = false;
- if (config.capture_output == "selected-display" && selected_output_lookup_delay.count() > 0) selected_output_probed = true;
+ if (config.capture_output == "selected-display" && (selected_output_lookup_delay.count() > 0 || finish_probe_at_deadline)) {
+  selected_output_probed = true;
+ }
  auto result = results.front(); results.erase(results.begin()); return result;
 }
 bool clear_pending_virtual_display_adapter_hint(unsigned) { calls.push_back("clear_hint"); return true; }
@@ -661,6 +672,9 @@ int main() {
    topology.front().push_back("physical-3");
    topology.pop_back();
   }
+  if (split_saved_clones_after_sample) {
+   display_helper_integration::desktop = display_helper_integration::topology_t{{"physical-1"}, {"physical-2", "physical-3"}};
+  }
   if (lose_physical_after_sample) physical_active = false;
   capture_clock::time += startup_elapsed;
   const auto result = recover_failed_capture_for_session(session, audio, output, hint, may_change, false, revert, &rearm, true, sample ? &fallback : nullptr, &encoder_failed);
@@ -739,6 +753,12 @@ int main() {
  auto run_with_desktop = [&](std::vector<video::capture_probe_result_e> results, bool encoder_failed = false) {
   return run(std::move(results), true, false, false, true, "selected-virtual", true, encoder_failed);
  };
+ finish_probe_at_deadline = true;
+ startup_elapsed = std::chrono::milliseconds(4999);
+ assert(run_with_desktop({ready, ready}) && !last_physical_fallback);
+ assert((calls == std::vector<std::string>{"capture"}));
+ finish_probe_at_deadline = false;
+ startup_elapsed = std::chrono::milliseconds(0);
  assert(run_with_desktop({ready}, true) && last_physical_fallback);
  assert((calls == std::vector<std::string>{"clear_hint", "physical_apply", "physical_encoder", "capture"}));
  using display_helper_integration::topology_t;
@@ -755,6 +775,11 @@ int main() {
  assert(run_with_desktop({ready}, true) && last_physical_fallback);
  assert((display_helper_integration::applied_physical_topology == topology_t{{"physical-1", "physical-2", "physical-3"}}));
  merge_live_clones_after_sample = false;
+ display_helper_integration::desktop = topology_t{{"physical-1", "physical-2", "selected-virtual"}, {"other-vdd"}};
+ split_saved_clones_after_sample = true;
+ assert(run_with_desktop({ready}, true) && last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
+ split_saved_clones_after_sample = false;
  display_helper_integration::desktop = topology_t{{"physical-1", "selected-virtual"}, {"other-vdd"}, {"physical-2"}};
  assert(run_with_desktop({no_frame, no_frame, ready}) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "create") == 1);
