@@ -67,9 +67,11 @@ struct mem_type_e { static constexpr int dxgi = 1; };
 bool capture_opens = false, missing = true;
 int attempts = 0;
 std::string attempted_output;
-auto display(int, const std::string &output, const video::config_t &) {
+std::optional<adapter_id_t> attempted_adapter;
+auto display(int, const std::string &output, const video::config_t &, std::optional<adapter_id_t> adapter) {
   ++attempts;
   attempted_output = output;
+  attempted_adapter = adapter;
   dxgi::capture_initialization_display_unavailable = missing || output == "missing";
   return capture_opens && output != "missing" ? std::make_shared<display_t>() : std::shared_ptr<display_t>{};
 }
@@ -106,6 +108,7 @@ int main() {
   exact.capture_output = "virtual";
   assert(video::probe_capture(exact) == ready);
   assert(video::probe_capture(exact, platf::adapter_id_t{1, 2}) == ready);
+  assert((platf::attempted_adapter == platf::adapter_id_t{1, 2}));
   assert(video::probe_capture(exact, platf::adapter_id_t{3, 4}) == capture_failed);
   platf::display_t::frame_ready = false;
   assert(video::probe_capture(exact, std::nullopt, std::stop_token{}) == no_frame);
@@ -169,6 +172,42 @@ int main() {
  std::stop_source cancellation;
  session.stop_during_initialize = &cancellation;
  assert(!probe_wgc_capture(&session, 1920, 1080, cancellation.get_token()) && session.stopped);
+}
+'''
+
+dxgi_readiness = common + r'''
+enum class capture_e { ok, timeout, reinit };
+struct DXGI_OUTDUPL_FRAME_INFO {
+ int AccumulatedFrames = 0;
+ struct { int QuadPart = 0; } LastPresentTime;
+};
+struct resource_t {
+ using pointer = int *;
+ pointer value;
+ explicit operator bool() const { return value != nullptr; }
+};
+struct duplication_t {
+ int wait_count = 0, released = 0, desktop_frame_at = 0;
+ capture_e status = capture_e::ok;
+ bool probe_capture_ready(std::stop_token stop);
+ capture_e next_frame(DXGI_OUTDUPL_FRAME_INFO &info, std::chrono::milliseconds timeout, resource_t::pointer *frame) {
+  assert(timeout == std::chrono::milliseconds(50));
+  ++wait_count;
+  info.AccumulatedFrames = desktop_frame_at != 0 && wait_count >= desktop_frame_at;
+  *frame = &desktop_frame_at;
+  return status;
+ }
+ capture_e release_frame() { ++released; return capture_e::ok; }
+};
+''' + function((root / 'src/platform/windows/display_base.cpp').read_text(), '  bool duplication_t::probe_capture_ready(') + r'''
+int main() {
+ duplication_t duplication;
+ assert(!duplication.probe_capture_ready({}) && duplication.released == 1); // Cursor-only update.
+ std::stop_source stop;
+ duplication.desktop_frame_at = 3;
+ assert(duplication.probe_capture_ready(stop.get_token()) && duplication.released == 3);
+ stop.request_stop();
+ assert(!duplication.probe_capture_ready(stop.get_token()) && duplication.wait_count == 3);
 }
 '''
 
@@ -288,6 +327,8 @@ bool selected_display_active = true, recovery_display_active = true, lose_displa
 bool physical_active = false, topology_applied = true, restoring = false;
 bool second_physical_active = false, desktop_can_capture = true, restore_clears_on_disarm = false;
 bool lose_physical_after_sample = false;
+bool activate_monitor_after_sample = false;
+bool sampling_desktop = false;
 struct capture_clock : std::chrono::steady_clock {
  static inline time_point time;
  static time_point now() { return time; }
@@ -345,7 +386,8 @@ std::optional<std::string> first_probed_output;
 capture_probe_result_e probe_capture(const config_t &config, std::optional<platf::adapter_id_t> adapter = std::nullopt,
                                     std::optional<std::stop_token> stop = std::nullopt) {
  assert(config.framerate == 60 && config.framerateX100 == 6000);
- if (stop && !adapter && config.capture_output && config.capture_output->starts_with("physical-name-")) {
+ if (sampling_desktop) {
+  assert(stop && adapter && config.capture_source == capture_source_e::exact_output);
   return desktop_can_capture ? capture_probe_result_e::ready : capture_probe_result_e::capture_failed;
  }
  calls.push_back("capture"); assert(!results.empty());
@@ -382,6 +424,7 @@ struct ApplyVerificationTicket { bool mutation_possible = false; };
 enum class DisplayApplyAction { Apply };
 using topology_t = std::vector<std::vector<std::string>>;
 std::optional<topology_t> desktop = topology_t{{"physical-1", "selected-virtual"}, {"other-vdd"}, {"physical-2"}};
+topology_t applied_physical_topology;
 auto capture_current_topology() { return desktop; }
 struct device_t { std::string m_device_id, m_display_name; };
 std::optional<std::vector<device_t>> enumerate_devices() {
@@ -398,7 +441,7 @@ bool restore_in_progress(const std::function<bool()> &, std::chrono::steady_cloc
 bool apply(const DisplayApplyRequest &request, void *, const std::function<bool()> &, ApplyRetryPolicy, std::chrono::steady_clock::time_point) {
  assert(request.configuration->m_device_id == "physical-2" || request.configuration->m_device_id == "physical-1");
  assert(request.configuration->m_device_prep == display_device::SingleDisplayConfiguration::DevicePreparation::EnsureActive);
- assert((request.topology.topology == topology_t{{"physical-1"}, {"physical-2"}}));
+ applied_physical_topology = request.topology.topology;
  calls.push_back("physical_apply");
  return physical_active = topology_applied;
 }
@@ -473,7 +516,12 @@ int main() {
   capture_clock::time = {};
   last_recovery_deadline = {};
   rtsp_physical_fallback_t fallback {capture_clock::now() + display_helper_integration::kStreamStartApplyVerificationTimeout};
-  if (sample) fallback.remember_desktop(*session);
+  if (sample) {
+   sampling_desktop = true;
+   fallback.remember_desktop(*session);
+   sampling_desktop = false;
+  }
+  if (activate_monitor_after_sample) display_helper_integration::desktop->back().push_back("physical-3");
   if (lose_physical_after_sample) physical_active = false;
   capture_clock::time += startup_elapsed;
   const auto result = recover_failed_capture_for_session(session, audio, output, hint, may_change, false, revert, &rearm, true, sample ? &fallback : nullptr, &encoder_failed);
@@ -545,6 +593,13 @@ int main() {
  };
  assert(run_with_desktop({ready}, true) && last_physical_fallback);
  assert((calls == std::vector<std::string>{"clear_hint", "physical_apply", "physical_encoder", "capture"}));
+ using display_helper_integration::topology_t;
+ assert((display_helper_integration::applied_physical_topology == topology_t{{"physical-1"}, {"physical-2"}}));
+ activate_monitor_after_sample = true;
+ assert(run_with_desktop({ready}, true) && last_physical_fallback);
+ assert((display_helper_integration::applied_physical_topology == topology_t{{"physical-1"}, {"physical-2", "physical-3"}}));
+ activate_monitor_after_sample = false;
+ display_helper_integration::desktop->back().pop_back();
  assert(run_with_desktop({no_frame, no_frame, ready}) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "create") == 1);
  selected_display_active = false;
@@ -839,7 +894,7 @@ assert (root / 'src/main.cpp').read_text().count('VDISPLAY::ensure_display(requi
 
 with tempfile.TemporaryDirectory(prefix='capture-launch-recovery-') as directory:
     directory = Path(directory)
-    for name, program in [('classification', classification), ('WGC readiness', wgc_readiness), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
+    for name, program in [('classification', classification), ('WGC readiness', wgc_readiness), ('DXGI readiness', dxgi_readiness), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
         source = directory / f'{name}.cpp'
         binary = directory / name
         source.write_text(program)

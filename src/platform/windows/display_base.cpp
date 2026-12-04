@@ -365,6 +365,24 @@ namespace platf::dxgi {
     }
   }
 
+  bool duplication_t::probe_capture_ready(std::stop_token stop) {
+    while (!stop.stop_requested()) {
+      DXGI_OUTDUPL_FRAME_INFO info {};
+      resource_t::pointer frame_pointer {};
+      const auto status = next_frame(info, std::chrono::milliseconds(50), &frame_pointer);
+      resource_t frame {frame_pointer};
+      if (status == capture_e::ok) {
+        const bool desktop_frame = frame && (info.AccumulatedFrames != 0 || info.LastPresentTime.QuadPart != 0);
+        if (release_frame() != capture_e::ok) return false;
+        if (desktop_frame) return !stop.stop_requested();
+      } else if (status != capture_e::timeout) {
+        return false;
+      }
+      if (!stop.stop_possible()) break;
+    }
+    return false;
+  }
+
   capture_e duplication_t::reset(dup_t::pointer dup_p) {
     auto capture_status = release_frame();
 

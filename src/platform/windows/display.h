@@ -382,6 +382,7 @@ namespace platf::dxgi {
 
     int init(display_base_t *display, const ::video::config_t &config);
     capture_e next_frame(DXGI_OUTDUPL_FRAME_INFO &frame_info, std::chrono::milliseconds timeout, resource_t::pointer *res_p);
+    bool probe_capture_ready(std::stop_token stop);
     capture_e reset(dup_t::pointer dup_p = dup_t::pointer());
     capture_e release_frame();
 
@@ -393,6 +394,7 @@ namespace platf::dxgi {
    */
   class display_ddup_ram_t: public display_ram_t {
   public:
+    bool probe_capture_ready(std::stop_token stop) override { return dup.probe_capture_ready(stop); }
     int init(
       const ::video::config_t &config,
       const std::string &display_name,
@@ -410,6 +412,7 @@ namespace platf::dxgi {
    */
   class display_ddup_vram_t: public display_vram_t {
   public:
+    bool probe_capture_ready(std::stop_token stop) override { return dup.probe_capture_ready(stop); }
     int init(
       const ::video::config_t &config,
       const std::string &display_name,

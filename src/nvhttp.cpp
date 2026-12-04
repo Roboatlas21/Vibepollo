@@ -1703,8 +1703,11 @@ namespace nvhttp {
         for (auto id = candidates.begin(); id != candidates.end() && !stop.token().stop_requested(); ++id) {
           const auto name = display_device::active_display_name_for_device_id(*id);
           if (!name) continue;
+          const auto adapter = platf::resolve_output_adapter(*name);
+          if (!adapter) continue;
+          const platf::adapter_id_t adapter_id {adapter.luid->HighPart, adapter.luid->LowPart};
           capture_config.capture_output = *name;
-          if (video::probe_capture(capture_config, std::nullopt, stop.token()) == video::capture_probe_result_e::ready &&
+          if (video::probe_capture(capture_config, adapter_id, stop.token()) == video::capture_probe_result_e::ready &&
               capture_clock::now() < deadline && display_device::active_display_name_for_device_id(*id) == name) {
             physical_capture_ready = true;
             std::rotate(candidates.begin(), id, id + 1);
@@ -2459,11 +2462,38 @@ namespace nvhttp {
         };
         if (cancelled() || display_helper_integration::restore_in_progress(cancelled, deadline)) return false;
         auto candidates = physical_fallback->candidates;
+        auto replacement_topology = physical_fallback->topology;
         bool probe_live_desktop = false;
-        if (!physical_fallback->display_apply_pending && can_fall_back) {
-          const auto current = display_helper_integration::capture_current_topology();
-          probe_live_desktop = current && *current == physical_fallback->topology;
-        } else if (!can_fall_back) {
+        if (can_fall_back) {
+          if (const auto current = display_helper_integration::capture_current_topology()) {
+            probe_live_desktop = !physical_fallback->display_apply_pending && *current == replacement_topology;
+            // Preserve newly attached outputs, including their clone group when
+            // it contains a saved physical monitor. Probe only known physical IDs.
+            for (const auto &group : *current) {
+              auto destination = replacement_topology.end();
+              std::vector<std::string> additions;
+              for (const auto &id : group) {
+                const auto saved = std::find_if(replacement_topology.begin(), replacement_topology.end(), [&](const auto &existing) {
+                  return std::find(existing.begin(), existing.end(), id) != existing.end();
+                });
+                if (saved != replacement_topology.end()) {
+                  if (destination == replacement_topology.end()) destination = saved;
+                } else {
+                  const auto managed = VDISPLAY::is_any_managed_virtual_display_output(id);
+                  if (managed == true) continue;
+                  additions.push_back(id);
+                  if (managed == false) candidates.push_back(id);
+                }
+              }
+              if (additions.empty()) continue;
+              if (destination == replacement_topology.end()) {
+                replacement_topology.push_back(std::move(additions));
+              } else {
+                destination->insert(destination->end(), additions.begin(), additions.end());
+              }
+            }
+          }
+        } else {
           probe_live_desktop = true;
           if (const auto devices = display_helper_integration::enumerate_devices()) {
             for (const auto &device : *devices) {
@@ -2502,7 +2532,7 @@ namespace nvhttp {
         request.action = display_helper_integration::DisplayApplyAction::Apply;
         request.configuration.emplace();
         request.configuration->m_device_prep = display_device::SingleDisplayConfiguration::DevicePreparation::EnsureActive;
-        request.topology.topology = physical_fallback->topology;
+        request.topology.topology = std::move(replacement_topology);
         if (!probe_live_desktop) revert_display_configuration = true;
         std::string device_id;
         auto physical_config = capture_config;

@@ -4635,7 +4635,7 @@ namespace VDISPLAY_SUDOVDA {
         return std::nullopt;
       }
 
-      if (open_vdisplay_device_with_status(stop_token, allow_reinstall) != DRIVER_STATUS::OK) {
+      if (!open_driver()) {
         BOOST_LOG(warning) << "Failed to re-open SudoVDA driver after recovery.";
         return std::nullopt;
       }

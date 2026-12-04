@@ -3022,8 +3022,10 @@ namespace video {
     std::optional<std::string> required_output = std::nullopt,
     const std::size_t consecutive_failures = 0,
     [[maybe_unused]] const config_t *capture_config = nullptr,
-    const bool require_exact_output = false
+    const bool require_exact_output = false,
+    std::optional<platf::adapter_id_t> *capture_adapter = nullptr
   ) {
+    if (capture_adapter) capture_adapter->reset();
     const auto runtime_output_override = config::runtime_output_name_override();
     const bool log_failure = policy::should_log_display_retry(consecutive_failures);
 #ifdef _WIN32
@@ -3036,8 +3038,11 @@ namespace video {
           return false;
         }
         if (const auto output = display_device::active_display_name_for_device_id(*pin)) {
-          display_names.push_back(*output);
-          current_display_index = 0;
+          if (const auto adapter = platf::resolve_output_adapter(*output)) {
+            if (capture_adapter) *capture_adapter = adapter_id_from_luid(*adapter.luid);
+            display_names.push_back(*output);
+            current_display_index = 0;
+          }
         }
         return true;
       }
@@ -3405,7 +3410,9 @@ namespace video {
       const auto exact_output = capture_config.capture_source == capture_source_e::exact_output;
       const auto required_output = exact_output ? capture_config.capture_output : std::nullopt;
       const bool log_display_retry = policy::should_log_display_retry(display_retry_failures);
-      if (!refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, required_output, display_retry_failures, &capture_config, exact_output)) return;
+      std::optional<platf::adapter_id_t> capture_adapter;
+      if (!refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, required_output,
+                           display_retry_failures, &capture_config, exact_output, &capture_adapter)) return;
 
       const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
         capture_config.capture_source == capture_source_e::active_output ?
@@ -3435,7 +3442,7 @@ namespace video {
         BOOST_LOG(info) << "Capture worker selecting source=" << static_cast<int>(capture_config.capture_source)
                         << " output='" << display_names[display_p] << "'.";
       }
-      disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_config);
+      disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_config, capture_adapter);
       if (disp) {
         disp->recovery_capture_instance = capture_recovery::observations().begin_capture();
         break;
@@ -3816,12 +3823,13 @@ namespace video {
               }
               const auto exact_output = capture_ctxs.front().config.capture_source == capture_source_e::exact_output;
               const auto required_output = exact_output ? capture_ctxs.front().config.capture_output : std::nullopt;
+              std::optional<platf::adapter_id_t> capture_adapter;
               if (!refresh_displays(
                 encoder.platform_formats->dev_type,
                 display_names,
                 display_p,
                 required_output,
-                display_retry_failures, &producer_config, exact_output
+                display_retry_failures, &producer_config, exact_output, &capture_adapter
               )) return;
 
               const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
@@ -3851,7 +3859,7 @@ namespace video {
               }
 
               // reset_display() will sleep between retries
-              reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], producer_config);
+              reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], producer_config, capture_adapter);
               if (disp) {
                 if (!exact_output) {
                   proc::proc.display_name = display_names[display_p];
@@ -6347,12 +6355,13 @@ namespace video {
       }
       const auto exact_output = synced_session_ctxs.front()->config.capture_source == capture_source_e::exact_output;
       const auto required_output = exact_output ? synced_session_ctxs.front()->config.capture_output : std::nullopt;
+      std::optional<platf::adapter_id_t> capture_adapter;
       if (!refresh_displays(
         encoder.platform_formats->dev_type,
         display_names,
         display_p,
         required_output,
-        display_retry_failures, &synced_session_ctxs.front()->config, exact_output
+        display_retry_failures, &synced_session_ctxs.front()->config, exact_output, &capture_adapter
       )) return encode_e::error;
 
       const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
@@ -6382,7 +6391,7 @@ namespace video {
       }
 
       // reset_display() will sleep between retries
-      reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], synced_session_ctxs.front()->config);
+      reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], synced_session_ctxs.front()->config, capture_adapter);
       if (disp) {
         break;
       }
@@ -7493,7 +7502,7 @@ namespace video {
     }
     // Match normal capture selection and adapter policy. Never publish a probe
     // as a live capture instance or retain its backend across RTSP admission.
-    auto display = platf::display(type, outputs[selected], config);
+    auto display = platf::display(type, outputs[selected], config, physical_adapter);
     if (display) {
       if (physical_adapter && display->capture_adapter_id() != physical_adapter) {
         return capture_probe_result_e::capture_failed;
