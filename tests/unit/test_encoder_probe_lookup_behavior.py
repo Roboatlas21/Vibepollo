@@ -261,9 +261,11 @@ int main() {
   state.pending_virtual_display_adapter_hint = a;
   const auto physical_target = resolve_probe_target();
   assert(physical_target.display_name == "physical-display");
+  assert(!physical_target.pinned_physical_output_missing);
   assert(physical_target.required_adapter == (platf::adapter_id_t{0, 2}));
   assert(build_probe_cache_key().adapter_identity == "luid=0:2");
   display_device::physical_name.reset();
+  assert(resolve_probe_target().pinned_physical_output_missing);
   assert(!build_probe_cache_key().adapter_identity_resolved);
   assert(platf::dxgi::capture_tests == 0);
 }

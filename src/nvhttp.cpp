@@ -2442,6 +2442,7 @@ namespace nvhttp {
       const bool can_fall_back = may_fall_back && !physical_fallback->candidates.empty();
       bool physical_attempted = false;
       bool physical_probe_allowed = true;
+      bool physical_probe_timed_out = false;
       auto physical_budget = std::chrono::duration_cast<capture_clock::duration>(std::chrono::seconds(2));
       const auto try_physical_fallback = [&] {
         if (!may_fall_back || !physical_probe_allowed) return false;
@@ -2477,7 +2478,9 @@ namespace nvhttp {
         physical_attempted = true;
         physical_probe_allowed = false;
         auto account_for_physical_probe = util::fail_guard([&] {
-          physical_budget -= std::min(physical_budget, capture_clock::now() - started);
+          const auto finished = capture_clock::now();
+          physical_budget -= std::min(physical_budget, finished - started);
+          physical_probe_timed_out |= finished >= deadline;
         });
 
         if (retained_rearm) *retained_rearm = {};
@@ -2523,11 +2526,19 @@ namespace nvhttp {
           const auto remaining = deadline - capture_clock::now();
           const auto reserve = remaining_candidates == 0 ? capture_clock::duration::zero() :
             std::min(remaining / 2, std::chrono::duration_cast<capture_clock::duration>(std::chrono::milliseconds(500)));
-          capture_deadline_stop_t stop(deadline - reserve);
-          if (video::probe_startup_encoder(stop.token(), adapter_id) || stop.token().stop_requested() || cancelled()) continue;
+          const auto probe_deadline = deadline - reserve;
+          capture_deadline_stop_t stop(probe_deadline);
+          const auto probe_expired = [&] {
+            const bool expired = capture_clock::now() >= probe_deadline;
+            physical_probe_timed_out |= expired;
+            return expired || stop.token().stop_requested() || capture_shutdown_requested();
+          };
+          const int encoder_result = video::probe_startup_encoder(stop.token(), adapter_id);
+          if (probe_expired() || encoder_result != 0) continue;
           physical_config.capture_output = *output;
-          if (video::probe_capture(physical_config, adapter_id, stop.token()) == ready &&
-              display_device::active_display_name_for_device_id(candidate) == output && !stop.token().stop_requested() && !cancelled()) {
+          const auto result = video::probe_capture(physical_config, adapter_id, stop.token());
+          if (!probe_expired() && result == ready &&
+              display_device::active_display_name_for_device_id(candidate) == output && !probe_expired()) {
             device_id = candidate;
             break;
           }
@@ -2639,9 +2650,11 @@ namespace nvhttp {
         reserve_normal_identity,
         physical_fallback
       );
-      // A newly created virtual output can change physical capture readiness.
-      // Keep both physical probes inside their original fallback budget.
-      if (session->virtual_display && !session->virtual_display_failed) physical_probe_allowed = true;
+      // Creation can change capture readiness. A timed-out monitor can also
+      // become ready during this retry, even if virtual creation failed.
+      if ((session->virtual_display && !session->virtual_display_failed) || physical_probe_timed_out) {
+        physical_probe_allowed = true;
+      }
       if (cancelled() || session->virtual_display_device_id.empty() || session->virtual_display_failed || !session->virtual_display || session->normal_vdd_capacity_rejected || !session->virtual_display_catalog_error.empty()) {
         return try_physical_fallback();
       }

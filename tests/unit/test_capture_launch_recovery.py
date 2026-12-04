@@ -567,13 +567,16 @@ int main() {
  selected_display_active = true;
  assert(!run_with_desktop({capture_failed, capture_failed}) && !last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 1);
+ using namespace std::chrono_literals;
+ physical_probe_times = {1500ms, 200ms};
+ assert(run_with_desktop({capture_failed, capture_failed, ready}) && last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
  creation_ok = true;
  assert(!run_with_desktop({capture_failed, capture_failed, capture_failed, capture_failed}) && !last_physical_fallback);
  assert(run_with_desktop({capture_failed, capture_failed, capture_failed, ready}) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
- using namespace std::chrono_literals;
  creation_time = 2500ms;
- physical_probe_times = {1500ms, 250ms};
+ physical_probe_times = {1500ms, 200ms};
  assert(run_with_desktop({capture_failed, capture_failed, capture_failed, ready}) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
  creation_time = std::chrono::milliseconds(0);

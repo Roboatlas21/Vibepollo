@@ -432,6 +432,7 @@ namespace video {
       std::string display_name;
       std::optional<platf::adapter_id_t> required_adapter;
       probe_adapter_identity_t adapter_identity;
+      bool pinned_physical_output_missing = false;
     };
 
     struct EncoderProbeCacheState {
@@ -492,7 +493,7 @@ namespace video {
             return {*name, adapter_id_from_luid(*adapter.luid), {luid_cache_identity(*adapter.luid), "physical-capture-pin", true}};
           }
         }
-        return {{}, std::nullopt, {"", "physical-capture-pin-unavailable", false}};
+        return {{}, std::nullopt, {"", "physical-capture-pin-unavailable", false}, true};
       }
 
       std::optional<LUID> pending_virtual_display_adapter_hint;
@@ -7898,7 +7899,7 @@ namespace video {
       physical_adapter ? probe_target_t {{}, physical_adapter, {adapter_cache_identity(*physical_adapter), "physical-fallback", true}} :
 #endif
       resolve_probe_target(true, shutdown);
-    if (cancelled()) {
+    if (cancelled() || probe_target.pinned_physical_output_missing) {
       return std::nullopt;
     }
     const auto &required_adapter = probe_target.required_adapter;
