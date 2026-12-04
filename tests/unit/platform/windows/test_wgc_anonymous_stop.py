@@ -87,7 +87,7 @@ struct State {
  bool immediate_connect_failure=false;
  std::vector<TestClock::time_point> attempts;
  int connect_after=1,data_connect_after=1,largest_data_wait=0,largest_ack_wait=0;
- int connections=0,sends=0,acks=0,peeks=0,data_connections=0,disconnects=0;
+ int connections=0,sends=0,data_sends=0,acks=0,peeks=0,data_connections=0,disconnects=0;
  std::promise<void> entered;std::shared_future<void> resume;
  void operation(int here,int timeout){
   ++calls;
@@ -103,7 +103,7 @@ class NativePipe:public INamedPipe {
  public:
  NativePipe(std::shared_ptr<State> s,bool d):state(std::move(s)),data(d){}
  bool send(std::span<const uint8_t>,int timeout) override {
-  ++state->sends;state->operation(data?6:1,timeout);return !state->send_fail;
+  ++state->sends;if(data)++state->data_sends;state->operation(data?6:1,timeout);return !state->send_fail;
  }
  PipeResult receive(std::span<uint8_t> dst,size_t& bytes,int timeout) override {
   if(timeout==10){++state->peeks;state->operation(3,timeout);bytes=0;return PipeResult::Timeout;}
@@ -230,6 +230,9 @@ int main(){
  delayed_data->wait_for_client_connection(5000);
  check(slow_data->data_connections==3&&slow_data->largest_data_wait<=50&&slow_data->disconnects==1,
        "slow data connection survives bounded polling and completes handoff");
+ std::array<uint8_t,8> configuration{};
+ check(delayed_data->send(configuration,50)&&slow_data->data_sends==1,
+       "configuration reaches the data pipe after delayed connection");
  check(!live&&retired->calls==0,"new generation and independent session remain isolated");
  auto fallback=std::make_shared<State>();fallback->framed=true;auto framed=make_pipe(fallback,live);
  framed->wait_for_client_connection(5000);size_t bytes=0;std::array<uint8_t,8> buffer{};

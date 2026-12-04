@@ -203,7 +203,12 @@ for name, block in (("launch", launch_block), ("resume", resume_block), ("webrtc
 '''
     program += block
     if name == "resume":
-        program += '  assert(!physical_fallback.display_apply_pending || revert_display_configuration);\n'
+        program += r'''
+  if (display_helper_integration::fake::has_request && !display_helper_integration::fake::applied) {
+    assert(physical_fallback.display_apply_pending == display_helper_integration::fake::write_attempted);
+    assert(revert_display_configuration == display_helper_integration::fake::write_attempted);
+  }
+'''
     program += '  display_helper_integration::fake::events.emplace_back("capture");\n'
     if name == "webrtc":
         program += "  return std::nullopt;\n"
@@ -305,6 +310,13 @@ int main() {
         assert(preserves_startup_setup(&session));
       }
     }
+  }
+  for (bool attempted : {false, true}) {
+    fake::reset();
+    fake::applied = false;
+    fake::write_attempted = attempted;
+    Session session;
+    resume_startup(&session);
   }
   Session idle_session;
   assert(!preserves_startup_setup(&idle_session));
