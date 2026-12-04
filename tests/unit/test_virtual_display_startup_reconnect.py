@@ -122,7 +122,11 @@ def admission(preflight=False):
         # New comments differ, so find the actual .before boundary relative to
         # the corresponding production cancellation predicate instead.
         predicate_start = nvhttp.index(startup_predicates[index])
-        before = statement(nvhttp, 'request_audio_hold.before(', predicate_start)
+        preflight_start = predicate_start
+        if 'const auto restore_preflight_deadline' in nvhttp:
+            preflight_start = nvhttp.rfind('request_audio_hold.before(', 0, predicate_start)
+            assert preflight_start >= 0
+        before = statement(nvhttp, 'request_audio_hold.before(', preflight_start)
         apply_start = nvhttp.index('auto request = display_helper_integration::helpers::build_request_from_session', predicate_start)
         preapply_start = nvhttp.rfind('disarm_startup_restore();', predicate_start, apply_start)
         if preapply_start >= 0:
@@ -886,9 +890,12 @@ using capture_clock = std::chrono::steady_clock;
 struct capture_startup_t {
   std::optional<std::string> physical_output;
   std::function<void()> pending_recovery_monitor;
+  bool snapshot_attempted = false;
   Time deadline() const { return fake_now + display_helper_integration::kStreamStartApplyVerificationTimeout; }
 };
-capture_startup_t begin_rtsp_capture_startup(const rtsp_stream::launch_session_t &, bool) { return {}; }
+constexpr auto kVirtualDisplayFallbackBudget = display_helper_integration::kStreamStartApplyVerificationTimeout;
+bool capture_shutdown_requested() { return shutting_down; }
+capture_startup_t begin_rtsp_capture_startup(const rtsp_stream::launch_session_t &, bool, Time) { return {}; }
 struct capture_deadline_stop_t {
   explicit capture_deadline_stop_t(Time) {}
   int token() const { return 0; }
@@ -901,7 +908,7 @@ void prepare_virtual_display_for_session(
   VDISPLAY::policy::retained_resume_recovery_rearm_t *,
   const std::function<void()> &disarm_startup_restore,
   const std::function<bool()> &display_startup_cancelled, Time display_startup_deadline, bool, bool,
-  bool = false, bool = true, int = 0, std::function<void()> * = nullptr, bool = true) {
+  bool = false, bool = true, int = 0, std::function<void()> * = nullptr, bool = true, bool = false) {
   require(reset_calls == 1 || shutting_down || fake_now >= display_startup_deadline,
           "ordinary display preparation bypassed unconditional production preflight");
   entry_deadline = display_startup_deadline;

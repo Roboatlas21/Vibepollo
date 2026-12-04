@@ -5,6 +5,7 @@
 #include "src/color_profile_policy.h"
 #include "src/display_device.h"
 #include "src/logging.h"
+#include "src/process.h"
 #include "src/platform/windows/display_helper_coordinator.h"
 #include "src/platform/windows/misc.h"
 
@@ -836,11 +837,15 @@ namespace VDISPLAY {
       [&] { return stop_token.stop_requested(); }
     );
     if (!borrowed_output_mutation || stop_token.stop_requested()) return {};
-    if (use_sunshine_driver()) {
-      return VDISPLAY_SUNSHINE::createVirtualDisplay(s_client_uid, s_client_name, s_hdr_profile, width, height, fps, guid, base_fps_millihz, framegen_refresh_active, framegen_refresh_multiplier, hdr_requested, allow_pending_enumeration, replace_existing, preserve_peer_displays, requested_resolution_only, stop_token);
+    const bool sunshine = use_sunshine_driver();
+    if (!sunshine && requested_resolution_only) return std::nullopt;
+    auto created = sunshine ?
+      VDISPLAY_SUNSHINE::createVirtualDisplay(s_client_uid, s_client_name, s_hdr_profile, width, height, fps, guid, base_fps_millihz, framegen_refresh_active, framegen_refresh_multiplier, hdr_requested, allow_pending_enumeration, replace_existing, preserve_peer_displays, requested_resolution_only, stop_token) :
+      VDISPLAY_SUDOVDA::createVirtualDisplay(s_client_uid, s_client_name, s_hdr_profile, width, height, fps, guid, base_fps_millihz, framegen_refresh_active, framegen_refresh_multiplier, hdr_requested, allow_pending_enumeration, replace_existing, preserve_peer_displays, stop_token, allow_driver_reinstall);
+    if (created && stop_token.stop_possible()) {
+      proc::markVDisplayDriverReadyIfUnknown(sunshine ? DRIVER_SELECTION::VIBESHINE : DRIVER_SELECTION::SUDOVDA);
     }
-    if (requested_resolution_only) return std::nullopt;
-    return VDISPLAY_SUDOVDA::createVirtualDisplay(s_client_uid, s_client_name, s_hdr_profile, width, height, fps, guid, base_fps_millihz, framegen_refresh_active, framegen_refresh_multiplier, hdr_requested, allow_pending_enumeration, replace_existing, preserve_peer_displays, stop_token, allow_driver_reinstall);
+    return created;
   }
 
   bool hasOwnedSunshineVirtualDisplays() {

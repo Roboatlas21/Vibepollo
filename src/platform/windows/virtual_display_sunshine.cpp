@@ -1180,7 +1180,11 @@ namespace VDISPLAY_SUNSHINE {
         return true;
       }
 
-      std::unique_lock<std::mutex> acquire_lock(g_ensure_display_acquire_mutex);
+      std::unique_lock<std::mutex> acquire_lock(g_ensure_display_acquire_mutex, std::defer_lock);
+      while (!acquire_lock.try_lock()) {
+        if (wait_for_monitor_stop(stop_token, std::chrono::milliseconds(25))) return false;
+      }
+      if (stop_token.stop_requested()) return false;
       GUID guid_to_remove = uuid_to_guid(persistentVirtualDisplayUuid());
       bool should_remove = false;
       std::uint64_t removal_generation = 0;

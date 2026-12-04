@@ -701,7 +701,20 @@ namespace platf::dxgi {
       if (!control_) {
         return;
       }
-      control_->wait_for_client_connection(milliseconds);
+      if (!stop_requested_ || milliseconds <= 0) {
+        control_->wait_for_client_connection(milliseconds);
+      } else {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+        while (!stop_requested() && !control_->is_connected()) {
+          const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()
+          );
+          if (remaining <= std::chrono::milliseconds::zero()) break;
+          control_->wait_for_client_connection(static_cast<int>(
+            std::min(remaining, std::chrono::milliseconds(50)).count()
+          ));
+        }
+      }
       maybe_handshake();
     }
 

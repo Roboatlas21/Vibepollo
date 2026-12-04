@@ -4331,6 +4331,60 @@ namespace video {
   }
 #endif
 
+  struct avcodec_settings_t {
+    int min_threads;
+    int nvenc_vbv_increase;
+    std::vector<std::pair<std::string, std::string>> options;
+    std::vector<std::pair<std::string, std::string>> fallback_options;
+  };
+
+  static avcodec_settings_t snapshot_avcodec_settings(const encoder_t &encoder, const config_t &config) {
+    avcodec_settings_t settings {
+      config::video.min_threads,
+#ifndef __APPLE__
+      config::video.nv_legacy.vbv_percentage_increase,
+#else
+      0,
+#endif
+      {}, {}
+    };
+    const auto &codec = encoder.codec_from_config(config);
+    const auto collect = [&](auto &destination, const auto &options) {
+      for (const auto &option : options) {
+        const auto value = std::visit(
+          util::overloaded {
+            [](int v) -> std::optional<std::string> { return std::to_string(v); },
+            [](int *v) -> std::optional<std::string> { return std::to_string(*v); },
+            [](std::optional<int> *v) -> std::optional<std::string> {
+              return *v ? std::optional<std::string> {std::to_string(**v)} : std::nullopt;
+            },
+            [](const std::function<int()> &v) -> std::optional<std::string> { return std::to_string(v()); },
+            [](const encoder_t::option_t::optional_int_function_t &v) -> std::optional<std::string> {
+              const auto value = v.evaluate();
+              return value ? std::optional<std::string> {std::to_string(*value)} : std::nullopt;
+            },
+            [](const std::string &v) -> std::optional<std::string> { return v; },
+            [](std::string *v) -> std::optional<std::string> {
+              return v->empty() ? std::nullopt : std::optional<std::string> {*v};
+            },
+            [&](const std::function<const std::string(const config_t &)> &v) -> std::optional<std::string> {
+              return v(config);
+            }
+          },
+          option.value
+        );
+        if (value) destination.emplace_back(option.name, *value);
+      }
+    };
+    collect(settings.options, codec.common_options);
+    collect(settings.options, config.dynamicRange ? codec.hdr_options : codec.sdr_options);
+    if (config.chromaSamplingType == 1) {
+      collect(settings.options, config.dynamicRange ? codec.hdr444_options : codec.sdr444_options);
+    }
+    collect(settings.fallback_options, codec.fallback_options);
+    return settings;
+  }
+
   std::unique_ptr<avcodec_encode_session_t> make_avcodec_encode_session(
     platf::display_t *disp,
     const encoder_t &encoder,
@@ -4338,7 +4392,8 @@ namespace video {
     int width,
     int height,
     std::unique_ptr<platf::avcodec_encode_device_t> encode_device,
-    const std::optional<encoder_t::codec_flags_t> &probe_flags
+    const std::optional<encoder_t::codec_flags_t> &probe_flags,
+    const avcodec_settings_t *settings_snapshot
   ) {
     auto platform_formats = dynamic_cast<const encoder_platform_formats_avcodec *>(encoder.platform_formats.get());
     if (!platform_formats) {
@@ -4363,6 +4418,10 @@ namespace video {
       BOOST_LOG(error) << video_format.name << ": YUV 4:4:4 not supported"sv;
       return nullptr;
     }
+
+    const auto immediate_settings = settings_snapshot ? std::nullopt :
+      std::optional<avcodec_settings_t> {snapshot_avcodec_settings(encoder, config)};
+    const auto &settings = settings_snapshot ? *settings_snapshot : *immediate_settings;
 
     auto codec = avcodec_find_encoder_by_name(video_format.name.c_str());
     if (!codec) {
@@ -4550,7 +4609,7 @@ namespace video {
         // Clients will request for the fewest slices per frame to get the
         // most efficient encode, but we may want to provide more slices than
         // requested to ensure we have enough parallelism for good performance.
-        ctx->slices = std::max(config.slicesPerFrame, config::video.min_threads);
+        ctx->slices = std::max(config.slicesPerFrame, settings.min_threads);
       }
 
       if (encoder.flags & SINGLE_SLICE_ONLY) {
@@ -4561,59 +4620,12 @@ namespace video {
       ctx->thread_count = ctx->slices;
 
       AVDictionary *options {nullptr};
-      auto handle_option = [&options, &config](const encoder_t::option_t &option) {
-        std::visit(
-          util::overloaded {
-            [&](int v) {
-              av_dict_set_int(&options, option.name.c_str(), v, 0);
-            },
-            [&](int *v) {
-              av_dict_set_int(&options, option.name.c_str(), *v, 0);
-            },
-            [&](std::optional<int> *v) {
-              if (*v) {
-                av_dict_set_int(&options, option.name.c_str(), **v, 0);
-              }
-            },
-            [&](const std::function<int()> &v) {
-              av_dict_set_int(&options, option.name.c_str(), v(), 0);
-            },
-            [&](const encoder_t::option_t::optional_int_function_t &v) {
-              if (const auto value = v.evaluate()) {
-                av_dict_set_int(&options, option.name.c_str(), *value, 0);
-              }
-            },
-            [&](const std::string &v) {
-              av_dict_set(&options, option.name.c_str(), v.c_str(), 0);
-            },
-            [&](std::string *v) {
-              if (!v->empty()) {
-                av_dict_set(&options, option.name.c_str(), v->c_str(), 0);
-              }
-            },
-            [&](const std::function<const std::string(const config_t &cfg)> &v) {
-              av_dict_set(&options, option.name.c_str(), v(config).c_str(), 0);
-            }
-          },
-          option.value
-        );
-      };
-
-      // Apply common options, then format-specific overrides
-      for (auto &option : video_format.common_options) {
-        handle_option(option);
-      }
-      for (auto &option : (config.dynamicRange ? video_format.hdr_options : video_format.sdr_options)) {
-        handle_option(option);
-      }
-      if (config.chromaSamplingType == 1) {
-        for (auto &option : (config.dynamicRange ? video_format.hdr444_options : video_format.sdr444_options)) {
-          handle_option(option);
-        }
+      for (const auto &[name, value] : settings.options) {
+        av_dict_set(&options, name.c_str(), value.c_str(), 0);
       }
       if (retries > 0) {
-        for (auto &option : video_format.fallback_options) {
-          handle_option(option);
+        for (const auto &[name, value] : settings.fallback_options) {
+          av_dict_set(&options, name.c_str(), value.c_str(), 0);
         }
       }
 
@@ -4644,8 +4656,8 @@ namespace video {
           buffer_size = bitrate / std::max(1, config.framerate);
 
 #ifndef __APPLE__
-          if (encoder.name == "nvenc" && config::video.nv_legacy.vbv_percentage_increase > 0) {
-            buffer_size += buffer_size * config::video.nv_legacy.vbv_percentage_increase / 100;
+          if (encoder.name == "nvenc" && settings.nvenc_vbv_increase > 0) {
+            buffer_size += buffer_size * settings.nvenc_vbv_increase / 100;
           }
 #endif
         }
@@ -4968,7 +4980,8 @@ namespace video {
     bool *operation_cancelled_out = nullptr,
     bool *gate_contended_out = nullptr,
     amf::lifecycle::initialization_failure_e *failure_out = nullptr,
-    std::optional<encoder_t::codec_flags_t> probe_flags = std::nullopt) {
+    std::optional<encoder_t::codec_flags_t> probe_flags = std::nullopt,
+    const avcodec_settings_t *avcodec_settings = nullptr) {
     if (!cancelled) cancelled = []() { return false; };
     if (operation_cancelled_out) *operation_cancelled_out = false;
     if (gate_contended_out) *gate_contended_out = false;
@@ -4976,7 +4989,7 @@ namespace video {
     bool gate_contended = false;
     if (dynamic_cast<platf::avcodec_encode_device_t *>(encode_device.get())) {
       auto avcodec_encode_device = boost::dynamic_pointer_cast<platf::avcodec_encode_device_t>(std::move(encode_device));
-      return make_avcodec_encode_session(disp, encoder, config, width, height, std::move(avcodec_encode_device), probe_flags);
+      return make_avcodec_encode_session(disp, encoder, config, width, height, std::move(avcodec_encode_device), probe_flags, avcodec_settings);
     } else if (dynamic_cast<platf::nvenc_encode_device_t *>(encode_device.get())) {
       auto nvenc_encode_device = boost::dynamic_pointer_cast<platf::nvenc_encode_device_t>(std::move(encode_device));
       return make_nvenc_encode_session(config, std::move(nvenc_encode_device));
@@ -7259,23 +7272,25 @@ namespace video {
     auto release_on_error = util::fail_guard([] { initialization_active.clear(std::memory_order_release); });
     auto handoff = std::make_shared<amf::lifecycle::worker_handoff_t<std::unique_ptr<encode_session_t>>>();
     std::stop_source abandon;
+    const auto avcodec_settings = snapshot_avcodec_settings(encoder, capture_config);
+    const auto nvenc_settings = config::video.nv;
     std::thread worker;
     try {
-      worker = std::thread([display, &encoder, capture_config, probe_flags, handoff,
+      worker = std::thread([display, &encoder, capture_config, probe_flags, handoff, avcodec_settings, nvenc_settings,
                             hevc_mode = hevc_mode_for_capture(), stop = abandon.get_token()] {
         auto release = util::fail_guard([] { initialization_active.clear(std::memory_order_release); });
         capture_probe_hevc_mode = &hevc_mode;
         std::unique_ptr<encode_session_t> session;
         try {
-          // Encoder options reference the active config. Protect those reads
-          // even if the waiting RTSP request has already returned.
-          auto gate = config::acquire_apply_read_gate();
           if (!stop.stop_requested()) {
             if (auto device = make_encode_device(*display, encoder, capture_config); device && !stop.stop_requested()) {
+              if (auto *nvenc_device = dynamic_cast<platf::nvenc_encode_device_t *>(device.get())) {
+                nvenc_device->initialization_settings = nvenc_settings;
+              }
               session = make_encode_session(
                 display.get(), encoder, capture_config, display->width, display->height,
                 std::move(device), std::chrono::steady_clock::time_point::max(), {},
-                nullptr, nullptr, nullptr, probe_flags
+                nullptr, nullptr, nullptr, probe_flags, &avcodec_settings
               );
             }
           }

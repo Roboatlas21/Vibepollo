@@ -700,6 +700,11 @@ namespace platf {
   struct nvenc_encode_device_t: encode_device_t {
     virtual bool init_encoder(const video::config_t &client_config, const video::sunshine_colorspace_t &colorspace) = 0;
 
+#ifdef _WIN32
+    // A cancellable probe owns its settings even after the request returns.
+    std::optional<nvenc::nvenc_config> initialization_settings;
+#endif
+
     virtual bool prepare_to_destroy() {
       return true;
     }

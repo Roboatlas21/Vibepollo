@@ -3224,13 +3224,21 @@ namespace display_helper_integration {
     clear_pending_apply_queue_locked();
   }
 
-  void clear_pending_virtual_apply(std::uint32_t session_id) {
-    std::lock_guard execution_lock(pending_apply_execution_mutex());
+  bool clear_pending_virtual_apply(
+    std::uint32_t session_id,
+    const std::function<bool()> &cancelled,
+    std::chrono::steady_clock::time_point deadline
+  ) {
+    std::unique_lock execution_lock(pending_apply_execution_mutex(), std::defer_lock);
+    if (!lock_pending_apply_execution(execution_lock, cancelled, deadline)) {
+      return false;
+    }
     std::lock_guard state_lock(pending_apply_mutex());
     auto &pending = pending_apply_state();
     if (pending && pending->has_session && pending->session_id == session_id && pending->session_snapshot.virtual_display) {
       pending.reset();
     }
+    return true;
   }
 
   int64_t ms_since_last_apply() {

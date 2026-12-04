@@ -175,8 +175,7 @@ namespace VDISPLAY_SUDOVDA {
     bool allow_driver_recovery = true);
   static bool start_ping_thread_impl(
     std::function<void()> fail_cb,
-    std::stop_token stop_token,
-    std::stop_token watchdog_stop
+    std::stop_token stop_token
   );
   static std::optional<VirtualDisplayCreationResult> create_virtual_display_with_stop(
     const char *s_client_uid,
@@ -277,7 +276,11 @@ namespace VDISPLAY_SUDOVDA {
         return true;
       }
 
-      std::unique_lock<std::mutex> acquire_lock(g_ensure_display_acquire_mutex);
+      std::unique_lock<std::mutex> acquire_lock(g_ensure_display_acquire_mutex, std::defer_lock);
+      while (!acquire_lock.try_lock()) {
+        if (wait_for_monitor_stop(stop_token, std::chrono::milliseconds(25))) return false;
+      }
+      if (stop_token.stop_requested()) return false;
       GUID guid_to_remove {};
       std::uint64_t removal_generation = 0;
       {
@@ -2751,7 +2754,7 @@ namespace VDISPLAY_SUDOVDA {
       // The old ping thread is still feeding a stale duplicated handle;
       // startPingThread stops it and duplicates the freshly opened handle.
       if (auto watchdog_fail_cb = copy_watchdog_fail_cb(); watchdog_fail_cb) {
-        if (!start_ping_thread_impl(std::move(watchdog_fail_cb), stop_token, stop_token)) {
+        if (!start_ping_thread_impl(std::move(watchdog_fail_cb), stop_token)) {
           BOOST_LOG(warning) << "Virtual display recovery: failed to restart watchdog ping thread for "
                              << state.describe_target();
         }
@@ -3488,7 +3491,7 @@ namespace VDISPLAY_SUDOVDA {
     return ensure_driver_is_ready_impl(RestartCooldownBehavior::skip);
   }
 
-  static bool start_ping_thread_impl(std::function<void()> failCb, std::stop_token stop_token, std::stop_token watchdog_stop) {
+  static bool start_ping_thread_impl(std::function<void()> failCb, std::stop_token stop_token) {
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(
       display_helper::borrow::helper_process().load(std::memory_order_acquire),
       [&] { return stop_token.stop_requested(); }
@@ -3557,15 +3560,15 @@ namespace VDISPLAY_SUDOVDA {
     const auto interval_ms = std::max<long long>(static_cast<long long>(watchdogOut.Timeout) * 1000ll / 3ll, 100ll);
     const auto sleep_duration = std::chrono::milliseconds(interval_ms);
 
-    std::thread ping_thread([sleep_duration, failure_cb = std::move(failure_cb), ping_handle, stop_token = watchdog_stop] {
+    std::thread ping_thread([sleep_duration, failure_cb = std::move(failure_cb), ping_handle] {
       auto close_ping_handle = [ping_handle]() {
         if (ping_handle != INVALID_HANDLE_VALUE) {
           CloseHandle(ping_handle);
         }
       };
-      const auto wait_for_watchdog_stop = [stop_token](std::chrono::steady_clock::duration duration) {
+      const auto wait_for_watchdog_stop = [](std::chrono::steady_clock::duration duration) {
         const auto deadline = std::chrono::steady_clock::now() + std::max(duration, std::chrono::steady_clock::duration::zero());
-        while (!stop_token.stop_requested() && !g_watchdog_stop_requested.load(std::memory_order_acquire)) {
+        while (!g_watchdog_stop_requested.load(std::memory_order_acquire)) {
           const auto now = std::chrono::steady_clock::now();
           if (now >= deadline) {
             return false;
@@ -3581,7 +3584,7 @@ namespace VDISPLAY_SUDOVDA {
       };
       uint8_t fail_count = 0;
       for (;;) {
-        if (stop_token.stop_requested() || g_watchdog_stop_requested.load(std::memory_order_acquire)) {
+        if (g_watchdog_stop_requested.load(std::memory_order_acquire)) {
           close_ping_handle();
           return;
         }
@@ -3604,10 +3607,8 @@ namespace VDISPLAY_SUDOVDA {
           fail_count += 1;
           if (fail_count > 3) {
             close_ping_handle();
-            if (!stop_token.stop_requested()) {
-              BOOST_LOG(error) << "SudoVDA watchdog ping failed repeatedly; dispatching failure recovery.";
-              dispatch_watchdog_fail_cb(failure_cb);
-            }
+            BOOST_LOG(error) << "SudoVDA watchdog ping failed repeatedly; dispatching failure recovery.";
+            dispatch_watchdog_fail_cb(failure_cb);
             return;
           }
         } else {
@@ -3630,7 +3631,7 @@ namespace VDISPLAY_SUDOVDA {
   }
 
   bool startPingThread(std::function<void()> failCb) {
-    return start_ping_thread_impl(std::move(failCb), {}, {});
+    return start_ping_thread_impl(std::move(failCb), {});
   }
 
   void setWatchdogFeedingEnabled(bool enable) {
@@ -4476,7 +4477,7 @@ namespace VDISPLAY_SUDOVDA {
       // The launch deadline bounds setup. The watchdog is owned by the driver
       // lifecycle after the new handle has been opened.
       return !start_launch_watchdog ||
-             start_ping_thread_impl(proc::onVDisplayWatchdogFailed, stop_token, {});
+             start_ping_thread_impl(proc::onVDisplayWatchdogFailed, stop_token);
     };
     if (start_launch_watchdog && SUDOVDA_DRIVER_HANDLE != INVALID_HANDLE_VALUE) {
       bool watchdog_started;
@@ -4484,7 +4485,7 @@ namespace VDISPLAY_SUDOVDA {
         std::lock_guard lock(g_watchdog_thread_mutex);
         watchdog_started = g_watchdog_thread.joinable();
       }
-      if (!watchdog_started && !start_ping_thread_impl(proc::onVDisplayWatchdogFailed, stop_token, {})) {
+      if (!watchdog_started && !start_ping_thread_impl(proc::onVDisplayWatchdogFailed, stop_token)) {
         return std::nullopt;
       }
     }

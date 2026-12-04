@@ -1024,6 +1024,14 @@ namespace proc {
     VDISPLAY::closeVDisplayDevice();
   }
 
+  void markVDisplayDriverReadyIfUnknown(VDISPLAY::DRIVER_SELECTION selection) {
+    std::lock_guard lock(vdisplay_driver_status_mutex);
+    if (vDisplayDriverStatus.load(std::memory_order_acquire) == VDISPLAY::DRIVER_STATUS::UNKNOWN) {
+      vDisplayDriverStatus.store(VDISPLAY::DRIVER_STATUS::OK, std::memory_order_release);
+      vDisplayDriverSelection.store(selection, std::memory_order_release);
+    }
+  }
+
   void initVDisplayDriver() {
     VDISPLAY::ensureVirtualDisplayRegistryDefaults();
     setVDisplayDriverStatus(

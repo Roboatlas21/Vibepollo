@@ -1591,6 +1591,11 @@ namespace nvhttp {
     using capture_clock = std::chrono::steady_clock;
     constexpr auto kVirtualDisplayFallbackBudget = std::chrono::seconds(5);
 
+    bool capture_shutdown_requested() {
+      const auto shutdown = mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr;
+      return shutdown && shutdown->peek();
+    }
+
     class capture_deadline_stop_t {
     public:
       explicit capture_deadline_stop_t(capture_clock::time_point deadline):
@@ -1686,6 +1691,7 @@ namespace nvhttp {
       std::vector<std::vector<std::string>> physical_topology;
       std::optional<std::string> physical_output;
       std::function<void()> pending_recovery_monitor;
+      bool snapshot_attempted = false;
 
       capture_clock::time_point deadline() const {
         return physical_output ? started + kVirtualDisplayFallbackBudget :
@@ -1695,9 +1701,10 @@ namespace nvhttp {
 
     rtsp_capture_startup_t begin_rtsp_capture_startup(
       const rtsp_stream::launch_session_t &session,
-      const bool may_change_display
+      const bool may_change_display,
+      const capture_clock::time_point started
     ) {
-      rtsp_capture_startup_t startup {capture_clock::now(), {}, std::nullopt, {}};
+      rtsp_capture_startup_t startup {started, {}, std::nullopt, {}};
       if (!may_change_display || session.input_only || session.requested_resolution_only) {
         return startup;
       }
@@ -1712,9 +1719,21 @@ namespace nvhttp {
           !make_rtsp_framegen_policy(session, false).requires_virtual_display) {
         return startup;
       }
-      if (auto topology = display_helper_integration::capture_physical_topology()) {
+      // Classifying physical outputs can enumerate inactive devices. Preserve
+      // the desktop before that query can activate a connected dummy plug.
+      const auto deadline = started + kVirtualDisplayFallbackBudget;
+      startup.snapshot_attempted = display_helper_integration::snapshot_current_display_state(capture_shutdown_requested, deadline);
+      if (!startup.snapshot_attempted) {
+        BOOST_LOG(warning) << "Display helper snapshot before capture preflight was not accepted.";
+        return startup;
+      }
+      if (!capture_shutdown_requested() && capture_clock::now() < deadline) {
+        auto topology = display_helper_integration::capture_physical_topology();
+        if (!topology) {
+          return startup;
+        }
         startup.physical_topology = std::move(*topology);
-        capture_deadline_stop_t probe_stop(startup.started + kVirtualDisplayFallbackBudget);
+        capture_deadline_stop_t probe_stop(deadline);
         startup.physical_output = probe_physical_capture_output(
           session_capture_probe_config(session), startup.physical_topology, config::video.output_name, probe_stop.token()
         );
@@ -1740,7 +1759,8 @@ namespace nvhttp {
       const bool reserve_normal_identity = true,
       std::stop_token stop_token = std::stop_token(),
       std::function<void()> *pending_recovery_monitor = nullptr,
-      const bool allow_driver_reinstall = true
+      const bool allow_driver_reinstall = true,
+      const bool startup_snapshot_attempted = false
     ) {
       request_audio_hold.capture_if_empty_and_attach(launch_session->audio_context_guard);
 
@@ -2057,7 +2077,7 @@ namespace nvhttp {
       // Snapshot current display state BEFORE any display enumeration.
       // queryDisplayConfig(QueryType::All) calls during display discovery can activate
       // external dummy plugs, which would pollute the snapshot used for session restore.
-      if (no_active_sessions && !capture_display_recovery) {
+      if (no_active_sessions && !capture_display_recovery && !startup_snapshot_attempted) {
         if (!display_helper_integration::snapshot_current_display_state(
               display_startup_cancelled,
               display_startup_deadline)) {
@@ -2456,20 +2476,26 @@ namespace nvhttp {
       const bool protected_peers = !remote_display_topology::instance().protected_remote_monitor_client_ids().empty();
       const bool can_fall_back = startup && !session->requested_resolution_only;
       bool fallback_changed_topology = false;
-      const auto abandon_virtual_target = [&] {
-        cancel_virtual_recovery();
-        display_helper_integration::clear_pending_virtual_apply(session->id);
-      };
+      bool physical_attempted = false;
+      bool recheck_virtual_encoder = false;
       const auto try_physical_fallback = [&] {
-        if (!can_fall_back) {
+        if (!can_fall_back || physical_attempted || capture_shutdown_requested()) {
           return false;
         }
+        physical_attempted = true;
+        const auto deadline = capture_clock::now() + std::chrono::seconds(1);
+        capture_deadline_stop_t probe_stop(deadline);
+        const auto cancelled = [&] { return capture_shutdown_requested() || probe_stop.token().stop_requested(); };
+        bool pending_cleared = false;
         clear_adapter_hint();
         const auto preferred = startup->physical_output.value_or(config::video.output_name);
         if (!protected_peers && startup->physical_output &&
             !display_device::active_display_name_for_device_id(*startup->physical_output)) {
           // The attempted exclusive layout may have deactivated the desktop.
-          display_helper_integration::clear_pending_virtual_apply(session->id);
+          pending_cleared = display_helper_integration::clear_pending_virtual_apply(session->id, cancelled, deadline);
+          if (!pending_cleared || cancelled()) {
+            return false;
+          }
           fallback_changed_topology = true;
           revert_display_configuration = true;
           display_helper_integration::DisplayTopologyDefinition physical_topology;
@@ -2477,15 +2503,16 @@ namespace nvhttp {
           (void) display_helper_integration::apply_remote_composed_topology(physical_topology);
         }
         const auto topology = display_helper_integration::capture_physical_topology();
-        if (!topology) {
+        if (!topology || cancelled()) {
           return false;
         }
-        capture_deadline_stop_t probe_stop(capture_clock::now() + std::chrono::seconds(1));
+        recheck_virtual_encoder = true;
         auto output = probe_physical_capture_output(capture_config, *topology, preferred, probe_stop.token(), true);
-        if (!output) {
+        if (!output || cancelled() ||
+            (!pending_cleared && !display_helper_integration::clear_pending_virtual_apply(session->id, cancelled, deadline))) {
           return false;
         }
-        abandon_virtual_target();
+        cancel_virtual_recovery();
         if (session->normal_vdd_identity_newly_reserved) {
           remote_display_topology::instance().rollback_normal_game_identity(
             session->client_uuid, session->normal_vdd_identity_token
@@ -2533,18 +2560,27 @@ namespace nvhttp {
         return true;
       }
       fallback_changed_topology = false;
-      const auto initial = [&] {
+      const auto probe_starting_display = [&] {
         if (!startup || !session->virtual_display) {
           return probe_session_capture();
         }
         capture_deadline_stop_t probe_stop(startup->deadline());
+        if (std::exchange(recheck_virtual_encoder, false) &&
+            !video::has_successful_encoder_probe() && video::probe_encoders(probe_stop.token())) {
+          return encoder_unavailable;
+        }
         return probe_session_capture(probe_stop.token());
-      }();
+      };
+      auto initial = probe_starting_display();
       if (fall_back_at_deadline()) {
         return true;
       }
       if (initial == capture_failed && session->virtual_display && try_physical_fallback()) {
         return true;
+      }
+      if (recheck_virtual_encoder && !fallback_changed_topology && session->virtual_display &&
+          (initial == ready || initial == capture_failed)) {
+        initial = probe_starting_display();
       }
       if (!fallback_changed_topology &&
           (initial == ready || initial == capture_failed ||
@@ -2635,7 +2671,11 @@ namespace nvhttp {
         return !(can_fall_back && startup->physical_output && cancelled()) &&
                (retry == ready || retry == capture_failed);
       };
-      return recover_virtual() || try_physical_fallback();
+      if (!capture_shutdown_requested() && recover_virtual()) {
+        return true;
+      }
+      physical_attempted = false;
+      return try_physical_fallback();
     }
 
   }  // namespace
@@ -6152,7 +6192,14 @@ namespace nvhttp {
       [[maybe_unused]] const bool allow_display_changes = true;
       auto launch_session = make_launch_session_from_snapshot(host_audio, is_input_only, args, verified_client, &request_client_identity, request, true, dispatch::include_request_identity_log_fields(trace_id));
 #ifdef _WIN32
-      auto capture_startup = begin_rtsp_capture_startup(*launch_session, no_active_sessions);
+      const auto capture_started = std::chrono::steady_clock::now();
+      const auto restore_preflight_deadline = capture_started + kVirtualDisplayFallbackBudget;
+      const auto disarm_startup_restore = make_stream_start_restore_disarm(
+        capture_shutdown_requested,
+        restore_preflight_deadline
+      );
+      request_audio_hold.before(disarm_startup_restore);
+      auto capture_startup = begin_rtsp_capture_startup(*launch_session, no_active_sessions, capture_started);
       const auto display_startup_deadline = capture_startup.deadline();
       capture_deadline_stop_t display_creation_stop(display_startup_deadline);
       const auto display_startup_cancelled = [display_startup_deadline] {
@@ -6160,12 +6207,6 @@ namespace nvhttp {
         return (shutdown_event && shutdown_event->peek()) ||
                std::chrono::steady_clock::now() >= display_startup_deadline;
       };
-      const auto disarm_startup_restore = make_stream_start_restore_disarm(
-        display_startup_cancelled,
-        display_startup_deadline
-      );
-      // Recover stale restore IPC before any other session display work.
-      request_audio_hold.before(disarm_startup_restore);
 #endif
   #ifndef _WIN32
     if (launch_session->requested_resolution_only) {
@@ -6249,7 +6290,8 @@ namespace nvhttp {
         true,
         display_creation_stop.token(),
         &capture_startup.pending_recovery_monitor,
-        !capture_startup.physical_output
+        !capture_startup.physical_output,
+        capture_startup.snapshot_attempted
       );
       if (requested_app && !launch_session->normal_vdd_capacity_rejected && launch_session->virtual_display_catalog_error.empty()) {
         // The stream can still start on the existing display, so never refuse
@@ -7010,7 +7052,16 @@ namespace nvhttp {
     }
 
 #ifdef _WIN32
-    auto capture_startup = begin_rtsp_capture_startup(*launch_session, no_active_sessions && !joining_existing_game_output);
+    const auto capture_started = std::chrono::steady_clock::now();
+    const auto restore_preflight_deadline = capture_started + kVirtualDisplayFallbackBudget;
+    const auto disarm_startup_restore = make_stream_start_restore_disarm(
+      capture_shutdown_requested,
+      restore_preflight_deadline
+    );
+    if (allow_session_display_changes || (no_active_sessions && !joining_existing_game_output)) {
+      request_audio_hold.before(disarm_startup_restore);
+    }
+    auto capture_startup = begin_rtsp_capture_startup(*launch_session, no_active_sessions && !joining_existing_game_output, capture_started);
     const auto display_startup_deadline = capture_startup.deadline();
     capture_deadline_stop_t display_creation_stop(display_startup_deadline);
     const auto display_startup_cancelled = [display_startup_deadline] {
@@ -7018,14 +7069,6 @@ namespace nvhttp {
       return (shutdown_event && shutdown_event->peek()) ||
              std::chrono::steady_clock::now() >= display_startup_deadline;
     };
-    const auto disarm_startup_restore = make_stream_start_restore_disarm(
-      display_startup_cancelled,
-      display_startup_deadline
-    );
-    if (allow_session_display_changes) {
-      // The admission path also uses this attempt for on-demand recreation.
-      request_audio_hold.before(disarm_startup_restore);
-    }
 #endif
     launch_session->secondary_game_client = secondary_game_client;
 #ifdef __linux__
@@ -7115,7 +7158,8 @@ namespace nvhttp {
         true,
         display_creation_stop.token(),
         &capture_startup.pending_recovery_monitor,
-        !capture_startup.physical_output
+        !capture_startup.physical_output,
+        capture_startup.snapshot_attempted
       );
     }
     if (!joining_existing_game_output && !launch_session->normal_vdd_capacity_rejected && launch_session->virtual_display_catalog_error.empty()) {

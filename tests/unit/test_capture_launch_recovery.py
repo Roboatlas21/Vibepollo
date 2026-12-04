@@ -38,6 +38,7 @@ common = r'''
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 #define BOOST_LOG(level) std::ostringstream()
 namespace video {
@@ -193,18 +194,26 @@ pending_virtual_apply = common + r'''
 std::mutex execution, state;
 std::mutex &pending_apply_execution_mutex() { return execution; }
 std::mutex &pending_apply_mutex() { return state; }
+bool lock_pending_apply_execution(std::unique_lock<std::mutex> &lock, const std::function<bool()> &cancelled,
+                                  std::chrono::steady_clock::time_point deadline) {
+ return !cancelled() && std::chrono::steady_clock::now() < deadline && lock.try_lock();
+}
 struct Pending { bool has_session; std::uint32_t session_id; struct { bool virtual_display; } session_snapshot; };
 std::optional<Pending> pending;
 auto &pending_apply_state() { return pending; }
-''' + function(integration_source, '  void clear_pending_virtual_apply(') + r'''
+''' + function(integration_source, '  bool clear_pending_virtual_apply(') + r'''
 int main() {
+ const auto cancelled = [] { return false; };
+ const auto deadline = std::chrono::steady_clock::time_point::max();
  pending = Pending{true, 7, {true}};
- clear_pending_virtual_apply(8);
+ assert(!clear_pending_virtual_apply(7, cancelled, std::chrono::steady_clock::time_point {}));
  assert(pending);
- clear_pending_virtual_apply(7);
+ assert(clear_pending_virtual_apply(8, cancelled, deadline));
+ assert(pending);
+ assert(clear_pending_virtual_apply(7, cancelled, deadline));
  assert(!pending);
  pending = Pending{true, 7, {false}};
- clear_pending_virtual_apply(7);
+ assert(clear_pending_virtual_apply(7, cancelled, deadline));
  assert(pending);
 }
 '''
@@ -213,8 +222,7 @@ interruptible_encoder = common + r'''
 #include <shared_mutex>
 #include "src/amf/amf_lifecycle.h"
 namespace config {
-std::shared_mutex mutex;
-auto acquire_apply_read_gate() { return std::shared_lock{mutex}; }
+struct video_t { int nv = 0; } video;
 }
 namespace util {
 template<class F> struct guard {
@@ -227,11 +235,14 @@ template<class F> auto fail_guard(F action) { return guard<F>{action}; }
 }
 namespace platf {
 struct display_t { int width = 1920, height = 1080; };
-struct encode_device_t {};
+struct encode_device_t { virtual ~encode_device_t() = default; };
+struct nvenc_encode_device_t : encode_device_t { int initialization_settings = -1; };
 }
 using initialization_cancel_t = std::function<bool()>;
 using video::config_t;
 struct encoder_t { using codec_flags_t = int; };
+struct avcodec_settings_t {};
+avcodec_settings_t snapshot_avcodec_settings(const encoder_t &, const config_t &) { return {}; }
 thread_local const int *capture_probe_hevc_mode = nullptr;
 int hevc_mode_for_capture() { return capture_probe_hevc_mode ? *capture_probe_hevc_mode : 7; }
 std::promise<void> entered, release_vendor, destroyed;
@@ -243,7 +254,7 @@ std::unique_ptr<platf::encode_device_t> make_encode_device(platf::display_t &, c
 }
 auto make_encode_session(platf::display_t *, const encoder_t &, const video::config_t &, int, int,
  std::unique_ptr<platf::encode_device_t>, std::chrono::steady_clock::time_point, initialization_cancel_t,
- void *, void *, void *, int) {
+ void *, void *, void *, int, const avcodec_settings_t *) {
  entered.set_value();
  released.wait();
  return std::make_unique<encode_session_t>();
@@ -456,8 +467,13 @@ namespace display_helper_integration {
 constexpr auto kStreamStartApplyVerificationTimeout = 8s;
 struct DisplayTopologyDefinition { std::vector<std::vector<std::string>> topology; };
 std::optional<std::uint32_t> pending_virtual_apply;
-void clear_pending_virtual_apply(std::uint32_t id) {
+bool clear_pending_virtual_apply(std::uint32_t id, const std::function<bool()> &cancelled, TestClock::time_point) {
+ if (cancelled()) return false;
  if (pending_virtual_apply == id) pending_virtual_apply.reset();
+ return true;
+}
+bool snapshot_current_display_state(const std::function<bool()> &cancelled, TestClock::time_point) {
+ return !cancelled();
 }
 std::optional<std::vector<std::vector<std::string>>> capture_physical_topology() {
  if (physical_active) return std::vector<std::vector<std::string>>{{"physical-id"}};
@@ -491,7 +507,7 @@ void prepare_virtual_display_for_session(
  std::optional<unsigned> &, void *, const std::function<void()> &disarm,
  const std::function<bool()> &cancelled, std::chrono::steady_clock::time_point deadline,
  bool preserve, bool, bool skip_snapshot, bool reserve_normal_identity,
- std::stop_token, std::function<void()> *pending_monitor, bool) {
+ std::stop_token, std::function<void()> *pending_monitor, bool, bool = false) {
  assert(skip_snapshot);
  assert(idle && changes && !input_only && !preserve && !cancelled());
  assert(!s->output_name_override && !config::output && !output);
@@ -632,10 +648,10 @@ int main() {
  explicit_virtual.output_name_override = " virtual-selection ";
  physical_active = physical_capture_ready = true;
  config::output = "physical-id";
- auto explicit_startup = begin_rtsp_capture_startup(explicit_virtual, true);
+ auto explicit_startup = begin_rtsp_capture_startup(explicit_virtual, true, TestClock::now());
  assert(explicit_startup.physical_output == "physical-id" && explicit_startup.deadline() == TestClock::now() + 5s);
  explicit_virtual.requested_resolution_only = true;
- auto private_startup = begin_rtsp_capture_startup(explicit_virtual, true);
+ auto private_startup = begin_rtsp_capture_startup(explicit_virtual, true, TestClock::now());
  assert(!private_startup.physical_output && private_startup.deadline() == TestClock::now() + 8s);
 
  auto run_rtsp = [&](rtsp_capture_startup_t &startup, std::vector<video::capture_probe_result_e> results,
@@ -725,7 +741,8 @@ struct app_t { std::optional<std::string> output_name_override = "physical"; } _
 void prepare_snapshot(bool no_active_sessions, bool capture_display_recovery) {
  std::function<bool()> display_startup_cancelled = [] { return false; };
  auto display_startup_deadline = std::chrono::steady_clock::now();
-''' + function((root / 'src/nvhttp.cpp').read_text(), '      if (no_active_sessions && !capture_display_recovery) {') + r'''
+ bool startup_snapshot_attempted = false;
+''' + function(http_source, '      if (no_active_sessions && !capture_display_recovery && !startup_snapshot_attempted) {') + r'''
 }
 int main() {
  prepare_snapshot(true, false);

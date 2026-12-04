@@ -67,6 +67,7 @@ std::wstring utf8_to_wide(const std::string& s){return std::wstring(s.begin(),s.
 std::string generate_guid(){return "data";}
 struct State {
  int phase=-1;bool entered_once=false,framed=false,send_fail=false;std::atomic_int calls{0};
+ int connect_after=1;
  int connections=0,sends=0,acks=0,peeks=0,data_connections=0,disconnects=0;
  std::promise<void> entered;std::shared_future<void> resume;
  void operation(int here,int timeout){
@@ -76,7 +77,7 @@ struct State {
  }
 };
 class NativePipe:public INamedPipe {
- std::shared_ptr<State> state;bool data;
+ std::shared_ptr<State> state;bool data, connected=false;
  public:
  NativePipe(std::shared_ptr<State> s,bool d):state(std::move(s)),data(d){}
  bool send(std::span<const uint8_t>,int timeout) override {
@@ -90,11 +91,11 @@ class NativePipe:public INamedPipe {
  }
  PipeResult receive_latest(std::span<uint8_t> dst,size_t& bytes,int timeout) override {return receive(dst,bytes,timeout);}
  void wait_for_client_connection(int timeout) override {
-  if(data){++state->data_connections;state->operation(4,timeout>0?timeout:5000);}
-  else{++state->connections;state->operation(0,timeout);}
+  if(data){++state->data_connections;state->operation(4,timeout>0?timeout:5000);connected=true;}
+  else{++state->connections;state->operation(0,timeout);connected=state->connections>=state->connect_after;}
  }
- void disconnect() override {++state->disconnects;}
- bool is_connected() override {return true;}
+ void disconnect() override {++state->disconnects;connected=false;}
+ bool is_connected() override {return connected;}
 };
 class NamedPipeFactory {
  public:std::shared_ptr<State> state;
@@ -142,6 +143,9 @@ int main(){
  pipe->wait_for_client_connection(5000);std::array<uint8_t,4> config{};
  check(pipe->send(config,5000),"healthy generation sends config after data handoff");
  check(healthy->connections==1&&healthy->sends==2&&healthy->acks==1&&healthy->peeks==1&&healthy->data_connections==1&&healthy->disconnects==1,"healthy protocol has one handshake/config write and correct handoff");
+ auto slow=std::make_shared<State>();slow->connect_after=3;auto delayed=make_pipe(slow,live);
+ delayed->wait_for_client_connection(5000);
+ check(slow->connections==3&&delayed->is_connected(),"slow connection survives bounded polling");
  check(!live&&retired->calls==0,"new generation and independent session remain isolated");
  auto fallback=std::make_shared<State>();fallback->framed=true;auto framed=make_pipe(fallback,live);
  framed->wait_for_client_connection(5000);size_t bytes=0;std::array<uint8_t,8> buffer{};
