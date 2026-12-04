@@ -6030,6 +6030,7 @@ namespace VDISPLAY_SUNSHINE {
     if (g_watchdog_start_in_progress) {
       return watchdog_thread_running();
     }
+    store_watchdog_fail_cb(failCb);
     g_watchdog_start_in_progress = true;
     auto clear_start_in_progress = util::fail_guard([]() {
       g_watchdog_start_in_progress = false;
@@ -6064,12 +6065,10 @@ namespace VDISPLAY_SUNSHINE {
       std::move(opened.transport)
     };
 
-    store_watchdog_fail_cb(failCb);
-    auto failure_cb = std::make_shared<std::function<void()>>(std::move(failCb));
     const auto sleep_duration = std::chrono::milliseconds(DRIVER_LEASE_TIMEOUT_MS / 3);
     auto start_feeding = std::make_shared<std::latch>(1);
     const auto generation = g_watchdog_instance_generation + 1;
-    auto run_watchdog = [sleep_duration, failure_cb = std::move(failure_cb), ping_transport, start_feeding, generation]() mutable {
+    auto run_watchdog = [sleep_duration, ping_transport, start_feeding, generation]() mutable {
       start_feeding->wait();
       sunshine_driver::ControlClient client {*ping_transport};
       uint8_t fail_count = 0;
@@ -6112,7 +6111,7 @@ namespace VDISPLAY_SUNSHINE {
 
         if (!feed_ok) {
           if (fail_count < 4) ++fail_count;
-          if (fail_count == 4 && dispatch_watchdog_fail_cb(failure_cb, generation)) {
+          if (fail_count == 4 && dispatch_watchdog_fail_cb(std::make_shared<const std::function<void()>>(copy_watchdog_fail_cb()), generation)) {
             // Mutation access can be denied, so let the watchdog retry.
             BOOST_LOG(error) << "Sunshine virtual display lease feed failed repeatedly; dispatching failure recovery.";
           }

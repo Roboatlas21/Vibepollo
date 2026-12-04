@@ -4479,7 +4479,6 @@ namespace VDISPLAY_SUDOVDA {
     (void) hdr_requested;
     constexpr int kMaxInitializationAttempts = 3;
     const auto requested_uuid = guid_to_uuid(guid);
-    const bool feed_requested = g_watchdog_feed_requested.load(std::memory_order_acquire);
     const auto open_driver = [&] {
       if (open_vdisplay_device_with_status(stop_token, allow_reinstall) != DRIVER_STATUS::OK) return false;
       if (!start_ping_thread_impl(proc::onVDisplayWatchdogFailed, stop_token)) {
@@ -4492,7 +4491,7 @@ namespace VDISPLAY_SUDOVDA {
         }
         return false;
       }
-      if (feed_requested) setWatchdogFeedingEnabled(true);
+      setWatchdogFeedingEnabled(true);
       return true;
     };
 
@@ -4500,7 +4499,11 @@ namespace VDISPLAY_SUDOVDA {
       if (stop_token.stop_requested()) {
         return std::nullopt;
       }
-      if (SUDOVDA_DRIVER_HANDLE == INVALID_HANDLE_VALUE) {
+      const bool watchdog_running = [] {
+        std::lock_guard<std::mutex> lock(g_watchdog_thread_mutex);
+        return g_watchdog_thread.joinable();
+      }();
+      if (SUDOVDA_DRIVER_HANDLE == INVALID_HANDLE_VALUE || !watchdog_running) {
         if (!open_driver()) {
           BOOST_LOG(warning) << "Unable to open SudoVDA driver handle for virtual display creation.";
           return std::nullopt;

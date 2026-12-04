@@ -564,8 +564,11 @@ namespace VDISPLAY_SUNSHINE {
     check(started_feeding.wait_for(1s) == std::future_status::ready, "initial feeder reaches the lease feed loop");
     const auto watchdog = g_watchdog_transport;
     open_succeeds = false;
-    check(startPingThread([] {}) && g_watchdog_transport == watchdog && control_transport_snapshot() == original,
+    bool process_callback_installed = false;
+    check(startPingThread([&] { process_callback_installed = true; }) && g_watchdog_transport == watchdog && control_transport_snapshot() == original,
           "failed replacement can continue with the existing watchdog and control transport");
+    copy_watchdog_fail_cb()();
+    check(process_callback_installed, "failed replacement still registers the new process callback");
     release_worker.set_value();
     const bool fed_after_replacement = continued_feeding.wait_for(1s) == std::future_status::ready;
     stop_watchdog_thread();

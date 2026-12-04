@@ -228,7 +228,7 @@ struct ipc_session_t {
  bool peek_shared_texture_desc(D3D11_TEXTURE2D_DESC &desc) const { desc = texture_desc; return true; }
  capture_e wait_for_frame(std::chrono::milliseconds timeout) {
   assert(timeout == std::chrono::milliseconds(250));
-  ++waits;
+  assert(++waits <= 8); // Unexpected readiness retries must fail instead of hanging.
   return ready_on_wait && waits >= ready_on_wait ? capture_e::ok : result;
  }
 };
@@ -631,6 +631,7 @@ bool has_stream_session_activity() { return active; }
 bool selected_display_active = true, recovery_display_active = true, lose_display_during_open = false;
 bool lose_display_during_encoder = false;
 bool physical_active = false, topology_applied = true, restoring = false;
+bool desktop_encoder_ok = true;
 bool second_physical_active = false, desktop_can_capture = true, restore_clears_on_disarm = false;
 bool restore_accepts_disarm = false;
 bool restore_starts_after_sample = false, restore_starts_during_sample = false;
@@ -706,7 +707,6 @@ std::vector<std::string> calls;
 namespace VDISPLAY {
 void applyHdrProfileToOutput(const char *, const char *, const char *id) {
  assert(config::physical_pin == id && calls.back() == "capture");
- calls.push_back("physical_hdr");
 }
 }
 bool creation_ok = true, apply_ok = true, cache_ok = true, encoder_ok = true;
@@ -774,6 +774,7 @@ int probe_encoders() {
 }
 int probe_startup_encoder(std::stop_token stop, std::optional<platf::adapter_id_t> adapter = std::nullopt) {
  if (stop.stop_requested()) return -1;
+ if (sampling_desktop) { assert(adapter); return !desktop_encoder_ok; }
  if (!adapter) return probe_encoders();
  calls.push_back("physical_encoder");
  return !encoder_ok;
@@ -1040,6 +1041,13 @@ int main() {
   return run(std::move(results), true, false, false, true, "selected-virtual", true, encoder_failed, false, encoder_deferred);
  };
  display_helper_integration::snapshot_completed = false;
+ desktop_encoder_ok = false;
+ rtsp_physical_fallback_t no_physical_encoder {capture_clock::now() + std::chrono::seconds(8)};
+ sampling_desktop = true;
+ no_physical_encoder.remember_desktop(rtsp_stream::launch_session_t {});
+ sampling_desktop = false;
+ assert(!no_physical_encoder.physical_capture_ready && no_physical_encoder.virtual_deadline() == no_physical_encoder.normal_deadline);
+ desktop_encoder_ok = true;
  rtsp_physical_fallback_t unconfirmed {capture_clock::now() + std::chrono::seconds(8)};
  unconfirmed.remember_desktop(rtsp_stream::launch_session_t {});
  assert(unconfirmed.topology.empty() && !unconfirmed.physical_capture_ready);
@@ -1235,7 +1243,7 @@ int main() {
  assert(run_with_desktop({ready}) && last_physical_fallback);
  assert(capture_clock::now() == capture_clock::time_point{16400ms});
  assert(std::find(calls.begin(), calls.end(), "create") < std::find(calls.begin(), calls.end(), "physical_encoder"));
- assert(calls.back() == "physical_hdr");
+ assert(calls.back() == "capture");
  physical_probe_times = {2000ms};
  assert(!run_with_desktop({ready}) && !last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_hdr") == 0);
@@ -1626,6 +1634,30 @@ assert 'VDISPLAY::ensure_display(' not in http
 assert (root / 'src/main.cpp').read_text().count('VDISPLAY::ensure_display(required_adapter_luid, true)') == 1
 
 
+
+sudovda = (root / 'src/platform/windows/virtual_display_sudovda.cpp').read_text()
+watchdog_begin = sudovda.index('      const bool watchdog_running = [] {')
+watchdog_end = sudovda.index('      auto result = create_virtual_display_once(', watchdog_begin)
+watchdog_admission = common + r'''
+struct FakeThread { bool active = false; bool joinable() const { return active; } } g_watchdog_thread;
+std::mutex g_watchdog_thread_mutex;
+constexpr int INVALID_HANDLE_VALUE = -1;
+int SUDOVDA_DRIVER_HANDLE = 1, opens = 0;
+bool can_open = true;
+std::optional<int> create() {
+ auto open_driver = [] { ++opens; g_watchdog_thread.active = can_open; return can_open; };
+''' + sudovda[watchdog_begin:watchdog_end] + r'''
+ return 1;
+}
+int main() {
+ assert(create() && opens == 1 && g_watchdog_thread.active);
+ assert(create() && opens == 1);
+ g_watchdog_thread.active = false;
+ can_open = false;
+ assert(!create() && opens == 2);
+}
+'''
+
 # Exercise the actual file parser and the narrow preference loading boundary.
 config_source = (root / 'src/config.cpp').read_text()
 config_start = config_source.index('    if (auto value = vars.find("virtual_display_fast_fallback")')
@@ -1657,7 +1689,7 @@ int main() {
 
 with tempfile.TemporaryDirectory(prefix='capture-launch-recovery-') as directory:
     directory = Path(directory)
-    for name, program in [('fallback preference', fallback_preference), ('classification', classification), ('WGC readiness', wgc_readiness), ('DXGI readiness', dxgi_readiness), ('frame-push readiness', frame_push_readiness), ('manual switch', manual_switch), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
+    for name, program in [('watchdog admission', watchdog_admission), ('fallback preference', fallback_preference), ('classification', classification), ('WGC readiness', wgc_readiness), ('DXGI readiness', dxgi_readiness), ('frame-push readiness', frame_push_readiness), ('manual switch', manual_switch), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
         source = directory / f'{name}.cpp'
         binary = directory / name
         source.write_text(program)

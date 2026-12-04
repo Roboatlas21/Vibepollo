@@ -1750,7 +1750,9 @@ namespace nvhttp {
           capture_config.capture_output = *name;
           capture_deadline_stop_t stop(candidate_deadline);
           if (stop.token().stop_requested()) continue;
-          if (video::probe_capture(capture_config, adapter_id, stop.token(), *id) == video::capture_probe_result_e::ready &&
+          if (video::probe_startup_encoder(stop.token(), adapter_id) == 0 &&
+              !stop.token().stop_requested() && capture_clock::now() < candidate_deadline &&
+              video::probe_capture(capture_config, adapter_id, stop.token(), *id) == video::capture_probe_result_e::ready &&
               display_device::active_display_name_for_device_id(*id) == name &&
               capture_clock::now() < candidate_deadline && !stop.token().stop_requested() && !capture_shutdown_requested()) {
             physical_capture_ready = true;
@@ -2732,7 +2734,7 @@ namespace nvhttp {
         apply_rtsp_framegen_refresh_policy(*session, false, include_identity_log_fields);
         config::set_runtime_physical_capture_output(device_id);
         pending_output_override = device_id;
-        if (recover_virtual_first && !protected_peers && session->hdr_profile && !session->hdr_profile->empty()) {
+        if (!protected_peers && session->hdr_profile && !session->hdr_profile->empty()) {
           VDISPLAY::applyHdrProfileToOutput(session->client_name.c_str(), session->hdr_profile->c_str(), device_id.c_str());
         }
         physical_fallback->used = true;
