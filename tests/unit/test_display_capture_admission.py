@@ -130,7 +130,8 @@ namespace display_helper_integration {
   }
   void clear_pending_apply_queue_locked() {}
   bool ensure_helper_started(bool, bool, const std::function<bool()> &, std::chrono::steady_clock::time_point, bool) { return true; }
-  std::int64_t now_steady_us() { return 123; }
+  std::int64_t current_time_us = 123;
+  std::int64_t now_steady_us() { return current_time_us; }
   void invalidate_apply_verification() {}
   namespace platf::display_helper_client {
     bool send_revert(const std::string &, std::uint64_t *, bool *write_attempted) {
@@ -275,9 +276,11 @@ int main() {
     assert(apply(restore_request, &ticket, {}, policy) && ticket.mutation_possible);
     assert(g_restore_expected && g_restore_generation == 1 && g_last_revert_us == 123);
     g_restore_expected = false;
+    current_time_us = 456;
     fake::applied = fake::write_attempted = false;
     assert(!apply(restore_request, &ticket, {}, policy) && !ticket.mutation_possible);
     assert(!g_restore_expected && g_restore_generation == 1 && g_last_revert_us == 123);
+    current_time_us = 123;
     fake::reset(); g_restore_expected = false; fake::applied = false;
     assert(!apply(restore_request, &ticket, {}, policy) && ticket.mutation_possible);
     assert(g_restore_expected && g_restore_generation == 1 && g_last_revert_us == 123);

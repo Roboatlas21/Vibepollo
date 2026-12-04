@@ -1578,17 +1578,21 @@ namespace nvhttp {
     std::function<void()> make_stream_start_restore_disarm(
       std::function<bool()> cancelled,
       const std::chrono::steady_clock::time_point deadline,
-      std::function<void()> after_disarm = {}
+      std::function<void()> after_disarm = {},
+      bool start_deadline_on_first_call = false
     ) {
       // Preflight, VDD admission and pre-APPLY share one attempt. A failed
       // preflight must neither fall through to legacy helper termination nor
       // gain a fresh reconnect budget at the next display boundary.
-      return [cancelled = std::move(cancelled), deadline, after_disarm = std::move(after_disarm), attempted = false]() mutable {
+      const auto budget = deadline - std::chrono::steady_clock::now();
+      return [cancelled = std::move(cancelled), deadline, budget, start_deadline_on_first_call,
+              after_disarm = std::move(after_disarm), attempted = false]() mutable {
         if (attempted) {
           return;
         }
         attempted = true;
-        (void) display_helper_integration::disarm_pending_restore(cancelled, deadline, true);
+        const auto operation_deadline = start_deadline_on_first_call ? std::chrono::steady_clock::now() + budget : deadline;
+        (void) display_helper_integration::disarm_pending_restore(cancelled, operation_deadline, true);
         if (after_disarm) after_disarm();
       };
     }
@@ -7330,7 +7334,8 @@ namespace nvhttp {
       rtsp_physical_fallback_t::restore_deadline(no_active_sessions && !launch_session->input_only && !joining_existing_game_output),
       [&physical_fallback] {
         physical_fallback.normal_deadline = capture_clock::now() + display_helper_integration::kStreamStartApplyVerificationTimeout;
-      }
+      },
+      true
     );
     if (allow_session_display_changes) {
       // The admission path also uses this attempt for on-demand recreation.

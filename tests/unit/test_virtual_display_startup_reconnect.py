@@ -798,8 +798,9 @@ template<class... T> void stage_retained_rtsp_virtual_display_recovery(T &&...) 
 namespace display_helper_integration {
   constexpr auto kStreamStartApplyVerificationTimeout = 8s;
   bool resume_restore_pending = true;
-  bool disarm_pending_restore(const std::function<bool()> &, Time, bool = false) {
-    advance(3000); resume_restore_pending = false; return true;
+  bool disarm_pending_restore(const std::function<bool()> &cancelled, Time deadline, bool = false) {
+    if (cancelled() || fake_now >= deadline) return false;
+    advance(3000); resume_restore_pending = false; return fake_now < deadline;
   }
   bool restore_in_progress(const std::function<bool()> &, Time) { return resume_restore_pending; }
   namespace request_policy {
@@ -832,8 +833,9 @@ void prepare_resume(ResumeSession &session, bool request_virtual_display, bool r
   auto apply_framegen_refresh_policy = [](bool) {};
   const bool sample_physical_desktop = true, no_active_sessions = true, capture_display_recovery = false;
   const bool joining_existing_game_output = false;
-  const auto started = fake_now;
 ''' + preflight + r'''
+  advance(5000); // Retained output lookup can outlive the initial preflight deadline.
+  const auto started = fake_now;
   const physical_deadline_t baseline {
     Time::max(), 0,
     [] { return display_helper_integration::resume_restore_pending; },
