@@ -32,6 +32,9 @@ pending_read = source.index('  PipeResult WinPipe::handle_pending_receive_operat
 read_timeout_start = source.index('      CancelIoEx(_pipe.get(), ctx.get());', pending_read)
 read_timeout_end = source.index('      return Timeout;', read_timeout_start) + len('      return Timeout;')
 read_timeout = source[read_timeout_start:read_timeout_end]
+receive_start = source.index('  PipeResult WinPipe::receive(')
+receive_body = source.index('{', receive_start) + 1
+receive_reset = source[receive_body:source.index('    if (!_connected', receive_body)]
 factory_decl = '\n'.join(re.findall(r'^    std::unique_ptr<INamedPipe> create_server\([^\n]+', header[header.index('  class AnonymousPipeFactory:'):], re.M)).replace(' override;', ';')
 create = 'factory.create_server("control", [&] { return stop.load(); })' if 'stop_requested' in factory else 'factory.create_server("control")'
 code = r'''
@@ -150,6 +153,7 @@ int failures=0;
 void check(bool ok,const char* name){if(!ok){++failures;std::cerr<<"FAIL: "<<name<<"\n";}}
 PipeResult drain_timed_out_read(bool completed, size_t &bytesRead){
  using enum PipeResult;
+// RECEIVE_RESET
  auto _pipe=std::make_unique<int>(0), ctx=std::make_unique<int>(0);
  auto CancelIoEx=[](int*,int*) {};
  constexpr int wait_for_completion = 1;
@@ -212,13 +216,12 @@ int main(){
  check(fallback->data_connections==0&&fallback->disconnects==0,"framed fallback keeps control connection");
  size_t transferred=0;
  check(drain_timed_out_read(true,transferred)==PipeResult::Success&&transferred==1,"a completed ACK survives the timeout race");
- transferred=0;
  check(drain_timed_out_read(false,transferred)==PipeResult::Timeout&&transferred==0,"a cancelled read remains a timeout");
  std::cout<<"10 complete production anonymous handshake cancellation/handoff/fallback/isolation scenarios, failures="<<failures<<"\n";
  return failures?1:0;
 }
 '''
-for name,value in [('INTERFACE',interface),('MESSAGE',message),('HELPERS',helpers),('FACTORY',factory),('FACTORY_DECL',factory_decl),('CLASSES',classes),('READ_TIMEOUT',read_timeout.replace('TRUE', 'wait_for_completion'))]:
+for name,value in [('INTERFACE',interface),('MESSAGE',message),('HELPERS',helpers),('FACTORY',factory),('FACTORY_DECL',factory_decl),('CLASSES',classes),('READ_TIMEOUT',read_timeout.replace('TRUE', 'wait_for_completion')),('RECEIVE_RESET',receive_reset)]:
     code = code.replace('// '+name+'\n',value+'\n')
 code=code.replace('CREATE',create)
 with tempfile.TemporaryDirectory(prefix='wgc-anonymous-replay-') as temp:
