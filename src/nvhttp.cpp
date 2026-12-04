@@ -1682,11 +1682,13 @@ namespace nvhttp {
         }
       }
 
+      bool can_sample_desktop(const rtsp_stream::launch_session_t &session) const {
+        return !sampled && !session.input_only && !session.secondary_game_client && !session.requested_resolution_only &&
+               remote_display_topology::instance().protected_remote_monitor_client_ids().empty();
+      }
+
       void remember_desktop(const rtsp_stream::launch_session_t &session) {
-        if (sampled || session.input_only || session.secondary_game_client || session.requested_resolution_only ||
-            !remote_display_topology::instance().protected_remote_monitor_client_ids().empty()) {
-          return;
-        }
+        if (!can_sample_desktop(session)) return;
         sampled = true;
         auto current = display_helper_integration::capture_current_topology();
         if (!current) return;
@@ -2073,8 +2075,10 @@ namespace nvhttp {
       // Snapshot current display state BEFORE any display enumeration.
       // queryDisplayConfig(QueryType::All) calls during display discovery can activate
       // external dummy plugs, which would pollute the snapshot used for session restore.
+      const bool sample_physical_desktop = physical_fallback && request_virtual_display &&
+                                          physical_fallback->can_sample_desktop(*launch_session);
       if (no_active_sessions && !capture_display_recovery) {
-        const auto snapshot_deadline = physical_fallback && request_virtual_display ?
+        const auto snapshot_deadline = sample_physical_desktop ?
           rtsp_physical_fallback_t::snapshot_deadline(display_startup_deadline) : display_startup_deadline;
         if (!display_helper_integration::snapshot_current_display_state(
               display_startup_cancelled,
@@ -2083,7 +2087,7 @@ namespace nvhttp {
         }
       }
 
-      if (physical_fallback && request_virtual_display && no_active_sessions && !capture_display_recovery &&
+      if (sample_physical_desktop && no_active_sessions && !capture_display_recovery &&
           !display_startup_cancelled()) {
         physical_fallback->remember_desktop(*launch_session);
       }
@@ -2499,22 +2503,32 @@ namespace nvhttp {
             // Preserve newly attached outputs, including their clone group when
             // it contains a saved physical monitor. Probe only known physical IDs.
             for (const auto &group : *current) {
-              auto destination = replacement_topology.end();
               std::vector<std::string> additions;
               for (const auto &id : group) {
                 const auto saved = std::find_if(replacement_topology.begin(), replacement_topology.end(), [&](const auto &existing) {
                   return std::find(existing.begin(), existing.end(), id) != existing.end();
                 });
-                if (saved != replacement_topology.end()) {
-                  if (destination == replacement_topology.end()) destination = saved;
-                } else {
-                  const auto managed = VDISPLAY::is_any_managed_virtual_display_output(id);
-                  if (managed == true) continue;
-                  additions.push_back(id);
-                  if (managed == false) candidates.push_back(id);
-                }
+                if (saved != replacement_topology.end()) continue;
+                const auto managed = VDISPLAY::is_any_managed_virtual_display_output(id);
+                if (managed == true) continue;
+                additions.push_back(id);
+                if (managed == false) candidates.push_back(id);
               }
               if (additions.empty()) continue;
+              auto destination = replacement_topology.end();
+              for (auto saved = replacement_topology.begin(); saved != replacement_topology.end();) {
+                const bool shares_clone = std::ranges::any_of(*saved, [&](const auto &id) {
+                  return std::find(group.begin(), group.end(), id) != group.end();
+                });
+                if (!shares_clone) {
+                  ++saved;
+                } else if (destination == replacement_topology.end()) {
+                  destination = saved++;
+                } else {
+                  destination->insert(destination->end(), saved->begin(), saved->end());
+                  saved = replacement_topology.erase(saved);
+                }
+              }
               if (destination == replacement_topology.end()) {
                 replacement_topology.push_back(std::move(additions));
               } else {
@@ -2661,6 +2675,10 @@ namespace nvhttp {
         (can_fall_back && physical_fallback->physical_capture_ready ? virtual_deadline :
            capture_clock::now() + display_helper_integration::kStreamStartApplyVerificationTimeout);
       const auto try_virtual_recovery = [&](capture_clock::time_point deadline) {
+        const auto cancelled = [deadline] {
+          return capture_shutdown_requested() || capture_clock::now() >= deadline;
+        };
+        if (cancelled()) return false;
         BOOST_LOG(warning) << "Capture initialization failed because its display is unavailable; retrying with a session-owned exclusive virtual display.";
         revert_display_configuration = true;
         session->capture_display_recovery = true;
@@ -2690,9 +2708,6 @@ namespace nvhttp {
           (void) video::clear_pending_virtual_display_adapter_hint(*pending_adapter_hint);
           pending_adapter_hint.reset();
         }
-        const auto cancelled = [deadline] {
-          return capture_shutdown_requested() || capture_clock::now() >= deadline;
-        };
         const auto disarm = make_stream_start_restore_disarm(cancelled, deadline);
         prepare_virtual_display_for_session(
           session,
@@ -2757,8 +2772,8 @@ namespace nvhttp {
         }
         // A delayed or deferred APPLY still needs a capture check on the recovered output.
         const auto retry = probe_session_capture(deadline);
-        // Secure-desktop/IPC failures retain the normal runtime retry behavior;
-        // only another display failure (or a missing encoder) rejects recovery.
+        // Ordinary secure-desktop/IPC failures can still use runtime retry.
+        // After a failed physical probe require a verified frame from recovery.
         if (!cancelled() && (retry == ready || (retry == capture_failed && !physical_attempted))) {
           if (startup_encoder_failed) *startup_encoder_failed = false;
           return true;

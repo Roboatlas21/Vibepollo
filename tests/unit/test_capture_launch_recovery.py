@@ -438,6 +438,7 @@ bool second_physical_active = false, desktop_can_capture = true, restore_clears_
 bool recovery_at_capacity = false, recovery_catalog_rejected = false;
 bool lose_physical_after_sample = false;
 bool activate_monitor_after_sample = false;
+bool merge_live_clones_after_sample = false;
 bool sampling_desktop = false;
 struct capture_clock : std::chrono::steady_clock {
  static inline time_point time;
@@ -654,6 +655,12 @@ int main() {
    sampling_desktop = false;
   }
   if (activate_monitor_after_sample) display_helper_integration::desktop->back().push_back("physical-3");
+  if (merge_live_clones_after_sample) {
+   auto &topology = *display_helper_integration::desktop;
+   topology.front().insert(topology.front().end(), topology.back().begin(), topology.back().end());
+   topology.front().push_back("physical-3");
+   topology.pop_back();
+  }
   if (lose_physical_after_sample) physical_active = false;
   capture_clock::time += startup_elapsed;
   const auto result = recover_failed_capture_for_session(session, audio, output, hint, may_change, false, revert, &rearm, true, sample ? &fallback : nullptr, &encoder_failed);
@@ -743,6 +750,11 @@ int main() {
  assert(run_with_desktop({ready}, true) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
  activate_monitor_after_sample = false;
+ display_helper_integration::desktop = topology_t{{"physical-1", "selected-virtual"}, {"other-vdd"}, {"physical-2"}};
+ merge_live_clones_after_sample = true;
+ assert(run_with_desktop({ready}, true) && last_physical_fallback);
+ assert((display_helper_integration::applied_physical_topology == topology_t{{"physical-1", "physical-2", "physical-3"}}));
+ merge_live_clones_after_sample = false;
  display_helper_integration::desktop = topology_t{{"physical-1", "selected-virtual"}, {"other-vdd"}, {"physical-2"}};
  assert(run_with_desktop({no_frame, no_frame, ready}) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "create") == 1);
@@ -871,6 +883,9 @@ int main() {
  assert(platf::virtual_display_cleanup::cleanups == 2);
 
  rtsp_physical_fallback_t fallback {capture_clock::time_point{}};
+ rtsp_stream::launch_session_t catalog_session {};
+ catalog_session.requested_resolution_only = true;
+ assert(!fallback.can_sample_desktop(catalog_session));
  bool monitor_started = false;
  fallback.start_recovery_monitor = [&] {
   monitor_started = true;
@@ -884,23 +899,27 @@ int main() {
 preservation = common + r'''
 namespace display_helper_integration {
 int snapshots = 0;
-bool snapshot_current_display_state(const std::function<bool()> &, std::chrono::steady_clock::time_point) { ++snapshots; return true; }
+std::chrono::steady_clock::time_point snapshot_deadline;
+bool snapshot_current_display_state(const std::function<bool()> &, std::chrono::steady_clock::time_point deadline) {
+ ++snapshots;
+ snapshot_deadline = deadline;
+ return true;
 }
-struct session_t { bool capture_display_recovery = false; std::optional<std::string> output_name_override; };
-struct app_t { std::optional<std::string> output_name_override = "physical"; } _app;
-struct rtsp_physical_fallback_t { static auto snapshot_deadline(auto deadline) { return deadline; } };
-void prepare_snapshot(bool no_active_sessions, bool capture_display_recovery) {
- rtsp_physical_fallback_t *physical_fallback = nullptr;
- bool request_virtual_display = false;
+}
+struct rtsp_physical_fallback_t { static auto snapshot_deadline(auto deadline) { return deadline - std::chrono::seconds(4); } };
+void prepare_snapshot(bool no_active_sessions, bool capture_display_recovery, bool sample_physical_desktop = false) {
  std::function<bool()> display_startup_cancelled = [] { return false; };
- auto display_startup_deadline = std::chrono::steady_clock::now();
+ const std::chrono::steady_clock::time_point display_startup_deadline {std::chrono::seconds(8)};
 ''' + function((root / 'src/nvhttp.cpp').read_text(), '      if (no_active_sessions && !capture_display_recovery) {') + r'''
 }
 int main() {
  prepare_snapshot(true, false);
  assert(display_helper_integration::snapshots == 1);
+ assert(display_helper_integration::snapshot_deadline.time_since_epoch() == std::chrono::seconds(8));
  prepare_snapshot(true, true);
  assert(display_helper_integration::snapshots == 1); // Retry keeps the original restore baseline.
+ prepare_snapshot(true, false, true);
+ assert(display_helper_integration::snapshot_deadline.time_since_epoch() == std::chrono::seconds(4));
 
 }
 '''
