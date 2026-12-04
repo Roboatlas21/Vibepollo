@@ -1716,18 +1716,23 @@ namespace nvhttp {
         // Only shorten virtual recovery when an exact physical output was
         // usable before the virtual setup. A merely attached monitor is not proof.
         const auto deadline = std::min(physical_host_deadline(), capture_clock::now() + std::chrono::seconds(1));
-        capture_deadline_stop_t stop(deadline);
         auto capture_config = make_rtsp_capture_probe_config(session);
         capture_config.capture_source = video::capture_source_e::exact_output;
-        for (auto id = candidates.begin(); id != candidates.end() && !stop.token().stop_requested(); ++id) {
+        for (auto id = candidates.begin(); id != candidates.end(); ++id) {
+          const auto started = capture_clock::now();
+          if (started >= deadline || capture_shutdown_requested()) break;
+          const auto candidate_deadline = started + (deadline - started) / (candidates.end() - id);
           const auto name = display_device::active_display_name_for_device_id(*id);
           if (!name) continue;
           const auto adapter = platf::resolve_output_adapter(*name);
           if (!adapter) continue;
           const platf::adapter_id_t adapter_id {adapter.luid->HighPart, adapter.luid->LowPart};
           capture_config.capture_output = *name;
+          capture_deadline_stop_t stop(candidate_deadline);
+          if (stop.token().stop_requested()) continue;
           if (video::probe_capture(capture_config, adapter_id, stop.token()) == video::capture_probe_result_e::ready &&
-              capture_clock::now() < deadline && display_device::active_display_name_for_device_id(*id) == name) {
+              display_device::active_display_name_for_device_id(*id) == name &&
+              capture_clock::now() < candidate_deadline && !stop.token().stop_requested() && !capture_shutdown_requested()) {
             physical_capture_ready = true;
             std::rotate(candidates.begin(), id, id + 1);
             break;
@@ -2538,6 +2543,9 @@ namespace nvhttp {
             // replacement would have to decide whether to keep it active.
             if (unclassified_output && needs_replacement) return false;
             probe_live_desktop = !needs_replacement && (unclassified_output || *current == replacement_topology);
+          } else {
+            if (needs_replacement) return false;
+            probe_live_desktop = true;
           }
         } else {
           probe_live_desktop = true;

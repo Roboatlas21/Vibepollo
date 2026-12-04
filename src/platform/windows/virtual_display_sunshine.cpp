@@ -62,6 +62,7 @@
 #include <icm.h>
 #include <iomanip>
 #include <iostream>
+#include <latch>
 #include <limits>
 #include <map>
 #include <memory>
@@ -6017,16 +6018,12 @@ namespace VDISPLAY_SUNSHINE {
     auto clear_start_in_progress = util::fail_guard([]() {
       g_watchdog_start_in_progress = false;
     });
-    stop_watchdog_thread();
 
-    // Save the callback so recovery can restart the lease feed thread with the same callback.
-    store_watchdog_fail_cb(failCb);
-    auto failure_cb = std::make_shared<std::function<void()>>(std::move(failCb));
-
+    const auto reopen_behavior = driver_lease_tracker().all().empty() ? recovery_behavior : OpenRecoveryBehavior::transport_only;
     if (!ensure_control_transport_responsive(
           "Sunshine virtual display lease feed",
           stop_token,
-          recovery_behavior
+          reopen_behavior
         )) {
       return false;
     }
@@ -6046,25 +6043,17 @@ namespace VDISPLAY_SUNSHINE {
     if (!check_driver_protocol_compatible(ping_client)) {
       return false;
     }
+    if (stop_token.stop_requested()) return false;
     auto ping_transport = std::shared_ptr<sunshine_driver::WindowsControlTransport> {
       std::move(opened.transport)
     };
 
-    const auto now = std::chrono::steady_clock::now();
-    const auto deadline = now + WATCHDOG_INIT_GRACE;
-    {
-      std::lock_guard<std::mutex> wake_lock(g_watchdog_wake_mutex);
-      const bool feed_was_requested = g_watchdog_feed_requested.load(std::memory_order_acquire);
-      g_watchdog_stop_requested.store(false, std::memory_order_release);
-      g_watchdog_grace_deadline_ns.store(steady_ticks_from_time(deadline), std::memory_order_release);
-      g_watchdog_feed_requested.store(feed_was_requested, std::memory_order_release);
-      ++g_watchdog_wake_generation;
-    }
-    g_watchdog_wake_cv.notify_all();
-
+    store_watchdog_fail_cb(failCb);
+    auto failure_cb = std::make_shared<std::function<void()>>(std::move(failCb));
     const auto sleep_duration = std::chrono::milliseconds(DRIVER_LEASE_TIMEOUT_MS / 3);
-
-    std::thread ping_thread([sleep_duration, failure_cb = std::move(failure_cb), ping_transport]() mutable {
+    auto start_feeding = std::make_shared<std::latch>(1);
+    auto run_watchdog = [sleep_duration, failure_cb = std::move(failure_cb), ping_transport, start_feeding]() mutable {
+      start_feeding->wait();
       sunshine_driver::ControlClient client {*ping_transport};
       uint8_t fail_count = 0;
       std::uint64_t observed_generation = 0;
@@ -6119,14 +6108,31 @@ namespace VDISPLAY_SUNSHINE {
           return;
         }
       }
-    });
+    };
+    std::thread ping_thread;
+    try {
+      ping_thread = std::thread(std::move(run_watchdog));
+    } catch (const std::system_error &err) {
+      BOOST_LOG(error) << "Sunshine virtual display: could not start the lease watchdog: " << err.what();
+      return false;
+    }
 
+    // The old watchdog continues feeding until its validated replacement exists.
+    stop_watchdog_thread();
+    const auto deadline = std::chrono::steady_clock::now() + WATCHDOG_INIT_GRACE;
+    {
+      std::lock_guard<std::mutex> wake_lock(g_watchdog_wake_mutex);
+      g_watchdog_stop_requested.store(false, std::memory_order_release);
+      g_watchdog_grace_deadline_ns.store(steady_ticks_from_time(deadline), std::memory_order_release);
+      ++g_watchdog_wake_generation;
+    }
+    g_watchdog_wake_cv.notify_all();
     {
       std::lock_guard<std::mutex> lock(g_watchdog_thread_mutex);
       g_watchdog_transport = std::move(ping_transport);
       g_watchdog_thread = std::move(ping_thread);
     }
-
+    start_feeding->count_down();
     return true;
   }
 
@@ -8321,7 +8327,8 @@ namespace VDISPLAY_SUNSHINE {
     std::stop_token stop_token,
     bool preserve_peer_displays
   ) {
-    const auto cancelled = [&] { return cancel_recovery_monitor && stop_token.stop_requested(); };
+    bool reclaimed_for_removal = false;
+    const auto cancelled = [&] { return cancel_recovery_monitor && !reclaimed_for_removal && stop_token.stop_requested(); };
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(
       display_helper::borrow::helper_process().load(std::memory_order_acquire), cancelled
     );
@@ -8331,7 +8338,6 @@ namespace VDISPLAY_SUNSHINE {
     // has been stopped. Otherwise a stale transport at exactly that point can
     // orphan the display the cancelled recovery just created. External
     // removal, by contrast, may abandon before opening a new transport.
-    const std::stop_token reopen_stop_token = cancel_recovery_monitor ? stop_token : std::stop_token {};
     const auto reopen_recovery_behavior = cancel_recovery_monitor || preserve_peer_displays ?
                                             OpenRecoveryBehavior::transport_only :
                                             OpenRecoveryBehavior::recover_driver;
@@ -8354,6 +8360,7 @@ namespace VDISPLAY_SUNSHINE {
     bool opened_handle = false;
 
     auto ensure_handle = [&](bool force_reopen = false) -> bool {
+      const std::stop_token reopen_stop_token = cancel_recovery_monitor && !reclaimed_for_removal ? stop_token : std::stop_token {};
       std::unique_lock lifecycle_lock(g_watchdog_lifecycle_mutex, std::defer_lock);
       if (!lock_watchdog_lifecycle(lifecycle_lock, reopen_stop_token)) return false;
       transport = control_transport_snapshot();
@@ -8391,6 +8398,7 @@ namespace VDISPLAY_SUNSHINE {
         abort_recovery_monitor(guid_uuid);
       } else {
         deferred_hdr_profile_workers().request_stop(guid_uuid.string());
+        deferred_scale_workers().request_stop(guid_uuid.string());
       }
       track_virtual_display_removed(guid_uuid);
       note_virtual_display_teardown();
@@ -8419,6 +8427,7 @@ namespace VDISPLAY_SUNSHINE {
           return false;
         }
         lease_info = driver_lease_tracker().get(guid_uuid);
+        reclaimed_for_removal = reclaimed == VirtualDisplayReclaimResult::reclaimed && lease_info.has_value();
       }
     }
 
@@ -8479,7 +8488,7 @@ namespace VDISPLAY_SUNSHINE {
       }
     }
 
-    if (opened_handle && initial_transport_invalid) {
+    if (opened_handle && initial_transport_invalid && driver_lease_tracker().all().empty()) {
       reset_control_transport(reopen_recovery_behavior);
     }
 

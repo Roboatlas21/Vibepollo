@@ -89,6 +89,7 @@ PROGRAM = r'''
 #include <functional>
 #include <future>
 #include <iostream>
+#include <latch>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -226,6 +227,7 @@ namespace VDISPLAY_SUNSHINE {
   int next_transport_id = 1;
   int device_open_count = 0;
   bool open_succeeds = true;
+  std::stop_source *cancel_while_opening_device = nullptr;
   bool opened_transport_responsive = true;
   bool requested_resolution_catalog_supported = true;
   int requested_resolution_catalog_checks = 0;
@@ -502,6 +504,21 @@ namespace VDISPLAY_SUNSHINE {
           "successful reopen retains the independent peer watchdog");
   }
 
+  void test_cancelled_ping_replacement_keeps_existing_feeder() {
+    reset_fixture();
+    replace_control_transport(std::make_unique<Transport>(Transport {1, true, true, 0}));
+    check(start_ping_thread_impl([] {}, {}, OpenRecoveryBehavior::transport_only), "peer feeder starts");
+    const auto watchdog = g_watchdog_transport;
+    lease_owned = true;
+    g_watchdog_feed_requested.store(true);
+    std::stop_source cancellation;
+    cancel_while_opening_device = &cancellation;
+    const bool replaced = start_ping_thread_impl([] {}, cancellation.get_token(), OpenRecoveryBehavior::transport_only);
+    cancel_while_opening_device = nullptr;
+    check(!replaced && g_watchdog_transport == watchdog && g_watchdog_feed_requested.load(),
+          "cancellation during replacement preserves the active feeder");
+  }
+
   void test_unhealthy_recovery_reopens_and_recreates_for_stale_provenance() {
     reset_fixture();
     auto original = std::make_shared<Transport>(Transport {1, true, false, 0});
@@ -674,6 +691,7 @@ namespace VDISPLAY_SUNSHINE {
     test_ping_open_does_not_replace_shared_transport();
     test_ping_cancels_while_waiting_for_recovery();
     test_cancelled_reopen_preserves_peer_watchdog();
+    test_cancelled_ping_replacement_keeps_existing_feeder();
     test_unhealthy_recovery_reopens_and_recreates_for_stale_provenance();
     test_same_transport_with_changed_luid_still_recreates();
     test_health_gate_preserves_healthy_transport();
@@ -698,6 +716,7 @@ namespace sunshine_driver {
   open_result open_first_control_device() {
     using namespace VDISPLAY_SUNSHINE;
     ++device_open_count;
+    if (cancel_while_opening_device) cancel_while_opening_device->request_stop();
     if (!open_succeeds) return {};
     auto transport = std::make_unique<WindowsControlTransport>();
     transport->id = next_transport_id++;

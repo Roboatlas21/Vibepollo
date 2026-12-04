@@ -7586,6 +7586,7 @@ namespace video {
     if (outputs.empty() || selected < 0 || selected >= static_cast<int>(outputs.size())) {
       return capture_probe_result_e::display_unavailable;
     }
+    if (readiness_probe && readiness_probe->stop_requested()) return capture_probe_result_e::no_frame;
     // Match normal capture selection and adapter policy. Never publish a probe
     // as a live capture instance or retain its backend across RTSP admission.
     auto display = platf::display(type, outputs[selected], config, physical_adapter);

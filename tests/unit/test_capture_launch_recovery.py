@@ -53,7 +53,11 @@ classification = common + r'''
 namespace display_device {
 enum class DisplayRecoveryBehavior { Skip };
 struct DisplayRecoveryBehaviorGuard { explicit DisplayRecoveryBehaviorGuard(DisplayRecoveryBehavior) {} };
-auto map_output_name(const std::string &output) { return output; }
+std::stop_source *cancel_name_lookup = nullptr;
+auto map_output_name(const std::string &output) {
+  if (cancel_name_lookup) cancel_name_lookup->request_stop();
+  return output;
+}
 std::optional<std::string> pinned_display_name = "physical-pin";
 auto active_display_name_for_device_id(const std::string &id) {
   assert(id == "physical-id");
@@ -124,6 +128,11 @@ int main() {
   assert(video::probe_capture(exact) == display_unavailable);
   assert(platf::attempts == attempts + 1 && platf::attempted_output == "missing"); // Never open a physical fallback.
   exact.capture_output = "virtual";
+  std::stop_source cancellation;
+  display_device::cancel_name_lookup = &cancellation;
+  assert(video::probe_capture(exact, std::nullopt, cancellation.get_token()) == no_frame);
+  assert(platf::attempts == attempts + 1);
+  display_device::cancel_name_lookup = nullptr;
   assert(video::probe_capture(exact) == ready);
   assert(video::probe_capture(exact, platf::adapter_id_t{1, 2}) == ready);
   assert((platf::attempted_adapter == platf::adapter_id_t{1, 2}));
@@ -452,6 +461,7 @@ bool physical_active = false, topology_applied = true, restoring = false;
 bool second_physical_active = false, desktop_can_capture = true, restore_clears_on_disarm = false;
 bool restore_accepts_disarm = false;
 bool attach_unknown_after_sample = false, display_apply_may_mutate = false;
+bool lose_topology_after_sample = false, first_sample_stalls = false;
 bool recovery_at_capacity = false, recovery_catalog_rejected = false;
 bool lose_physical_after_sample = false;
 bool activate_monitor_after_sample = false;
@@ -478,10 +488,12 @@ bool selected_output_probed = false;
 std::vector<std::chrono::milliseconds> physical_probe_times;
 capture_clock::time_point last_recovery_deadline;
 capture_clock::time_point last_physical_apply_deadline;
+capture_clock::time_point readiness_deadline;
 bool capture_shutdown_requested() { return false; }
 class capture_deadline_stop_t {
 public:
  explicit capture_deadline_stop_t(capture_clock::time_point deadline) {
+  readiness_deadline = deadline;
   if (capture_clock::now() >= deadline) source.request_stop();
  }
  std::stop_token token() const { return source.get_token(); }
@@ -536,6 +548,10 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<platf
  assert(config.framerate == 60 && config.framerateX100 == 6000);
  if (sampling_desktop) {
   assert(stop && adapter && config.capture_source == capture_source_e::exact_output);
+  if (first_sample_stalls && config.capture_output == "physical-name-2") {
+   capture_clock::time = readiness_deadline;
+   return capture_probe_result_e::no_frame;
+  }
   return desktop_can_capture ? capture_probe_result_e::ready : capture_probe_result_e::capture_failed;
  }
  calls.push_back("capture"); assert(!results.empty());
@@ -706,6 +722,7 @@ int main() {
    display_helper_integration::desktop = display_helper_integration::topology_t{{"physical-1"}, {"physical-2", "physical-3"}};
   }
   if (attach_unknown_after_sample) display_helper_integration::desktop->back().push_back("unknown");
+  if (lose_topology_after_sample) display_helper_integration::desktop.reset();
   fallback.display_apply_pending = display_apply_may_mutate;
   if (lose_physical_after_sample) physical_active = false;
   capture_clock::time += startup_elapsed;
@@ -791,6 +808,9 @@ int main() {
  assert((calls == std::vector<std::string>{"capture"}));
  finish_probe_at_deadline = false;
  startup_elapsed = std::chrono::milliseconds(0);
+ second_physical_active = first_sample_stalls = true;
+ assert(run_with_desktop({ready}, true) && config::physical_pin == "physical-1");
+ first_sample_stalls = second_physical_active = false;
  assert(run_with_desktop({ready}, true) && last_physical_fallback);
  assert((calls == std::vector<std::string>{"clear_hint", "physical_apply", "physical_encoder", "capture"}));
  using display_helper_integration::topology_t;
@@ -855,6 +875,16 @@ int main() {
  assert(last_physical_apply_deadline == capture_clock::time_point{std::chrono::milliseconds(1550)});
  restore_clears_on_disarm = false;
  restoring = false;
+ const auto saved_desktop = display_helper_integration::desktop;
+ lose_topology_after_sample = true;
+ assert(run_with_desktop({ready}, true) && last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
+ display_helper_integration::desktop = saved_desktop;
+ display_apply_may_mutate = true;
+ assert(!run_with_desktop({}, true) && !last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
+ display_helper_integration::desktop = saved_desktop;
+ lose_topology_after_sample = display_apply_may_mutate = false;
  selected_display_active = true;
  assert(run_with_desktop({capture_failed}) && !last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
