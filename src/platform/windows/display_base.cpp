@@ -1716,6 +1716,7 @@ namespace platf {
           BOOST_LOG(info) << "capture=idd-push initialized the live frame-push session.";
           return frame_push_display;
         }
+        if (config.capture_probe_stop.stop_requested()) return {};
       }
 #else
       frame_push_selection = frame_push::policy::select(true, false, false, false, false);

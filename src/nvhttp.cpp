@@ -1697,6 +1697,9 @@ namespace nvhttp {
           return capture_shutdown_requested() || capture_clock::now() >= deadline;
         };
         if (cancelled() || display_helper_integration::restore_in_progress(cancelled, deadline)) return;
+        // A sent DISARM can retire the host guard before the helper settles.
+        // A completed snapshot confirms the helper had no pending mutation.
+        if (!display_helper_integration::snapshot_current_display_state(cancelled, deadline, true)) return;
         auto current = display_helper_integration::capture_current_topology();
         // Do not retain an intermediate layout from a restore started during
         // enumeration. The current desktop can still be probed once settled.
@@ -2092,12 +2095,10 @@ namespace nvhttp {
       // external dummy plugs, which would pollute the snapshot used for session restore.
       const bool sample_physical_desktop = physical_fallback && request_virtual_display &&
                                           physical_fallback->can_sample_desktop(*launch_session);
-      if (no_active_sessions && !capture_display_recovery) {
-        const auto snapshot_deadline = sample_physical_desktop ?
-          rtsp_physical_fallback_t::snapshot_deadline(display_startup_deadline) : display_startup_deadline;
+      if (no_active_sessions && !capture_display_recovery && !sample_physical_desktop) {
         if (!display_helper_integration::snapshot_current_display_state(
               display_startup_cancelled,
-              snapshot_deadline)) {
+              display_startup_deadline)) {
           BOOST_LOG(warning) << "Display helper snapshot before session start was not accepted.";
         }
       }

@@ -126,17 +126,26 @@ namespace platf::frame_push {
     return {Status::Ready, newest, std::move(pixels.pixels)};
   }
 
-  Frame wait_for_first_frame(Session &session, const std::uint32_t timeout_ms) {
+  Frame wait_for_first_frame(Session &session, const std::uint32_t timeout_ms, std::stop_token stop) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds {timeout_ms};
+    const auto max_wait_ms = stop.stop_possible() ? 25 : max_frame_wait_ms;
     while (session.active()) {
+      if (stop.stop_requested()) {
+        session.stop();
+        return {Status::Stopped, {}, {}};
+      }
       const auto now = std::chrono::steady_clock::now();
       if (now >= deadline) {
         session.stop();
         return {Status::Timeout, {}, {}};
       }
       const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
-      const auto wait_ms = static_cast<std::uint32_t>((std::clamp<std::int64_t>)(remaining.count(), 1, max_frame_wait_ms));
+      const auto wait_ms = static_cast<std::uint32_t>((std::clamp<std::int64_t>)(remaining.count(), 1, max_wait_ms));
       auto frame = session.next(wait_ms);
+      if (stop.stop_requested()) {
+        session.stop();
+        return {Status::Stopped, {}, {}};
+      }
       // Session::next() may scan the ring and copy a private frame after its
       // event wait. Do not accept a Ready result that completed past the
       // startup cutoff, even when the wait itself began before the deadline.

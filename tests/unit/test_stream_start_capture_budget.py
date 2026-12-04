@@ -103,8 +103,12 @@ int main() {
   check(platf::attempts==5 && sleeps==std::vector{300ms,400ms,500ms,600ms,700ms},
         "verified physical fallback must get its ordinary settling retries");
   setup();
+  publish(ApplyRetryPolicy::StreamStart, Clock::now()+250ms);
+  check(remaining_stream_start_budget()==250ms,"session-bound budget before full apply");
   publish(ApplyRetryPolicy::Full, Clock::now()+10s);
   check(!remaining_stream_start_budget(),"full apply clears the bounded budget");
+  publish(ApplyRetryPolicy::StreamStart, Clock::now()+250ms);
+  check(remaining_stream_start_budget()==250ms,"session-bound budget before standalone apply");
   publish(ApplyRetryPolicy::StreamStart, Clock::now()+250ms, false);
   check(!remaining_stream_start_budget(),"standalone apply leaves capture its own settling window");
   reset_display(output,0,"display",{});

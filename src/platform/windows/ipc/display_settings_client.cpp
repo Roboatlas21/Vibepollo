@@ -2096,7 +2096,8 @@ namespace platf::display_helper_client {
   bool send_snapshot_current_within(
     const std::string &json_payload,
     const std::chrono::steady_clock::time_point operation_deadline,
-    std::function<bool()> cancellation_predicate) {
+    std::function<bool()> cancellation_predicate,
+    const bool require_completion) {
     BOOST_LOG(debug) << "Display helper IPC: bounded SNAPSHOT_CURRENT request queued";
     // The snapshot shares the caller's stream-start budget while holding the
     // single response reader, so it keeps the same per-stage cap the unbounded
@@ -2132,7 +2133,7 @@ namespace platf::display_helper_client {
 
     std::vector<uint8_t> payload;
     std::optional<std::uint64_t> request_id;
-    if (protocol == ApplyResponseProtocol::V2) {
+    if (protocol == ApplyResponseProtocol::V2 || (require_completion && protocol == ApplyResponseProtocol::Unknown)) {
       request_id = next_auxiliary_request_id().fetch_add(1, std::memory_order_relaxed);
       try {
         auto snapshot_json = nlohmann::json::parse(
@@ -2182,7 +2183,7 @@ namespace platf::display_helper_client {
       return false;
     }
     if (!request_id) {
-      return true;
+      return !require_completion;
     }
 
     const int remaining = remaining_timeout_ms(stage_deadline);
@@ -2193,6 +2194,7 @@ namespace platf::display_helper_client {
             *request_id,
             cancelled
           )) {
+        remember_apply_response_protocol(session, ApplyResponseProtocol::V2);
         return *result;
       }
     }
@@ -2201,7 +2203,7 @@ namespace platf::display_helper_client {
     const bool superseded = (cancellation_predicate && cancellation_predicate()) ||
                             !session_is_current(session) ||
                             apply_wait_generation().load(std::memory_order_acquire) != wait_generation;
-    if (!superseded) {
+    if (!superseded && protocol == ApplyResponseProtocol::V2) {
       drop_connection_if_current_within(
         session,
         "missing bounded SNAPSHOT_CURRENT result",

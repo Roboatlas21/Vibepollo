@@ -147,7 +147,8 @@ namespace platf::display_helper_client {
   bool send_snapshot_current_within(
     const std::string &json_payload,
     std::chrono::steady_clock::time_point operation_deadline,
-    std::function<bool()> cancellation_predicate = {});
+    std::function<bool()> cancellation_predicate = {},
+    bool require_completion = false);
 
   // Reset helper-side persistence/state (best-effort)
   bool send_reset();

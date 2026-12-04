@@ -3018,7 +3018,8 @@ namespace display_helper_integration {
 
   bool snapshot_current_display_state(
     std::function<bool()> cancellation_predicate,
-    const std::chrono::steady_clock::time_point operation_deadline) {
+    const std::chrono::steady_clock::time_point operation_deadline,
+    const bool require_completion) {
     std::unique_lock<std::mutex> execution_lock(pending_apply_execution_mutex(), std::defer_lock);
     if (!lock_pending_apply_execution(execution_lock, cancellation_predicate, operation_deadline)) {
       return false;
@@ -3048,7 +3049,7 @@ namespace display_helper_integration {
     // not from a configuration value that may have changed while a helper was
     // being reused. An unknown connection dispatches in pipe order; APPLY has
     // its own pre-apply baseline fallback if that snapshot is not yet saved.
-    const bool bounded =
+    const bool bounded = require_completion ||
       operation_deadline != std::chrono::steady_clock::time_point::max();
     const bool v2_helper =
       !bounded &&
@@ -3058,7 +3059,8 @@ namespace display_helper_integration {
         platf::display_helper_client::send_snapshot_current_within(
           payload,
           operation_deadline,
-          cancellation_predicate
+          cancellation_predicate,
+          require_completion
         ) :
         (v2_helper ?
            platf::display_helper_client::send_snapshot_current_and_wait(payload) :

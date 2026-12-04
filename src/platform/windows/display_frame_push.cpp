@@ -90,7 +90,7 @@ namespace platf::dxgi {
       stop_session();
       return -1;
     }
-    auto first_frame = frame_push::wait_for_first_frame(*session_, 2000);
+    auto first_frame = frame_push::wait_for_first_frame(*session_, 2000, config.capture_probe_stop);
     if (first_frame.status != frame_push::Status::Ready || !first_frame.pixels) {
       BOOST_LOG(debug) << "Frame-push producer did not deliver a valid first frame (status="
                        << static_cast<int>(first_frame.status) << "); using WGC fallback.";

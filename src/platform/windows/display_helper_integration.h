@@ -160,10 +160,12 @@ namespace display_helper_integration {
   bool reset_persistence();
 
   // Ask the helper to capture the current display snapshot without applying changes.
+  // Require completion when the caller needs proof the helper was idle.
   bool snapshot_current_display_state(
     std::function<bool()> cancellation_predicate = {},
     std::chrono::steady_clock::time_point operation_deadline =
-      std::chrono::steady_clock::time_point::max());
+      std::chrono::steady_clock::time_point::max(),
+    bool require_completion = false);
 
   // Enumerate display devices via helper (or return nullopt on failure).
   std::optional<display_device::EnumeratedDeviceList> enumerate_devices(

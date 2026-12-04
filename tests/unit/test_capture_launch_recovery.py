@@ -426,6 +426,41 @@ int main() {
 }
 '''
 
+frame_push_readiness = common + r'''
+#include <cstdint>
+enum class Status { Ready, Timeout, NoFrame, Stopped };
+struct Frame { Status status; int metadata{}; int pixels{}; };
+constexpr std::uint32_t max_frame_wait_ms = 100;
+struct Session {
+ bool stopped = false;
+ unsigned wait_ms = 0;
+ std::stop_source *stop_during_next = nullptr;
+ bool active() const { return !stopped; }
+ void stop() { stopped = true; }
+ Frame next(unsigned timeout) {
+  wait_ms = timeout;
+  if (stop_during_next) stop_during_next->request_stop();
+  return {Status::Ready, 1, 1};
+ }
+};
+''' + function((root / 'src/platform/windows/frame_push_transport.cpp').read_text(), '  Frame wait_for_first_frame(') + r'''
+int main() {
+ Session cancelled_before_wait;
+ std::stop_source stop;
+ stop.request_stop();
+ assert(wait_for_first_frame(cancelled_before_wait, 2000, stop.get_token()).status == Status::Stopped);
+ assert(cancelled_before_wait.stopped && cancelled_before_wait.wait_ms == 0);
+ Session cancelled_during_wait;
+ std::stop_source request;
+ cancelled_during_wait.stop_during_next = &request;
+ assert(wait_for_first_frame(cancelled_during_wait, 2000, request.get_token()).status == Status::Stopped);
+ assert(cancelled_during_wait.stopped && cancelled_during_wait.wait_ms == 25);
+ Session live;
+ assert(wait_for_first_frame(live, 2000, {}).status == Status::Ready);
+ assert(!live.stopped && live.wait_ms == max_frame_wait_ms);
+}
+'''
+
 duplication = common + r'''
 #include <condition_variable>
 #include <cstdint>
@@ -702,6 +737,11 @@ int probe_startup_encoder(std::stop_token stop, std::optional<platf::adapter_id_
 }
 namespace display_helper_integration {
 constexpr auto kStreamStartApplyVerificationTimeout = std::chrono::seconds(8);
+bool snapshot_completed = true;
+bool snapshot_current_display_state(const std::function<bool()> &cancelled, std::chrono::steady_clock::time_point, bool require_completion) {
+ assert(require_completion);
+ return !cancelled() && snapshot_completed;
+}
 enum class ApplyRetryPolicy { StreamStart };
 struct ApplyVerificationTicket { bool mutation_possible = false; };
 enum class DisplayApplyAction { Apply };
@@ -955,6 +995,11 @@ int main() {
  auto run_with_desktop = [&](std::vector<video::capture_probe_result_e> results, bool encoder_failed = false, bool encoder_deferred = false) {
   return run(std::move(results), true, false, false, true, "selected-virtual", true, encoder_failed, false, encoder_deferred);
  };
+ display_helper_integration::snapshot_completed = false;
+ rtsp_physical_fallback_t unconfirmed {capture_clock::now() + std::chrono::seconds(8)};
+ unconfirmed.remember_desktop(rtsp_stream::launch_session_t {});
+ assert(unconfirmed.topology.empty() && !unconfirmed.physical_capture_ready);
+ display_helper_integration::snapshot_completed = true;
  const auto desktop_before_encoder_timeout = display_helper_integration::desktop;
  display_helper_integration::desktop = display_helper_integration::topology_t{{"physical-2"}, {"selected-virtual"}};
  next_encoder_elapsed = std::chrono::seconds(5);
@@ -1218,11 +1263,10 @@ bool snapshot_current_display_state(const std::function<bool()> &, std::chrono::
  return true;
 }
 }
-struct rtsp_physical_fallback_t { static auto snapshot_deadline(auto deadline) { return deadline - std::chrono::seconds(4); } };
 void prepare_snapshot(bool no_active_sessions, bool capture_display_recovery, bool sample_physical_desktop = false) {
  std::function<bool()> display_startup_cancelled = [] { return false; };
  const std::chrono::steady_clock::time_point display_startup_deadline {std::chrono::seconds(8)};
-''' + function((root / 'src/nvhttp.cpp').read_text(), '      if (no_active_sessions && !capture_display_recovery) {') + r'''
+''' + function((root / 'src/nvhttp.cpp').read_text(), '      if (no_active_sessions && !capture_display_recovery && !sample_physical_desktop) {') + r'''
 }
 int main() {
  prepare_snapshot(true, false);
@@ -1231,7 +1275,7 @@ int main() {
  prepare_snapshot(true, true);
  assert(display_helper_integration::snapshots == 1); // Retry keeps the original restore baseline.
  prepare_snapshot(true, false, true);
- assert(display_helper_integration::snapshot_deadline.time_since_epoch() == std::chrono::seconds(4));
+ assert(display_helper_integration::snapshots == 1); // Physical sampling waits for its post-DISARM snapshot.
 
 }
 '''
@@ -1415,7 +1459,7 @@ assert (root / 'src/main.cpp').read_text().count('VDISPLAY::ensure_display(requi
 
 with tempfile.TemporaryDirectory(prefix='capture-launch-recovery-') as directory:
     directory = Path(directory)
-    for name, program in [('classification', classification), ('WGC readiness', wgc_readiness), ('DXGI readiness', dxgi_readiness), ('manual switch', manual_switch), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
+    for name, program in [('classification', classification), ('WGC readiness', wgc_readiness), ('DXGI readiness', dxgi_readiness), ('frame-push readiness', frame_push_readiness), ('manual switch', manual_switch), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
         source = directory / f'{name}.cpp'
         binary = directory / name
         source.write_text(program)

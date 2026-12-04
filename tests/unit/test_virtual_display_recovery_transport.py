@@ -554,7 +554,8 @@ namespace VDISPLAY_SUNSHINE {
     check_watchdog_wait = [&] {
       if (++feed_waits == 1) {
         first_feed.set_value();
-        return replacement_finished.wait_for(1s) != std::future_status::ready || g_watchdog_stop_requested.load();
+        while (!g_watchdog_stop_requested.load() && replacement_finished.wait_for(10ms) != std::future_status::ready) {}
+        return g_watchdog_stop_requested.load();
       }
       next_feed.set_value();
       return true;

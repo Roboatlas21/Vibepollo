@@ -4,6 +4,7 @@
 #include <virtual_display/driver/frame_ring_lifetime.h>
 #include <virtual_display/driver/frame_transport_protocol.h>
 #include <memory>
+#include <stop_token>
 
 namespace platf::frame_push {
   namespace vdd = virtual_display::driver;
@@ -74,5 +75,5 @@ namespace platf::frame_push {
 
   // Registration is not readiness: wait for one validated, private frame before
   // allowing the display selector to return this adapter as usable.
-  Frame wait_for_first_frame(Session &session, std::uint32_t timeout_ms);
+  Frame wait_for_first_frame(Session &session, std::uint32_t timeout_ms, std::stop_token stop = {});
 }
