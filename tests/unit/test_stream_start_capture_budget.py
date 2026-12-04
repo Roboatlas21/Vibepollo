@@ -98,7 +98,7 @@ int main() {
   check(platf::attempts==5 && sleeps==std::vector{300ms,400ms,500ms,600ms,700ms},
         "a capture worker arriving after its APPLY budget expired still gets ordinary retries");
   setup();
-  publish(ApplyRetryPolicy::StreamStart, Clock::now()-1ms);
+  publish(ApplyRetryPolicy::StreamStart, Clock::now()+250ms);
   reset_display(output,0,"display",{},7);
   check(platf::attempts==5 && sleeps==std::vector{300ms,400ms,500ms,600ms,700ms},
         "verified physical fallback must get its ordinary settling retries");

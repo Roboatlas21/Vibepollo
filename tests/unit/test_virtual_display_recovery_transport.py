@@ -513,10 +513,46 @@ namespace VDISPLAY_SUNSHINE {
           "cancelled watchdog startup leaves the contended recovery lock and driver untouched");
   }
 
+  struct live_peer_feeder_t {
+    int previous_feeds = sunshine_driver::feed_calls;
+    int waits = 0;
+    bool same_thread = false;
+    std::thread::id feeder_thread;
+    std::promise<void> first_feed, release_worker, next_feed;
+    std::shared_future<void> started = first_feed.get_future().share();
+    std::shared_future<void> released = release_worker.get_future().share();
+    std::shared_future<void> continued = next_feed.get_future().share();
+    live_peer_feeder_t() {
+      lease_owned = true;
+      check_watchdog_wait = [this] {
+        if (++waits == 1) {
+          feeder_thread = std::this_thread::get_id();
+          first_feed.set_value();
+          while (!g_watchdog_stop_requested.load() && released.wait_for(10ms) != std::future_status::ready) {}
+          return g_watchdog_stop_requested.load();
+        }
+        same_thread = std::this_thread::get_id() == feeder_thread;
+        next_feed.set_value();
+        return true;
+      };
+    }
+    void await_first_feed() { check(started.wait_for(1s) == std::future_status::ready, "peer feeder is alive before cancellation"); }
+    void finish() {
+      release_worker.set_value();
+      const bool fed_again = continued.wait_for(1s) == std::future_status::ready;
+      stop_watchdog_thread();
+      check_watchdog_wait = {};
+      check(fed_again && same_thread && sunshine_driver::feed_calls == previous_feeds + 2,
+            "the same peer watchdog feeds again after cancellation");
+    }
+  };
+
   void test_cancelled_reopen_preserves_peer_watchdog() {
     reset_fixture();
     auto original = replace_control_transport(std::make_unique<Transport>(Transport {1, true, true, 0}));
+    live_peer_feeder_t live;
     check(start_ping_thread_impl([] {}, {}, OpenRecoveryBehavior::transport_only), "peer watchdog starts");
+    live.await_first_feed();
     const auto watchdog = g_watchdog_transport;
     lease_owned = true;
     g_watchdog_feed_requested.store(true);
@@ -530,12 +566,15 @@ namespace VDISPLAY_SUNSHINE {
     check(ensure_control_transport_responsive("fixture", {}, OpenRecoveryBehavior::transport_only) &&
             g_watchdog_transport == watchdog && g_watchdog_feed_requested.load(),
           "successful reopen retains the independent peer watchdog");
+    live.finish();
   }
 
   void test_cancelled_ping_replacement_keeps_existing_feeder() {
     reset_fixture();
     replace_control_transport(std::make_unique<Transport>(Transport {1, true, true, 0}));
+    live_peer_feeder_t live;
     check(start_ping_thread_impl([] {}, {}, OpenRecoveryBehavior::transport_only), "peer feeder starts");
+    live.await_first_feed();
     const auto watchdog = g_watchdog_transport;
     lease_owned = true;
     g_watchdog_feed_requested.store(true);
@@ -545,6 +584,7 @@ namespace VDISPLAY_SUNSHINE {
     cancel_while_opening_device = nullptr;
     check(!replaced && g_watchdog_transport == watchdog && g_watchdog_feed_requested.load(),
           "cancellation during replacement preserves the active feeder");
+    live.finish();
   }
 
   void test_replacement_failure_retains_existing_feeder() {

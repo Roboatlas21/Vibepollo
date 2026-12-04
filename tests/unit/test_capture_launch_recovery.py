@@ -727,7 +727,8 @@ struct remote_display_topology {
 };
 std::vector<std::string> calls, hdr_outputs;
 namespace VDISPLAY {
-void applyHdrProfileToOutput(const char *, const char *, const char *id) {
+void applyHdrProfileToOutput(const char *, const char *profile, const char *id) {
+ assert(std::string(profile) == "test-hdr");
  assert(config::physical_pin == id && calls.back() == "capture");
  hdr_outputs.push_back(id);
 }
@@ -974,6 +975,7 @@ int main() {
   capture_clock::time = {};
   last_recovery_deadline = {};
   rtsp_physical_fallback_t fallback {capture_clock::now() + display_helper_integration::kStreamStartApplyVerificationTimeout};
+  fallback.start_recovery_monitor = [] {};
   if (sample) {
    if (restore_starts_after_sample) restoring = false;
    sampling_desktop = true;
@@ -1002,7 +1004,10 @@ int main() {
   if (lose_physical_after_sample) physical_active = false;
   capture_clock::time += startup_elapsed;
   const auto result = recover_failed_capture_for_session(session, audio, output, hint, may_change, false, revert, &rearm, true, sample ? &fallback : nullptr, &encoder_failed, encoder_deferred);
-  if (session->capture_display_recovery) { assert((revert || fallback.used) && !rearm.pending()); }
+  if (session->capture_display_recovery) assert(revert || fallback.used);
+  if (fallback.used) assert(!rearm.pending() && !fallback.start_recovery_monitor);
+  if (result && session->virtual_display && !fallback.used &&
+      std::count(calls.begin(), calls.end(), "create") == 0) assert(rearm.pending() && fallback.start_recovery_monitor);
   if (fallback.used) {
    assert(!session->virtual_display && session->virtual_display_failed && output);
    assert(config::physical_pin == output && !hint && !encoder_failed);
@@ -1599,6 +1604,55 @@ int main() {
 }
 '''
 
+abort_cleanup = common + r'''
+namespace stream::session { struct cleanup_reservation_t { cleanup_reservation_t() {} }; }
+namespace config { struct { struct { bool config_revert_on_disconnect = true; } dd; } video; }
+struct abort_session_t { bool virtual_display = false; std::string virtual_display_catalog_error; };
+auto launch_session = std::make_shared<abort_session_t>();
+struct { bool created_virtual_display = false, used = false; } physical_fallback;
+bool streaming = false;
+bool has_stream_session_activity() { return streaming; }
+namespace platf::virtual_display_cleanup {
+int calls = 0;
+bool run(const char *, bool) { ++calls; return true; }
+}
+namespace util {
+template<class F> struct guard_t { F action; ~guard_t() { action(); } };
+template<class F> auto fail_guard(F action) { return guard_t<F>{action}; }
+}
+'''
+abort_source = (root / 'src/nvhttp.cpp').read_text()
+abort_marker = 'auto virtual_display_teardown_guard = util::fail_guard([&]() {'
+abort_position = 0
+for abort_name in ('launch', 'resume'):
+    abort_log = '"' + abort_name.capitalize() + ' aborted before session start; removing virtual displays."'
+    abort_position = abort_source.rfind(abort_marker, 0, abort_source.index(abort_log))
+    abort_cleanup += 'void abort_' + abort_name + '() {\n' + function(abort_source[abort_position:], abort_marker) + ');\n}\n'
+    abort_position += len(abort_marker)
+abort_cleanup += r'''
+int main() {
+ for (auto abort : {abort_launch, abort_resume}) {
+  launch_session->virtual_display = false;
+  launch_session->virtual_display_catalog_error.clear();
+  physical_fallback = {false, true};
+  platf::virtual_display_cleanup::calls = 0;
+  abort();
+  assert(platf::virtual_display_cleanup::calls == 0); // Physical fallback did not create this retained VDD.
+  physical_fallback.created_virtual_display = true;
+  abort();
+  assert(platf::virtual_display_cleanup::calls == 1);
+  streaming = true;
+  abort();
+  assert(platf::virtual_display_cleanup::calls == 1);
+  streaming = false;
+  physical_fallback.created_virtual_display = false;
+  launch_session->virtual_display = true;
+  abort();
+  assert(platf::virtual_display_cleanup::calls == 2); // Preserve upstream idle-virtual abort cleanup.
+ }
+}
+'''
+
 preservation = common + r'''
 namespace display_helper_integration {
 int snapshots = 0;
@@ -1988,7 +2042,7 @@ int main() {
 
 with tempfile.TemporaryDirectory(prefix='capture-launch-recovery-') as directory:
     directory = Path(directory)
-    for name, program in [('peer driver policy', peer_open), ('deadline timer', timer), ('override guard', override_guard), ('lease identity', lease_identity), ('watchdog admission', watchdog_admission), ('fallback preference', fallback_preference), ('classification', classification), ('WGC readiness', wgc_readiness), ('DXGI readiness', dxgi_readiness), ('frame-push readiness', frame_push_readiness), ('manual switch', manual_switch), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
+    for name, program in [('peer driver policy', peer_open), ('deadline timer', timer), ('override guard', override_guard), ('lease identity', lease_identity), ('watchdog admission', watchdog_admission), ('fallback preference', fallback_preference), ('classification', classification), ('WGC readiness', wgc_readiness), ('DXGI readiness', dxgi_readiness), ('frame-push readiness', frame_push_readiness), ('manual switch', manual_switch), ('duplication', duplication), ('recovery', recovery), ('abort cleanup', abort_cleanup), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
         source = directory / f'{name}.cpp'
         binary = directory / name
         source.write_text(program)

@@ -286,7 +286,7 @@ int main() {
       const auto request = display_helper_integration::helpers::request_preparation(config::video, launch_settings);
       check("defer physical layout during virtual recovery", request.has_value(), !resolved);
       launch_settings.capture_display_recovery = true;
-      check("allow confirmed fallback layout", display_helper_integration::helpers::request_preparation(config::video, launch_settings).has_value(), true);
+      check("allow confirmed fallback layout", display_helper_integration::helpers::request_preparation(config::video, launch_settings) == display_device::SingleDisplayConfiguration::DevicePreparation::EnsureActive, true);
       launch_settings.capture_display_recovery = false;
     }
     for (bool owned_override : {false, true}) {

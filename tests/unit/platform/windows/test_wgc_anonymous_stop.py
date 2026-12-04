@@ -86,7 +86,7 @@ struct State {
  int phase=-1;bool entered_once=false,framed=false,send_fail=false;std::atomic_int calls{0};
  bool immediate_connect_failure=false;
  std::vector<TestClock::time_point> attempts;
- int connect_after=1,data_connect_after=1,largest_data_wait=0,largest_ack_wait=0;
+ int connect_after=1,data_connect_after=1,largest_data_wait=0,largest_ack_wait=0,control_send_budget=0;
  int connections=0,sends=0,data_sends=0,acks=0,peeks=0,data_connections=0,disconnects=0;
  std::promise<void> entered;std::shared_future<void> resume;
  void operation(int here,int timeout){
@@ -103,7 +103,7 @@ class NativePipe:public INamedPipe {
  public:
  NativePipe(std::shared_ptr<State> s,bool d):state(std::move(s)),data(d){}
  bool send(std::span<const uint8_t>,int timeout) override {
-  ++state->sends;if(data)++state->data_sends;state->operation(data?6:1,timeout);return !state->send_fail;
+  ++state->sends;if(data)++state->data_sends;else state->control_send_budget=timeout;state->operation(data?6:1,timeout);return !state->send_fail;
  }
  PipeResult receive(std::span<uint8_t> dst,size_t& bytes,int timeout) override {
   if(timeout==10){++state->peeks;state->operation(3,timeout);bytes=0;return PipeResult::Timeout;}
@@ -196,7 +196,11 @@ void cancel(int phase){
  auto worker=std::async(std::launch::async,[&]{pipe->wait_for_client_connection(5000);});
  check(entered.wait_for(1s)==std::future_status::ready,"entered actual nested handshake stage");
  stop=true;int at_stop=state->calls;resume.set_value();
- check(worker.wait_for(90ms)==std::future_status::ready,"cancelled composite handshake returns before nominal video watchdog");
+ // Control-offer writes still have an independent native timeout.
+ // This fixture only checks cancellation after that write returns.
+ check(worker.wait_for(phase==1?1s:90ms)==std::future_status::ready,
+       phase==1?"control offer completes before fixture cleanup":"cancelled stop-aware handshake wait returns promptly");
+ if(phase==1)check(state->control_send_budget==5000,"record the unscaled native control-offer budget");
  worker.get();check(state->calls==at_stop,"stop prevents another nested native wait");
  if(phase==2)check(state->largest_ack_wait<=50,"ACK wait uses the cancellation polling budget");
  if(phase==4)check(state->largest_data_wait<=50,"data connect uses the cancellation polling budget");

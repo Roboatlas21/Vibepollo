@@ -2670,8 +2670,6 @@ namespace nvhttp {
         physical_attempted = true;
         physical_probe_allowed = false;
 
-        if (retained_rearm) *retained_rearm = {};
-        physical_fallback->start_recovery_monitor = {};
         GUID guid {};
         std::memcpy(&guid, session->virtual_display_guid_bytes.data(), sizeof(guid));
         if (std::any_of(session->virtual_display_guid_bytes.begin(), session->virtual_display_guid_bytes.end(),
@@ -2743,6 +2741,8 @@ namespace nvhttp {
           session->normal_vdd_identity_newly_reserved = false;
           session->normal_vdd_identity_token = 0;
         }
+        if (retained_rearm) *retained_rearm = {};
+        physical_fallback->start_recovery_monitor = {};
         session->virtual_display = false;
         session->virtual_display_failed = true;
         session->virtual_display_device_id.clear();
@@ -6541,7 +6541,7 @@ namespace nvhttp {
 
         if (!physical_fallback.created_virtual_display &&
             (!launch_session->virtual_display_catalog_error.empty() ||
-             (!launch_session->virtual_display && !physical_fallback.used))) {
+             !launch_session->virtual_display)) {
           return;
         }
 
@@ -7401,7 +7401,7 @@ namespace nvhttp {
 
       if (!physical_fallback.created_virtual_display &&
           (!launch_session->virtual_display_catalog_error.empty() ||
-           (!launch_session->virtual_display && !physical_fallback.used))) {
+           !launch_session->virtual_display)) {
         return;
       }
 

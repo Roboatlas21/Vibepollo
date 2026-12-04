@@ -54,7 +54,10 @@ struct resolution_t {
 };
 static resolution_t configured, mapped, preferred;
 inline resolution_t resolve_adapter(const std::string &, const std::string &) { return configured; }
-inline resolution_t resolve_output_adapter(const std::string &) { return mapped; }
+static std::optional<std::string> exact_mapped_output;
+inline resolution_t resolve_output_adapter(const std::string &name) {
+  return exact_mapped_output && name != *exact_mapped_output ? preferred : mapped;
+}
 inline resolution_t resolve_preferred_render_adapter(const std::string &, const std::string &) { return preferred; }
 inline bool adapter_luid_equal(LUID a, LUID b) { return a.LowPart == b.LowPart && a.HighPart == b.HighPart; }
 inline const char *adapter_resolution_status_name(int) { return "missing"; }
@@ -258,6 +261,8 @@ int main() {
   config::physical_pin = "pinned-physical-id";
   display_device::physical_name = "physical-display";
   platf::mapped.luid = b;
+  platf::preferred.luid = a;
+  platf::exact_mapped_output = "physical-display";
   state.pending_virtual_display_adapter_hint = a;
   const auto physical_target = resolve_probe_target();
   assert(physical_target.display_name == "physical-display");

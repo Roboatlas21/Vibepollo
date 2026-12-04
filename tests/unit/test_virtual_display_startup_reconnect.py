@@ -942,15 +942,14 @@ namespace rtsp_stream {
     std::shared_ptr<void> audio_context_guard;
   };
 }
-struct rtsp_physical_fallback_t {
-  Time deadline;
-  bool display_apply_pending = false;
+struct rtsp_physical_fallback_t : physical_deadline_t {
+  explicit rtsp_physical_fallback_t(Time value) : physical_deadline_t{value} {}
+  bool display_apply_pending = false, virtual_layout_applied = false;
   static Time restore_deadline(bool) { return fake_now + 2s; }
   Time virtual_deadline() const { return deadline; }
-  void remember_desktop(const rtsp_stream::launch_session_t &) {}
 };
 bool capture_shutdown_requested() { return shutting_down; }
-int disabled_requests = 0, creation_mutations = 0, preapply_requests = 0, apply_calls = 0;
+int disabled_requests = 0, creation_mutations = 0, preapply_requests = 0, apply_calls = 0, entry_samples = 0;
 Time entry_deadline {}, apply_deadline {};
 bool entry_input_only = false;
 namespace dispatch { bool include_request_identity_log_fields(int) { return true; } }
@@ -984,14 +983,15 @@ void prepare_virtual_display_for_session(
   VDISPLAY::policy::retained_resume_recovery_rearm_t *,
   const std::function<void()> &disarm_startup_restore,
   const std::function<bool()> &display_startup_cancelled, Time display_startup_deadline, bool, bool,
-  bool, bool, rtsp_physical_fallback_t *) {
+  bool, bool, rtsp_physical_fallback_t *physical_fallback) {
   require(display_startup_deadline == fake_now + display_helper_integration::kStreamStartApplyVerificationTimeout,
           "the previous session's restore consumed the new session's display setup time");
   entry_deadline = display_startup_deadline;
   auto disable_virtual_display_request = [] { ++disabled_requests; };
 """ + input_guard + r"""
     production_mutation(display_startup_deadline, display_startup_cancelled,
-                        disarm_startup_restore, creation_mutations);
+                        disarm_startup_restore, creation_mutations, physical_fallback);
+    entry_samples = physical_fallback->samples;
   }
 }
 void production_ordinary_launch_entry(int appid, const std::string &appuuid_str) {
@@ -1014,7 +1014,7 @@ int main() {
     for (bool recent : {true, false}) {
       for (int failure : {0, 1, 2, 3}) {
         reset();
-        disabled_requests = creation_mutations = preapply_requests = apply_calls = 0;
+        disabled_requests = creation_mutations = preapply_requests = apply_calls = entry_samples = 0;
         entry_deadline = apply_deadline = {};
         if (recent) g_last_revert_us = now_steady_us();
         if (failure == 1) reset_ok = false;
@@ -1030,6 +1030,8 @@ int main() {
         require(reset_calls == 1 && killed == 0 && g_restore_expected == (failure != 0),
                 "actual entry preflight skipped recovery or killed/lost a known live restore guard");
         require(disabled_requests == (input_only ? 1 : 0), "actual preparation input-only guard changed");
+        if (input_only) require(entry_samples == 0, "input-only Launch sampled the desktop");
+        else if (failure == 0) require(entry_samples == 1, "Launch did not carry physical fallback sampling into mutation");
         require(creation_mutations == (!input_only && failure == 0 ? 1 : 0),
                 "entry VDD route admitted failed recovery or input-only mutation");
         require(preapply_requests == (input_only ? 0 : 1) && apply_calls == (input_only ? 0 : 1),
