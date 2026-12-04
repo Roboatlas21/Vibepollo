@@ -2493,8 +2493,10 @@ namespace nvhttp {
       };
       bool physical_attempted = false;
       bool retry_locked_display = false;
+      std::optional<std::string> probed_virtual_output;
       auto probe_session_capture = [&](capture_clock::time_point deadline) {
         retry_locked_display = false;
+        probed_virtual_output.reset();
         if (!session->virtual_display) {
           return video::probe_capture(capture_config);
         }
@@ -2518,12 +2520,20 @@ namespace nvhttp {
           return video::capture_probe_result_e::display_unavailable;
         }
         if (capture_shutdown_requested()) return no_frame;
+        probed_virtual_output = output;
         // During a desktop switch, the exact attached VDD can temporarily stop
         // producing frames. Runtime capture already uses DXGI until WGC can resume.
         retry_locked_display = physical_fallback && !physical_attempted &&
                                (result == capture_failed || result == no_frame) && platf::dxgi::is_secure_desktop_active();
         if (capture_clock::now() >= deadline) return no_frame;
         return result;
+      };
+      // Only an attached secure-desktop target can defer a failed RTSP virtual
+      // probe. Keep ordinary physical and WebRTC runtime retries unchanged.
+      const auto allow_runtime_retry = [&](video::capture_probe_result_e result) {
+        if (physical_attempted) return false;
+        if (physical_fallback && session->virtual_display) return retry_locked_display;
+        return result == capture_failed;
       };
       const bool protected_peers = !remote_display_topology::instance().protected_remote_monitor_client_ids().empty();
       const bool recover_virtual_first = physical_fallback && !physical_fallback->fast_fallback;
@@ -2554,10 +2564,12 @@ namespace nvhttp {
           const auto retry_reserve = !physical_attempted && started < physical_fallback->virtual_deadline() ?
             std::min(physical_budget / 2, std::chrono::duration_cast<capture_clock::duration>(std::chrono::milliseconds(500))) :
             capture_clock::duration::zero();
-          const auto fallback_deadline = std::max(
-            physical_fallback->normal_deadline, physical_fallback->virtual_deadline() + physical_timeout
-          );
-          deadline = std::min(fallback_deadline, deadline - retry_reserve);
+          deadline -= retry_reserve;
+          // Only verified physical capture shortened virtual setup. An inconclusive
+          // sample allows recovery to outlive the original startup deadline.
+          if (physical_fallback->physical_capture_ready) {
+            deadline = std::min(deadline, physical_fallback->normal_deadline);
+          }
         }
         const auto cancelled = [deadline] {
           return capture_shutdown_requested() || capture_clock::now() >= deadline;
@@ -2749,7 +2761,7 @@ namespace nvhttp {
       auto initial = virtual_startup_failed ? display_unavailable :
                              (encoder_probe_failed ? encoder_unavailable : probe_session_capture(probe_deadline));
       if (capture_shutdown_requested()) return false;
-      if (startup_encoder_deferred && (initial == ready || initial == capture_failed || retry_locked_display) && !video::has_successful_encoder_probe()) {
+      if (startup_encoder_deferred && (initial == ready || allow_runtime_retry(initial)) && !video::has_successful_encoder_probe()) {
         // Check the existing target first when setup spent the encoder's time.
         // A late probe shares the independent recovery window.
         auto encoder_deadline = late_virtual_probe ?
@@ -2767,6 +2779,11 @@ namespace nvhttp {
           if (!recover_virtual_first && try_physical_fallback()) return true;
           initial = display_unavailable;
           retry_locked_display = false;
+        } else if (probed_virtual_output &&
+                   display_device::active_display_name_for_device_id(session->virtual_display_device_id) != probed_virtual_output) {
+          // Encoder validation can outlast a topology change, including during unlock.
+          initial = display_unavailable;
+          retry_locked_display = false;
         }
       }
       if (initial == ready || retry_locked_display) return true;
@@ -2776,9 +2793,8 @@ namespace nvhttp {
         if (capture_shutdown_requested() || capture_clock::now() >= physical_fallback->normal_deadline) return false;
         physical_fallback->physical_capture_ready = false;
       }
-      if (initial != display_unavailable && initial != no_frame && !physical_attempted && !virtual_deadline_expired) {
-        // Preserve locked-desktop and transient backend recovery. Encoder
-        // failures are handled by the independent encoder-validation path.
+      if ((initial == encoder_unavailable || allow_runtime_retry(initial)) && !physical_attempted && !virtual_deadline_expired) {
+        // Encoder failures are handled by the independent encoder-validation path.
         return true;
       }
       if (protected_peers) {
@@ -2844,9 +2860,9 @@ namespace nvhttp {
           reserve_normal_identity,
           physical_fallback
         );
-        // Creation can change capture readiness. A timed-out monitor can also
-        // become ready during this retry, even if virtual creation failed.
-        if ((session->virtual_display && !session->virtual_display_failed) || physical_probe_timed_out) {
+        // An unverified or timed-out monitor can become usable during recovery
+        // even when creation fails. All probes still share one physical budget.
+        if (!has_verified_physical || physical_probe_timed_out || (session->virtual_display && !session->virtual_display_failed)) {
           physical_probe_allowed = true;
         }
         if (cancelled() || session->virtual_display_failed || !session->virtual_display || session->normal_vdd_capacity_rejected ||
@@ -2890,9 +2906,7 @@ namespace nvhttp {
         }
         // A delayed or deferred APPLY still needs a capture check on the recovered output.
         const auto retry = probe_session_capture(deadline);
-        // After a failed physical probe, recovery still needs a verified frame.
-        const bool allow_runtime_retry = retry_locked_display || (!physical_attempted && retry == capture_failed && !cancelled());
-        if (!capture_shutdown_requested() && (retry == ready || allow_runtime_retry)) {
+        if (!capture_shutdown_requested() && (retry == ready || allow_runtime_retry(retry))) {
           if (startup_encoder_failed) *startup_encoder_failed = false;
           return true;
         }

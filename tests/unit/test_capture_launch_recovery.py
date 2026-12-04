@@ -614,6 +614,7 @@ man_t *man = nullptr;
 bool active = false, protected_peer = false;
 bool has_stream_session_activity() { return active; }
 bool selected_display_active = true, recovery_display_active = true, lose_display_during_open = false;
+bool lose_display_during_encoder = false;
 bool physical_active = false, topology_applied = true, restoring = false;
 bool second_physical_active = false, desktop_can_capture = true, restore_clears_on_disarm = false;
 bool restore_accepts_disarm = false;
@@ -751,6 +752,7 @@ bool has_successful_encoder_probe() { return cache_ok; }
 int probe_encoders() {
  calls.push_back("encoder");
  capture_clock::time += std::exchange(next_encoder_elapsed, std::chrono::milliseconds(0));
+ if (std::exchange(lose_display_during_encoder, false)) selected_display_active = false;
  return !encoder_ok;
 }
 int probe_startup_encoder(std::stop_token stop, std::optional<platf::adapter_id_t> adapter = std::nullopt) {
@@ -1139,8 +1141,9 @@ int main() {
  display_helper_integration::desktop = saved_desktop;
  lose_topology_after_sample = display_apply_may_mutate = false;
  selected_display_active = true;
- assert(run_with_desktop({capture_failed}) && !last_physical_fallback);
- assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
+ assert(!run_with_desktop({capture_failed, capture_failed}) && !last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "create") == 1);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 1);
  assert(!run_with_desktop({capture_failed}, true) && !last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 1);
  using namespace std::chrono_literals;
@@ -1168,6 +1171,29 @@ int main() {
  assert(!run_with_desktop({}) && calls.empty());
  protected_peer = false;
  creation_ok = true; physical_active = true; cache_ok = true;
+ // An inconclusive desktop sample permits full virtual recovery even in fast
+ // mode. A working physical output must still get a bounded check after 12.6s.
+ const auto original_topology = display_helper_integration::desktop;
+ display_helper_integration::desktop = topology_t{{"physical-2"}};
+ desktop_can_capture = creation_ok = false;
+ startup_elapsed = 7s;
+ creation_time = 5600ms;
+ physical_probe_times = {400ms};
+ assert(run_with_desktop({ready}) && last_physical_fallback);
+ assert(last_recovery_deadline == capture_clock::time_point{15s});
+ assert(capture_clock::now() == capture_clock::time_point{13s} && config::physical_pin == "physical-2");
+ physical_probe_times = {2000ms};
+ assert(!run_with_desktop({ready}) && !config::physical_pin);
+ assert(physical_probe_times.empty());
+ // An early failed physical probe may be retried, but only with its unspent time.
+ physical_probe_times = {400ms, 1500ms};
+ assert(run({capture_failed, ready}, true, false, false, true, std::nullopt, true, false, true));
+ assert(last_physical_fallback && physical_probe_times.empty());
+ physical_probe_times = {400ms, 1600ms};
+ assert(!run({capture_failed, ready}, true, false, false, true, std::nullopt, true, false, true));
+ assert(!config::physical_pin && physical_probe_times.empty());
+ desktop_can_capture = creation_ok = true;
+ display_helper_integration::desktop = original_topology;
  // Even with a working monitor, slow mode gives virtual recovery its own
  // full window after startup. Reproduce a successful 12.6-second startup.
  config::video.virtual_display_fast_fallback = false;
@@ -1221,10 +1247,16 @@ int main() {
  protected_peer = false;
  creation_ok = true;
  selected_display_active = true;
- assert(run_with_desktop({capture_failed}) && !last_physical_fallback && calls.size() == 1);
  assert(run({ready}) && calls.size() == 1); // An explicit physical stream still works.
  for (bool fast : {false, true}) {
   config::video.virtual_display_fast_fallback = fast;
+  // Outside a secure desktop, an RTSP virtual capture error is not a frame.
+  assert(run_with_desktop({capture_failed, ready}) && !last_physical_fallback);
+  assert(std::count(calls.begin(), calls.end(), "create") == 1 && config::output == "virtual");
+  for (const auto initial : {capture_failed, no_frame}) {
+   assert(run_with_desktop({initial, capture_failed, ready}) && last_physical_fallback);
+   assert(config::physical_pin == "physical-2" && video::results.empty());
+  }
   platf::dxgi::secure = true;
   startup_elapsed = fast ? 5s : 8s;
   for (const auto result : {no_frame, capture_failed}) {
@@ -1235,6 +1267,14 @@ int main() {
   cache_ok = false;
   assert(run_with_desktop({no_frame}, false, true) && !last_physical_fallback);
   assert((calls == std::vector<std::string>{"capture", "encoder"}));
+  // Losing the exact target after capture but during deferred encoder validation
+  // invalidates the lock-screen retry. Fast mode is out of time, slow mode can recover.
+  lose_display_during_encoder = true;
+  next_encoder_elapsed = 500ms;
+  assert(run_with_desktop({no_frame, ready}, false, true));
+  assert(!selected_display_active && !last_encoder_failed && last_physical_fallback == fast);
+  assert(config::output == (fast ? "physical-2" : "virtual") && video::results.empty());
+  selected_display_active = true;
   encoder_ok = false;
   assert(!run_with_desktop({no_frame}, false, true) && last_encoder_failed);
   encoder_ok = cache_ok = true;
