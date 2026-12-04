@@ -1747,10 +1747,12 @@ namespace nvhttp {
       }
     };
 
-    int probe_rtsp_startup_encoder(const rtsp_stream::launch_session_t &session, const rtsp_physical_fallback_t &fallback) {
+    std::optional<int> probe_rtsp_startup_encoder(const rtsp_stream::launch_session_t &session, const rtsp_physical_fallback_t &fallback) {
       if (!session.virtual_display && !session.virtual_display_failed) return video::probe_encoders();
       capture_deadline_stop_t stop(fallback.virtual_deadline());
-      return video::probe_startup_encoder(stop.token());
+      if (stop.token().stop_requested()) return std::nullopt;
+      const auto result = video::probe_startup_encoder(stop.token());
+      return stop.token().stop_requested() ? std::nullopt : std::optional {result};
     }
 
     void prepare_virtual_display_for_session(
@@ -2437,7 +2439,8 @@ namespace nvhttp {
       VDISPLAY::policy::retained_resume_recovery_rearm_t *retained_rearm = nullptr,
       const bool reserve_normal_identity = true,
       rtsp_physical_fallback_t *physical_fallback = nullptr,
-      bool *startup_encoder_failed = nullptr
+      bool *startup_encoder_failed = nullptr,
+      bool startup_encoder_deferred = false
     ) {
       if (session->input_only || session->secondary_game_client || !may_change_display || has_stream_session_activity()) {
         return true;
@@ -2483,6 +2486,8 @@ namespace nvhttp {
       bool physical_attempted = false;
       bool physical_probe_allowed = true;
       bool physical_probe_timed_out = false;
+      // Layout APPLY and capture verification share this allowance. The full
+      // helper timeout would consume the remaining launch and recovery window.
       auto physical_budget = std::chrono::duration_cast<capture_clock::duration>(std::chrono::seconds(2));
       const auto try_physical_fallback = [&] {
         if (!may_fall_back || !physical_probe_allowed) return false;
@@ -2680,9 +2685,26 @@ namespace nvhttp {
         *startup_encoder_failed = session->virtual_display && capture_clock::now() < probe_deadline &&
                                   display_device::active_display_name_for_device_id(session->virtual_display_device_id).has_value();
       }
-      const auto initial = virtual_startup_failed ? display_unavailable :
+      auto initial = virtual_startup_failed ? display_unavailable :
                              (encoder_probe_failed ? encoder_unavailable : probe_session_capture(probe_deadline));
       if (capture_shutdown_requested()) return false;
+      if (startup_encoder_deferred && (initial == ready || initial == capture_failed) && !video::has_successful_encoder_probe()) {
+        // Check the existing target first when setup spent the encoder's time.
+        // Headless startup can validate it inside its normal recovery window.
+        const auto encoder_deadline = late_headless_probe ?
+          probe_started + display_helper_integration::kStreamStartApplyVerificationTimeout : virtual_deadline;
+        capture_deadline_stop_t stop(encoder_deadline);
+        const bool failed = video::probe_startup_encoder(stop.token()) != 0;
+        if (stop.token().stop_requested() || capture_clock::now() >= encoder_deadline || capture_shutdown_requested()) {
+          if (startup_encoder_failed) *startup_encoder_failed = true;
+          return try_physical_fallback();
+        }
+        if (failed) {
+          if (startup_encoder_failed) *startup_encoder_failed = true;
+          if (try_physical_fallback()) return true;
+          initial = display_unavailable;
+        }
+      }
       if (initial == ready) return true;
       const bool short_deadline_expired = virtual_requested && has_verified_physical &&
                                           capture_clock::now() >= virtual_deadline;
@@ -6582,12 +6604,13 @@ namespace nvhttp {
         // or any number of other factors).
 
 #ifdef _WIN32
-      bool encoder_probe_failed = false;
+      std::optional<int> encoder_probe_result {0};
       if (!video::has_successful_encoder_probe()) {
-        encoder_probe_failed = probe_rtsp_startup_encoder(*launch_session, physical_fallback);
+        encoder_probe_result = probe_rtsp_startup_encoder(*launch_session, physical_fallback);
       } else {
         BOOST_LOG(debug) << "Launch encoder probe skipped (matching selected-GPU cache).";
       }
+      bool encoder_probe_failed = encoder_probe_result.value_or(0) != 0;
 #else
       bool encoder_probe_failed = video::probe_encoders();
 #endif
@@ -6605,7 +6628,7 @@ namespace nvhttp {
       if (!launch_session->input_only && !recover_failed_capture_for_session(
             launch_session, request_audio_hold, pending_output_override, pending_adapter_hint, true,
             dispatch::include_request_identity_log_fields(trace_id), revert_display_configuration,
-            nullptr, true, &physical_fallback, &encoder_probe_failed)) {
+            nullptr, true, &physical_fallback, &encoder_probe_failed, !encoder_probe_result)) {
         tree.put("root.gamesession", 0);
         tree.put("root.<xmlattr>.status_code", launch_session->normal_vdd_capacity_rejected ? 409 : 503);
         tree.put("root.<xmlattr>.status_message", launch_session->normal_vdd_capacity_rejected ? "Virtual display client limit reached" :
@@ -7480,12 +7503,13 @@ namespace nvhttp {
       // due to hotplugging, driver crash, primary monitor change,
       // or any number of other factors).
 #ifdef _WIN32
-      bool encoder_probe_failed = false;
+      std::optional<int> encoder_probe_result {0};
       if (!video::has_successful_encoder_probe()) {
-        encoder_probe_failed = probe_rtsp_startup_encoder(*launch_session, physical_fallback);
+        encoder_probe_result = probe_rtsp_startup_encoder(*launch_session, physical_fallback);
       } else {
         BOOST_LOG(debug) << "Resume encoder probe skipped (matching selected-GPU cache).";
       }
+      bool encoder_probe_failed = encoder_probe_result.value_or(0) != 0;
 #else
       bool encoder_probe_failed = video::probe_encoders();
 #endif
@@ -7503,7 +7527,7 @@ namespace nvhttp {
       if (!launch_session->input_only && !recover_failed_capture_for_session(
             launch_session, request_audio_hold, pending_output_override, pending_adapter_hint,
             !joining_existing_game_output, dispatch::include_request_identity_log_fields(trace_id),
-            revert_display_configuration, &retained_resume_recovery_rearm, true, &physical_fallback, &encoder_probe_failed)) {
+            revert_display_configuration, &retained_resume_recovery_rearm, true, &physical_fallback, &encoder_probe_failed, !encoder_probe_result)) {
         tree.put("root.resume", 0);
         tree.put("root.<xmlattr>.status_code", launch_session->normal_vdd_capacity_rejected ? 409 : 503);
         tree.put("root.<xmlattr>.status_message", launch_session->normal_vdd_capacity_rejected ? "Virtual display client limit reached" :

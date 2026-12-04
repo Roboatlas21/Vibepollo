@@ -264,14 +264,15 @@ namespace platf::dxgi {
     }
   }
 
-  static capture_e probe_wgc_capture(ipc_session_t *session, unsigned width, unsigned height, std::stop_token stop) {
+  static capture_e probe_wgc_capture(ipc_session_t *session, unsigned width, unsigned height, const std::string &display_name, std::stop_token stop) {
     if (stop.stop_requested()) return capture_e::interrupted;
     if (!session) return capture_e::error;
     const std::stop_callback interrupt {stop, [session] { session->request_stop(); }};
     session->initialize_if_needed();
     const auto status = [&] {
       if (stop.stop_requested()) return capture_e::interrupted;
-      return session->is_initialized() && !session->should_reinit() && !session->should_swap_to_dxgi() ?
+      return session->is_initialized() && !session->should_reinit() && !session->should_swap_to_dxgi() &&
+               !screensaver_requires_wgc_reinit(display_name) ?
                capture_e::ok : capture_e::reinit;
     };
     if (const auto initialized = status(); initialized != capture_e::ok) return initialized;
@@ -298,7 +299,7 @@ namespace platf::dxgi {
   }
 
   capture_e display_wgc_ipc_vram_t::probe_capture_ready(std::stop_token stop) {
-    return probe_wgc_capture(_ipc_session.get(), width_before_rotation, height_before_rotation, stop);
+    return probe_wgc_capture(_ipc_session.get(), width_before_rotation, height_before_rotation, _display_name, stop);
   }
 
   int display_wgc_ipc_vram_t::init(
@@ -692,7 +693,7 @@ namespace platf::dxgi {
   }
 
   capture_e display_wgc_ipc_ram_t::probe_capture_ready(std::stop_token stop) {
-    return probe_wgc_capture(_ipc_session.get(), width_before_rotation, height_before_rotation, stop);
+    return probe_wgc_capture(_ipc_session.get(), width_before_rotation, height_before_rotation, _display_name, stop);
   }
 
   int display_wgc_ipc_ram_t::init(

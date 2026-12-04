@@ -188,7 +188,12 @@ struct ipc_session_t {
  }
 };
 bool secure_desktop = false;
+bool screensaver_requires_restart = false;
 int desktop_switches = 0;
+bool screensaver_requires_wgc_reinit(const std::string &name) {
+ assert(name == "target");
+ return screensaver_requires_restart;
+}
 bool wgc_stall_requires_dxgi_fallback(std::chrono::steady_clock::time_point &, std::chrono::steady_clock::time_point &) {
  return secure_desktop;
 }
@@ -196,26 +201,29 @@ void note_wgc_desktop_switch() { ++desktop_switches; }
 ''' + function((root / 'src/platform/windows/display_wgc.cpp').read_text(), '  static capture_e probe_wgc_capture(') + r'''
 int main() {
  ipc_session_t session;
- assert(probe_wgc_capture(&session, 1920, 1080, {}) == capture_e::timeout);
+ assert(probe_wgc_capture(&session, 1920, 1080, "target", {}) == capture_e::timeout);
  assert(session.starts == 1 && session.waits == 1);
  session.result = capture_e::ok;
- assert(probe_wgc_capture(&session, 1920, 1080, {}) == capture_e::ok);
+ assert(probe_wgc_capture(&session, 1920, 1080, "target", {}) == capture_e::ok);
  session.frame.published = true; session.result = capture_e::timeout;
- assert(probe_wgc_capture(&session, 1920, 1080, {}) == capture_e::ok && session.waits == 2);
- assert(probe_wgc_capture(&session, 2560, 1440, {}) == capture_e::reinit && session.waits == 2);
+ assert(probe_wgc_capture(&session, 1920, 1080, "target", {}) == capture_e::ok && session.waits == 2);
+ screensaver_requires_restart = true;
+ assert(probe_wgc_capture(&session, 1920, 1080, "target", {}) == capture_e::reinit && session.waits == 2);
+ screensaver_requires_restart = false;
+ assert(probe_wgc_capture(&session, 2560, 1440, "target", {}) == capture_e::reinit && session.waits == 2);
  session.reinit = true;
- assert(probe_wgc_capture(&session, 1920, 1080, {}) == capture_e::reinit && session.waits == 2);
+ assert(probe_wgc_capture(&session, 1920, 1080, "target", {}) == capture_e::reinit && session.waits == 2);
  session.reinit = false;
  std::stop_source late_frame;
  session.frame.published = false;
  session.ready_on_wait = 4;
- assert(probe_wgc_capture(&session, 1920, 1080, late_frame.get_token()) == capture_e::ok && session.waits == 4);
+ assert(probe_wgc_capture(&session, 1920, 1080, "target", late_frame.get_token()) == capture_e::ok && session.waits == 4);
  session.ready_on_wait = 0;
  secure_desktop = true;
- assert(probe_wgc_capture(&session, 1920, 1080, late_frame.get_token()) == capture_e::reinit && desktop_switches == 1);
+ assert(probe_wgc_capture(&session, 1920, 1080, "target", late_frame.get_token()) == capture_e::reinit && desktop_switches == 1);
  std::stop_source cancellation;
  session.stop_during_initialize = &cancellation;
- assert(probe_wgc_capture(&session, 1920, 1080, cancellation.get_token()) == capture_e::interrupted && session.stopped);
+ assert(probe_wgc_capture(&session, 1920, 1080, "target", cancellation.get_token()) == capture_e::interrupted && session.stopped);
 }
 '''
 
@@ -691,7 +699,7 @@ auto make_stream_start_restore_disarm(std::function<bool()> c, std::chrono::stea
   if (restore_clears_on_disarm) restoring = false;
  };
 }
-''' + function((root / 'src/nvhttp.cpp').read_text(), '    video::config_t make_rtsp_capture_probe_config(') + '\n' + function((root / 'src/nvhttp.cpp').read_text(), '    struct rtsp_physical_fallback_t {') + r''';
+''' + function((root / 'src/nvhttp.cpp').read_text(), '    video::config_t make_rtsp_capture_probe_config(') + '\n' + function((root / 'src/nvhttp.cpp').read_text(), '    struct rtsp_physical_fallback_t {') + ';\n' + function((root / 'src/nvhttp.cpp').read_text(), '    std::optional<int> probe_rtsp_startup_encoder(') + r'''
 void prepare_virtual_display_for_session(
  const std::shared_ptr<rtsp_stream::launch_session_t> &s, audio::display_change_hold_t &,
  bool idle, bool changes, bool input_only, std::optional<std::string> &output,
@@ -730,7 +738,7 @@ int main() {
  audio::display_change_hold_t audio;
  bool last_preapplied = false, last_physical_fallback = false, last_encoder_failed = false;
  unsigned last_identity_token = 0;
- auto run = [&](std::vector<video::capture_probe_result_e> results, bool may_change = true, bool input = false, bool secondary = false, bool use_pin = true, std::optional<std::string> virtual_id = std::nullopt, bool sample = false, bool encoder_failed = false, bool virtual_creation_failed = false) {
+ auto run = [&](std::vector<video::capture_probe_result_e> results, bool may_change = true, bool input = false, bool secondary = false, bool use_pin = true, std::optional<std::string> virtual_id = std::nullopt, bool sample = false, bool encoder_failed = false, bool virtual_creation_failed = false, bool encoder_deferred = false) {
   calls.clear(); video::results = std::move(results); config::physical_pin.reset();
   auto session = std::make_shared<rtsp_stream::launch_session_t>();
   session->input_only = input; session->secondary_game_client = secondary;
@@ -772,7 +780,7 @@ int main() {
   fallback.display_apply_pending = display_apply_may_mutate;
   if (lose_physical_after_sample) physical_active = false;
   capture_clock::time += startup_elapsed;
-  const auto result = recover_failed_capture_for_session(session, audio, output, hint, may_change, false, revert, &rearm, true, sample ? &fallback : nullptr, &encoder_failed);
+  const auto result = recover_failed_capture_for_session(session, audio, output, hint, may_change, false, revert, &rearm, true, sample ? &fallback : nullptr, &encoder_failed, encoder_deferred);
   if (session->capture_display_recovery) { assert((revert || fallback.used) && !rearm.pending()); }
   if (fallback.used) {
    assert(!session->virtual_display && session->virtual_display_failed && output);
@@ -845,8 +853,8 @@ int main() {
  assert(std::count(calls.begin(), calls.end(), "encoder") == 1);
  config::video.output_name = "physical-name-2";
  physical_active = true;
- auto run_with_desktop = [&](std::vector<video::capture_probe_result_e> results, bool encoder_failed = false) {
-  return run(std::move(results), true, false, false, true, "selected-virtual", true, encoder_failed);
+ auto run_with_desktop = [&](std::vector<video::capture_probe_result_e> results, bool encoder_failed = false, bool encoder_deferred = false) {
+  return run(std::move(results), true, false, false, true, "selected-virtual", true, encoder_failed, false, encoder_deferred);
  };
  finish_probe_at_deadline = true;
  startup_elapsed = std::chrono::milliseconds(4999);
@@ -1000,6 +1008,15 @@ int main() {
  selected_display_active = true;
  assert(run_with_desktop({ready}) && !last_physical_fallback);
  assert((calls == std::vector<std::string>{"capture"}));
+ rtsp_physical_fallback_t expired {capture_clock::now()};
+ rtsp_stream::launch_session_t virtual_session {};
+ virtual_session.virtual_display = true;
+ assert(!probe_rtsp_startup_encoder(virtual_session, expired));
+ assert((calls == std::vector<std::string>{"capture"}));
+ cache_ok = false;
+ assert(run_with_desktop({ready}, false, true) && !last_encoder_failed && !last_physical_fallback);
+ assert((calls == std::vector<std::string>{"capture", "encoder"}));
+ cache_ok = true;
  selected_display_active = false;
  startup_elapsed = 0ms;
  creation_time = 0ms;
@@ -1164,12 +1181,13 @@ struct Tree {
  void put(const char *name, const char *value) { strings[name] = value; }
 };
 int probes=0; bool may_change_seen=true, recovery_succeeded=true, capacity_rejected=false;
-bool recover_failed_capture_for_session(const std::shared_ptr<rtsp_stream::launch_session_t> &session, audio::display_change_hold_t &, std::optional<std::string> &, std::optional<unsigned> &, bool may_change, bool, bool &, int *, bool, int *, bool *) { ++probes;may_change_seen=may_change;session->normal_vdd_capacity_rejected=capacity_rejected;return recovery_succeeded; }
+bool recover_failed_capture_for_session(const std::shared_ptr<rtsp_stream::launch_session_t> &session, audio::display_change_hold_t &, std::optional<std::string> &, std::optional<unsigned> &, bool may_change, bool, bool &, int *, bool, int *, bool *, bool) { ++probes;may_change_seen=may_change;session->normal_vdd_capacity_rejected=capacity_rejected;return recovery_succeeded; }
 void launch_call(bool input, Tree &tree) {
  auto launch_session=std::make_shared<rtsp_stream::launch_session_t>();launch_session->input_only=input;
  audio::display_change_hold_t request_audio_hold;
  std::optional<std::string> pending_output_override;std::optional<unsigned> pending_adapter_hint;
  bool revert_display_configuration=false, encoder_probe_failed=false;int trace_id=0, physical_fallback=0;
+ const std::optional<int> encoder_probe_result {0};
 ''' + function((root/'src/nvhttp.cpp').read_text(), '      if (!launch_session->input_only && !recover_failed_capture_for_session(') + r'''
 }
 void resume_call(bool input, bool joining_existing_game_output, Tree &tree) {
@@ -1177,6 +1195,7 @@ void resume_call(bool input, bool joining_existing_game_output, Tree &tree) {
  audio::display_change_hold_t request_audio_hold;
  std::optional<std::string> pending_output_override;std::optional<unsigned> pending_adapter_hint;
  bool revert_display_configuration=false, encoder_probe_failed=false;int trace_id=0,retained_resume_recovery_rearm=0, physical_fallback=0;
+ const std::optional<int> encoder_probe_result {0};
 ''' + resume_statement + r'''
 }
 int main() {
