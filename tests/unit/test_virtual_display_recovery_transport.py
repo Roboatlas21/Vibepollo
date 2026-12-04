@@ -68,6 +68,7 @@ production_ping_start = extract_function(
     SOURCE,
     "static bool start_ping_thread_impl(\n    std::function<void()> failCb,",
 )
+production_dispatch_watchdog = extract_function(SOURCE, "bool dispatch_watchdog_fail_cb(")
 production_catalog_preflight = "\n".join(
     extract_function(SOURCE, signature)
     for signature in (
@@ -221,6 +222,8 @@ namespace VDISPLAY_SUNSHINE {
   std::atomic_bool g_watchdog_stop_requested {false};
   std::atomic<std::int64_t> g_watchdog_grace_deadline_ns {0};
   std::uint64_t g_watchdog_wake_generation = 0;
+  std::uint64_t g_watchdog_instance_generation = 0;
+  std::atomic_bool g_watchdog_failure_callback_pending {false};
   bool g_watchdog_start_in_progress = false;
   constexpr auto WATCHDOG_INIT_GRACE = 30s;
   constexpr std::uint32_t DRIVER_LEASE_TIMEOUT_MS = 30000;
@@ -272,7 +275,9 @@ namespace VDISPLAY_SUNSHINE {
   std::shared_ptr<Transport> replace_control_transport(std::unique_ptr<Transport> replacement);
   void clear_control_transport();
 
+  std::stop_source *cancel_while_checking_transport = nullptr;
   bool driver_transport_responsive(Transport *transport) {
+    if (cancel_while_checking_transport) cancel_while_checking_transport->request_stop();
     return transport && transport->valid() && transport->is_responsive;
   }
   void stop_watchdog_thread() {
@@ -305,7 +310,12 @@ namespace VDISPLAY_SUNSHINE {
     return token.stop_requested();
   }
   void log_control_failure(std::string_view, int, unsigned long) {}
-  void dispatch_watchdog_fail_cb(std::shared_ptr<const std::function<void()>>) {}
+  struct failure_callbacks_t {
+    std::function<void(std::stop_token)> pending;
+    bool start(const char *, std::function<void(std::stop_token)> callback) { pending = std::move(callback); return true; }
+  } failure_callbacks;
+  auto &watchdog_failure_callbacks() { return failure_callbacks; }
+''' + production_dispatch_watchdog + r'''
 
   struct Lease { std::uint64_t lease_id = 1; };
   struct LeaseTracker { std::vector<Lease> all() const { return lease_owned ? std::vector<Lease>{{}} : std::vector<Lease>{}; } };
@@ -519,6 +529,35 @@ namespace VDISPLAY_SUNSHINE {
           "cancellation during replacement preserves the active feeder");
   }
 
+  void test_cancelled_health_check_keeps_cached_transport() {
+    reset_fixture();
+    auto cached = replace_control_transport(std::make_unique<Transport>(Transport {1, true, false, 0}));
+    std::stop_source cancellation;
+    cancel_while_checking_transport = &cancellation;
+    const bool reopened = ensure_control_transport_responsive("fixture", cancellation.get_token());
+    cancel_while_checking_transport = nullptr;
+    check(!reopened && control_transport_snapshot() == cached && cached->cancelled == 0,
+          "cancellation during transport health check leaves the cached handle in place");
+  }
+
+  void test_replacement_watchdog_rejects_superseded_failure() {
+    reset_fixture();
+    replace_control_transport(std::make_unique<Transport>(Transport {1, true, true, 0}));
+    int failures_handled = 0;
+    const auto fail = std::make_shared<const std::function<void()>>([&] { ++failures_handled; });
+    check(start_ping_thread_impl(*fail, {}, OpenRecoveryBehavior::transport_only), "original feeder starts");
+    const auto old_generation = g_watchdog_instance_generation;
+    check(dispatch_watchdog_fail_cb(fail, old_generation), "original feeder queues failure work");
+    check(start_ping_thread_impl(*fail, {}, OpenRecoveryBehavior::transport_only), "replacement feeder starts");
+    const auto generation = g_watchdog_instance_generation;
+    check(generation != old_generation && !dispatch_watchdog_fail_cb(fail, generation), "replacement waits for queued slot");
+    failure_callbacks.pending({});
+    check(failures_handled == 0, "superseded failure leaves replacement feeder alone");
+    check(dispatch_watchdog_fail_cb(fail, generation), "replacement can queue its own failure");
+    failure_callbacks.pending({});
+    check(failures_handled == 1, "current-generation failure invokes its handler");
+  }
+
   void test_unhealthy_recovery_reopens_and_recreates_for_stale_provenance() {
     reset_fixture();
     auto original = std::make_shared<Transport>(Transport {1, true, false, 0});
@@ -692,6 +731,8 @@ namespace VDISPLAY_SUNSHINE {
     test_ping_cancels_while_waiting_for_recovery();
     test_cancelled_reopen_preserves_peer_watchdog();
     test_cancelled_ping_replacement_keeps_existing_feeder();
+    test_cancelled_health_check_keeps_cached_transport();
+    test_replacement_watchdog_rejects_superseded_failure();
     test_unhealthy_recovery_reopens_and_recreates_for_stale_provenance();
     test_same_transport_with_changed_luid_still_recreates();
     test_health_gate_preserves_healthy_transport();

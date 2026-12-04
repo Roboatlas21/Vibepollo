@@ -3255,12 +3255,21 @@ namespace video {
             [](const auto &device) -> const std::string & { return device.m_display_name; },
             [](const auto &device) -> const std::string & { return device.m_device_id; }
           );
-          if (chosen_id && !boost::iequals(*chosen_id, *pin)) {
-            bool owned_by_app = false;
-            if (const auto lease = proc::proc.switch_physical_capture_output(*chosen_id, pin_lease, owned_by_app)) {
-              manual_output_lease = owned_by_app ? 0 : lease;
-              return chosen;
-            }
+          if (!chosen_id || boost::iequals(*chosen_id, *pin) || VDISPLAY::is_any_managed_virtual_display_output(*chosen_id) != false) {
+            return std::nullopt;
+          }
+          const auto adapter = platf::resolve_output_adapter(*chosen);
+          if (!adapter) return std::nullopt;
+          probe_target_t target;
+          target.adapter_identity = {luid_cache_identity(*adapter.luid), "manual monitor switch", true};
+          if (!encoder_probe_status_for_key(build_probe_cache_key(&target)).successful) {
+            BOOST_LOG(debug) << "Manual monitor switch skipped because the encoder was not validated on the target adapter.";
+            return std::nullopt;
+          }
+          bool owned_by_app = false;
+          if (const auto lease = proc::proc.switch_physical_capture_output(*chosen_id, pin_lease, owned_by_app)) {
+            manual_output_lease = owned_by_app ? 0 : lease;
+            return chosen;
           }
           return std::nullopt;
         }

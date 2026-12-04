@@ -1645,6 +1645,7 @@ namespace nvhttp {
       bool sampled = false;
       bool physical_capture_ready = false;
       bool display_apply_pending = false;
+      bool created_virtual_display = false;
       bool used = false;
 
       void start_monitor_after_admission() {
@@ -2309,6 +2310,7 @@ namespace nvhttp {
             creation_stop ? creation_stop->token() : std::stop_token {}
           );
           if (display_info) {
+            if (physical_fallback && !display_info->reused_existing) physical_fallback->created_virtual_display = true;
             launch_session->virtual_display = true;
             launch_session->virtual_display_failed = false;
             if (display_info->device_id && !display_info->device_id->empty()) {
@@ -6422,8 +6424,9 @@ namespace nvhttp {
           return;
         }
 
-        if (!launch_session->virtual_display_catalog_error.empty() ||
-            (!launch_session->virtual_display && !physical_fallback.used)) {
+        if (!physical_fallback.created_virtual_display &&
+            (!launch_session->virtual_display_catalog_error.empty() ||
+             (!launch_session->virtual_display && !physical_fallback.used))) {
           return;
         }
 
@@ -7276,8 +7279,9 @@ namespace nvhttp {
         return;
       }
 
-      if (!launch_session->virtual_display_catalog_error.empty() ||
-          (!launch_session->virtual_display && !physical_fallback.used)) {
+      if (!physical_fallback.created_virtual_display &&
+          (!launch_session->virtual_display_catalog_error.empty() ||
+           (!launch_session->virtual_display && !physical_fallback.used))) {
         return;
       }
 

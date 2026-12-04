@@ -280,7 +280,26 @@ struct proc_t {
 namespace platf {
 using mem_type_e = int;
 auto display_names(mem_type_e) { return std::vector<std::string>{"physical-pin", "other-monitor"}; }
+struct resolved_adapter_t {
+ std::optional<int> luid;
+ explicit operator bool() const { return luid.has_value(); }
+};
+resolved_adapter_t resolve_output_adapter(const std::string &) { return {2}; }
 }
+namespace VDISPLAY {
+bool other_monitor_is_virtual = false;
+std::optional<bool> is_any_managed_virtual_display_output(const std::string &id) {
+ return id == "other-id" && other_monitor_is_virtual;
+}
+}
+bool target_adapter_validated = true;
+struct probe_target_t {
+ struct { std::string identity, source; bool resolved = false; } adapter_identity;
+};
+std::string luid_cache_identity(int luid) { return std::to_string(luid); }
+std::string build_probe_cache_key(const probe_target_t *target) { return target->adapter_identity.identity; }
+struct probe_status_t { bool successful; };
+probe_status_t encoder_probe_status_for_key(const std::string &key) { return {key == "2" && target_adapter_validated}; }
 namespace display_device { enum class DeviceEnumerationDetail { Minimal }; }
 namespace display_helper_integration {
 struct device_t { std::string m_display_name, m_device_id; };
@@ -317,6 +336,12 @@ int main() {
   display_helper_integration::republish_pin = true;
   assert(!worker.select_switch(0, process_preferred, 1, {}) && config::pin);
   display_helper_integration::republish_pin = false;
+  VDISPLAY::other_monitor_is_virtual = true;
+  assert(!worker.select_switch(0, process_preferred, 1, {}) && config::pin);
+  VDISPLAY::other_monitor_is_virtual = false;
+  target_adapter_validated = false;
+  assert(!worker.select_switch(0, process_preferred, 1, {}) && config::pin);
+  target_adapter_validated = true;
   assert(worker.select_switch(0, process_preferred, 1, {}) == "other-monitor");
   assert(config::pin == "other-id" && config::override_name == "other-id");
  }
