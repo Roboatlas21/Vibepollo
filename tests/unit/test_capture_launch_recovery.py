@@ -590,6 +590,7 @@ struct capture_clock : std::chrono::steady_clock {
 };
 std::chrono::milliseconds creation_time {0};
 std::chrono::milliseconds startup_elapsed {0};
+std::chrono::milliseconds next_encoder_elapsed {0};
 std::chrono::milliseconds restore_check_elapsed {0};
 std::chrono::milliseconds selected_output_lookup_delay {0};
 bool selected_output_probed = false;
@@ -687,7 +688,11 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<platf
 bool clear_pending_virtual_display_adapter_hint(unsigned) { calls.push_back("clear_hint"); return true; }
 bool mark_pending_virtual_display_adapter_hint_ready_for_verification(unsigned hint) { assert(hint == 7); return true; }
 bool has_successful_encoder_probe() { return cache_ok; }
-int probe_encoders() { calls.push_back("encoder"); return !encoder_ok; }
+int probe_encoders() {
+ calls.push_back("encoder");
+ capture_clock::time += std::exchange(next_encoder_elapsed, std::chrono::milliseconds(0));
+ return !encoder_ok;
+}
 int probe_startup_encoder(std::stop_token stop, std::optional<platf::adapter_id_t> adapter = std::nullopt) {
  if (stop.stop_requested()) return -1;
  if (!adapter) return probe_encoders();
@@ -950,6 +955,16 @@ int main() {
  auto run_with_desktop = [&](std::vector<video::capture_probe_result_e> results, bool encoder_failed = false, bool encoder_deferred = false) {
   return run(std::move(results), true, false, false, true, "selected-virtual", true, encoder_failed, false, encoder_deferred);
  };
+ const auto desktop_before_encoder_timeout = display_helper_integration::desktop;
+ display_helper_integration::desktop = display_helper_integration::topology_t{{"physical-2"}, {"selected-virtual"}};
+ next_encoder_elapsed = std::chrono::seconds(5);
+ assert(run_with_desktop({ready, capture_failed, ready}, false, true) && !last_physical_fallback && !last_encoder_failed);
+ assert(std::count(calls.begin(), calls.end(), "create") == 1);
+ assert(last_recovery_deadline == capture_clock::time_point{std::chrono::seconds(8)});
+ next_encoder_elapsed = std::chrono::seconds(8);
+ assert(!run_with_desktop({ready}, false, true) && last_encoder_failed);
+ assert(std::count(calls.begin(), calls.end(), "create") == 0);
+ display_helper_integration::desktop = desktop_before_encoder_timeout;
  finish_probe_at_deadline = true;
  startup_elapsed = std::chrono::milliseconds(4999);
  assert(run_with_desktop({ready, ready}) && !last_physical_fallback);

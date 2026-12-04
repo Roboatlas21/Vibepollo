@@ -2726,11 +2726,8 @@ namespace nvhttp {
           probe_started + display_helper_integration::kStreamStartApplyVerificationTimeout : virtual_deadline;
         capture_deadline_stop_t stop(encoder_deadline);
         const bool failed = video::probe_startup_encoder(stop.token()) != 0;
-        if (stop.token().stop_requested() || capture_clock::now() >= encoder_deadline || capture_shutdown_requested()) {
-          if (startup_encoder_failed) *startup_encoder_failed = true;
-          return try_physical_fallback();
-        }
-        if (failed) {
+        if (capture_shutdown_requested()) return false;
+        if (failed || stop.token().stop_requested() || capture_clock::now() >= encoder_deadline) {
           if (startup_encoder_failed) *startup_encoder_failed = true;
           if (try_physical_fallback()) return true;
           initial = display_unavailable;
