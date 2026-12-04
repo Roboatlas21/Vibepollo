@@ -3092,6 +3092,23 @@ namespace proc {
     return _app_id.load(std::memory_order_acquire);
   }
 
+#ifdef _WIN32
+  config::runtime_output_override_lease_t proc_t::switch_physical_capture_output(
+    std::string device_id, config::runtime_output_override_lease_t expected_lease, bool &owned_by_app
+  ) {
+    // App teardown may be waiting on the capture worker under this lock.
+    std::unique_lock lifecycle_lock(nvhttp::stream_lifecycle_mutex(), std::try_to_lock);
+    owned_by_app = false;
+    if (!lifecycle_lock.owns_lock()) return 0;
+    const auto lease = config::replace_runtime_physical_capture_output_if_lease(std::move(device_id), expected_lease);
+    if (lease && current_app_id() > 0) {
+      _runtime_output_override_lease = lease;
+      owned_by_app = true;
+    }
+    return lease;
+  }
+#endif
+
   void proc_t::resume() {
     BOOST_LOG(info) << "Session resuming for app [" << _app_name << "].";
 

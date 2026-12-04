@@ -160,6 +160,8 @@ namespace proc {
 #ifdef _WIN32
     running_app_state_t running_app_state() const;
     bool running_app_contains_pid(uint32_t pid);
+    config::runtime_output_override_lease_t switch_physical_capture_output(
+      std::string device_id, config::runtime_output_override_lease_t expected_lease, bool &owned_by_app);
 #endif
 
     // Hot-update app list and environment without disrupting a running app

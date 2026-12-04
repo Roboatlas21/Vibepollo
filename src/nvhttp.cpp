@@ -2659,15 +2659,21 @@ namespace nvhttp {
         return true;
       }
       if (capture_shutdown_requested()) return false;
+      const bool has_verified_physical = can_fall_back && physical_fallback->physical_capture_ready;
+      const auto probe_started = capture_clock::now();
+      const bool late_headless_probe = virtual_requested && !has_verified_physical && probe_started >= virtual_deadline;
+      // Give the existing virtual output a short check inside the normal
+      // recovery window before replacing it on a headless host.
+      const auto probe_deadline = late_headless_probe ? probe_started + std::chrono::seconds(1) : virtual_deadline;
       if (virtual_startup_failed && encoder_probe_failed) {
-        *startup_encoder_failed = session->virtual_display && capture_clock::now() < virtual_deadline &&
+        *startup_encoder_failed = session->virtual_display && capture_clock::now() < probe_deadline &&
                                   display_device::active_display_name_for_device_id(session->virtual_display_device_id).has_value();
       }
       const auto initial = virtual_startup_failed ? display_unavailable :
-                             (encoder_probe_failed ? encoder_unavailable : probe_session_capture(virtual_deadline));
+                             (encoder_probe_failed ? encoder_unavailable : probe_session_capture(probe_deadline));
       if (capture_shutdown_requested()) return false;
       if (initial == ready) return true;
-      const bool short_deadline_expired = virtual_requested && can_fall_back && physical_fallback->physical_capture_ready &&
+      const bool short_deadline_expired = virtual_requested && has_verified_physical &&
                                           capture_clock::now() >= virtual_deadline;
       if (short_deadline_expired) {
         if (try_physical_fallback()) return true;
@@ -2686,8 +2692,8 @@ namespace nvhttp {
       // Recovery shares virtual startup's deadline if a physical monitor worked.
       // Headless startup retains its own bounded exclusive recovery attempt.
       const auto recovery_deadline = short_deadline_expired ? physical_fallback->normal_deadline :
-        (can_fall_back && physical_fallback->physical_capture_ready ? virtual_deadline :
-           capture_clock::now() + display_helper_integration::kStreamStartApplyVerificationTimeout);
+        (has_verified_physical ? virtual_deadline :
+           (late_headless_probe ? probe_started : capture_clock::now()) + display_helper_integration::kStreamStartApplyVerificationTimeout);
       const auto try_virtual_recovery = [&](capture_clock::time_point deadline) {
         const auto cancelled = [deadline] {
           return capture_shutdown_requested() || capture_clock::now() >= deadline;

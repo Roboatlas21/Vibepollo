@@ -254,6 +254,20 @@ runtime_output_override_lease_t replace_runtime_physical_capture_output_if_lease
  return lease;
 }
 }
+namespace nvhttp {
+std::mutex lifecycle;
+auto &stream_lifecycle_mutex() { return lifecycle; }
+}
+namespace proc {
+struct proc_t {
+ int app_id = 0;
+ std::optional<config::runtime_output_override_lease_t> _runtime_output_override_lease;
+ int current_app_id() const { return app_id; }
+ config::runtime_output_override_lease_t switch_physical_capture_output(
+   std::string device_id, config::runtime_output_override_lease_t expected_lease, bool &owned_by_app);
+} proc;
+''' + function((root / 'src/process.cpp').read_text(), '  config::runtime_output_override_lease_t proc_t::switch_physical_capture_output(') + r'''
+}
 namespace platf {
 using mem_type_e = int;
 auto display_names(mem_type_e) { return std::vector<std::string>{"physical-pin", "other-monitor"}; }
@@ -305,6 +319,15 @@ int main() {
   config::set_runtime_output_name_override_with_lease("next-session");
  }
  assert(config::override_name == "next-session");
+ proc::proc.app_id = 1;
+ {
+  config::pin = "physical-id";
+  capture_worker worker;
+  assert(worker.select_switch(0, process_preferred, 1, {}) == "other-monitor");
+ }
+ assert(config::pin == "other-id" && proc::proc._runtime_output_override_lease);
+ assert(config::clear_runtime_output_name_override_if_lease(*proc::proc._runtime_output_override_lease));
+ assert(!config::pin);
 }
 '''
 
@@ -938,6 +961,10 @@ int main() {
  startup_elapsed = 8s;
  assert(run_with_desktop({ready}) && !last_physical_fallback);
  assert(last_recovery_deadline == capture_clock::time_point{16s});
+ selected_display_active = true;
+ assert(run_with_desktop({ready}) && !last_physical_fallback);
+ assert((calls == std::vector<std::string>{"capture"}));
+ selected_display_active = false;
  startup_elapsed = 0ms;
  creation_time = 0ms;
  physical_active = true;
