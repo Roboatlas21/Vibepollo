@@ -44,7 +44,8 @@ namespace video {
 enum class capture_probe_result_e { ready, display_unavailable, capture_failed, no_frame, encoder_unavailable };
 enum class capture_source_e { active_output, exact_output };
 struct config_t { int width{}, height{}, framerate{}, framerateX100{}, dynamicRange{};
- capture_source_e capture_source = capture_source_e::active_output; std::optional<std::string> capture_output; };
+ capture_source_e capture_source = capture_source_e::active_output; std::optional<std::string> capture_output;
+ std::stop_token capture_probe_stop {}; };
 using encoder_probe_adapter_hint_lease_t = unsigned;
 }
 '''
@@ -73,19 +74,26 @@ struct display_t {
  ~display_t() { --live; }
  std::optional<adapter_id_t> capture_adapter_id() const { return adapter_id_t{1, 2}; }
  capture_e probe_capture_ready(std::stop_token stop) const {
+  if (reinit_once) { reinit_once = false; return capture_e::reinit; }
   return stop.stop_requested() ? capture_e::interrupted : readiness;
  }
  static inline capture_e readiness = capture_e::ok;
+ static inline bool reinit_once = false;
 };
 struct mem_type_e { static constexpr int dxgi = 1; };
 bool capture_opens = false, missing = true;
 int attempts = 0;
 std::string attempted_output;
 std::optional<adapter_id_t> attempted_adapter;
-auto display(int, const std::string &output, const video::config_t &, std::optional<adapter_id_t> adapter) {
+std::stop_source *cancel_open = nullptr;
+auto display(int, const std::string &output, const video::config_t &config, std::optional<adapter_id_t> adapter) {
   ++attempts;
   attempted_output = output;
   attempted_adapter = adapter;
+  if (cancel_open) {
+    assert(config.capture_probe_stop == cancel_open->get_token());
+    cancel_open->request_stop();
+  }
   dxgi::capture_initialization_display_unavailable = missing || output == "missing";
   return capture_opens && output != "missing" ? std::make_shared<display_t>() : std::shared_ptr<display_t>{};
 }
@@ -133,6 +141,11 @@ int main() {
   assert(video::probe_capture(exact, std::nullopt, cancellation.get_token()) == no_frame);
   assert(platf::attempts == attempts + 1);
   display_device::cancel_name_lookup = nullptr;
+  std::stop_source during_open;
+  platf::cancel_open = &during_open;
+  assert(video::probe_capture(exact, std::nullopt, during_open.get_token()) == no_frame);
+  assert(platf::attempts == attempts + 2 && platf::display_t::live == 0);
+  platf::cancel_open = nullptr;
   assert(video::probe_capture(exact) == ready);
   assert(video::probe_capture(exact, platf::adapter_id_t{1, 2}) == ready);
   assert((platf::attempted_adapter == platf::adapter_id_t{1, 2}));
@@ -142,7 +155,10 @@ int main() {
   platf::display_t::readiness = platf::capture_e::reinit;
   assert(video::probe_capture(exact, std::nullopt, std::stop_token{}) == capture_failed);
   platf::display_t::readiness = platf::capture_e::ok;
+  platf::display_t::reinit_once = true;
+  const auto before_reopen = platf::attempts;
   assert(video::probe_capture(exact, std::nullopt, std::stop_token{}) == ready);
+  assert(platf::attempts == before_reopen + 2);
   video::pin_adapter = platf::adapter_id_t{1, 2};
   assert(video::probe_capture({}) == ready);
   assert(platf::attempted_adapter == video::pin_adapter && platf::attempted_output == "physical-pin");
@@ -1057,6 +1073,13 @@ int main() {
  assert(run({ready}, true, false, false, true, std::nullopt, true, false, true));
  assert(last_physical_fallback && config::physical_pin == "physical-2");
  assert((calls == std::vector<std::string>{"clear_hint", "physical_encoder", "capture"}));
+ protected_peer = true;
+ assert(run({ready}, true, false, false, true, std::nullopt, true, false, true));
+ assert(last_physical_fallback && config::physical_pin == "physical-2");
+ assert((calls == std::vector<std::string>{"clear_hint", "physical_encoder", "capture"}));
+ display_apply_may_mutate = true;
+ assert(!run({}, true, false, false, true, std::nullopt, true, false, true) && calls.empty());
+ display_apply_may_mutate = protected_peer = false;
  second_physical_active = false;
  display_helper_integration::desktop = display_helper_integration::topology_t{{"physical-1"}, {"physical-2"}};
  topology_applied = false;

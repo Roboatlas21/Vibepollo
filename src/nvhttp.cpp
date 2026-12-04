@@ -2492,7 +2492,12 @@ namespace nvhttp {
       // helper timeout would consume the remaining launch and recovery window.
       auto physical_budget = std::chrono::duration_cast<capture_clock::duration>(std::chrono::seconds(2));
       const auto try_physical_fallback = [&] {
-        if (!may_fall_back || !physical_probe_allowed) return false;
+        // With protected peers, use only the current desktop after virtual
+        // creation fails before a layout request is pending.
+        const bool probe_without_layout_change = protected_peers && physical_fallback &&
+          session->virtual_display_failed && !session->virtual_display && !session->requested_resolution_only &&
+          !physical_fallback->display_apply_pending;
+        if ((!may_fall_back && !probe_without_layout_change) || !physical_probe_allowed) return false;
         if (session->normal_vdd_capacity_rejected || !session->virtual_display_catalog_error.empty()) return false;
         const bool can_probe_without_snapshot = (session->virtual_display || session->virtual_display_failed) &&
                                                 !physical_fallback->display_apply_pending;

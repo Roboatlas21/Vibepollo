@@ -412,8 +412,7 @@ namespace VDISPLAY_SUNSHINE {
 
     std::function<void()> default_watchdog_fail_cb() {
       return []() {
-        BOOST_LOG(error) << "Sunshine virtual display lease-feed failed without a registered process callback; closing driver transport.";
-        closeVDisplayDevice();
+        BOOST_LOG(error) << "Sunshine virtual display lease-feed failed without a registered process callback.";
       };
     }
 
@@ -477,6 +476,7 @@ namespace VDISPLAY_SUNSHINE {
                 return;
               }
               try {
+                closeVDisplayDevice();
                 if (*fail_cb) {
                   (*fail_cb)();
                 }

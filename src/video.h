@@ -18,6 +18,7 @@
 #include <atomic>
 #include <optional>
 #include <functional>
+#include <stop_token>
 #include <string>
 
 extern "C" {
@@ -102,6 +103,10 @@ namespace video {
     int pyrowave_link_bitrate_limit_kbps = 0;
     // Permission for this negotiated encoder to qualify the pending display transaction.
     std::shared_ptr<platf::capture_qualification_t> capture_qualification;
+#ifdef _WIN32
+    // A readiness probe can cancel its native capture open during retry waits.
+    std::stop_token capture_probe_stop {};
+#endif
   };
 
   platf::mem_type_e map_base_dev_type(AVHWDeviceType type);

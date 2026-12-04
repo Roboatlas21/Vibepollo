@@ -7599,11 +7599,19 @@ namespace video {
     if (readiness_probe && readiness_probe->stop_requested()) return capture_probe_result_e::no_frame;
     // Match normal capture selection and adapter policy. Never publish a probe
     // as a live capture instance or retain its backend across RTSP admission.
-    auto display = platf::display(type, outputs[selected], config, physical_adapter);
-    const bool opened = static_cast<bool>(display);
-    check_physical_capture_target(display, capture_target, outputs[selected]);
-    if (opened && !display) return capture_probe_result_e::display_unavailable;
-    if (display) {
+    auto probe_config = config;
+    probe_config.capture_probe_stop = readiness_probe.value_or(std::stop_token {});
+    for (bool can_retry = true;; can_retry = false) {
+      auto display = platf::display(type, outputs[selected], probe_config, physical_adapter);
+      if (probe_config.capture_probe_stop.stop_requested()) return capture_probe_result_e::no_frame;
+      const bool opened = static_cast<bool>(display);
+      check_physical_capture_target(display, capture_target, outputs[selected]);
+      if (opened && !display) return capture_probe_result_e::display_unavailable;
+      if (!display) {
+        return platf::dxgi::capture_initialization_display_unavailable ?
+                 capture_probe_result_e::display_unavailable :
+                 capture_probe_result_e::capture_failed;
+      }
       if (physical_adapter && display->capture_adapter_id() != physical_adapter) {
         return capture_probe_result_e::capture_failed;
       }
@@ -7612,15 +7620,16 @@ namespace video {
         if (status == platf::capture_e::timeout || status == platf::capture_e::interrupted) {
           return capture_probe_result_e::no_frame;
         }
+        if (status == platf::capture_e::reinit && can_retry && !readiness_probe->stop_requested()) {
+          // An output can still be settling after a topology change.
+          continue;
+        }
         if (status != platf::capture_e::ok) return capture_probe_result_e::capture_failed;
         check_physical_capture_target(display, capture_target, outputs[selected]);
         if (!display) return capture_probe_result_e::display_unavailable;
       }
       return capture_probe_result_e::ready;
     }
-    return platf::dxgi::capture_initialization_display_unavailable ?
-             capture_probe_result_e::display_unavailable :
-             capture_probe_result_e::capture_failed;
   }
 #endif
 

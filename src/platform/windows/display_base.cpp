@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cwchar>
 #include <limits>
@@ -901,7 +902,9 @@ namespace platf::dxgi {
     bool matched_attached_output = false;
     bool enumeration_failed = false;
     adapter_t::pointer adapter_p;
+    const auto &probe_stop = config.capture_probe_stop;
     for (int tries = 0; tries < 2; ++tries) {
+      if (probe_stop.stop_requested()) return -1;
       for (int x = 0;; ++x) {
         adapter_p = nullptr;
         const auto enumerate_adapter_status = factory->EnumAdapters1(x, &adapter_p);
@@ -1003,8 +1006,16 @@ namespace platf::dxgi {
 
       // If we made it here without finding an output, try to power on the display and retry.
       if (tries == 0) {
+        if (probe_stop.stop_requested()) return -1;
         SetThreadExecutionState(ES_DISPLAY_REQUIRED);
-        Sleep(500);
+        if (probe_stop.stop_possible()) {
+          std::mutex mutex;
+          std::unique_lock lock(mutex);
+          std::condition_variable_any wake;
+          wake.wait_for(lock, probe_stop, 500ms, [] { return false; });
+        } else {
+          Sleep(500);
+        }
       }
     }
 

@@ -315,6 +315,7 @@ namespace VDISPLAY_SUNSHINE {
     bool start(const char *, std::function<void(std::stop_token)> callback) { pending = std::move(callback); return true; }
   } failure_callbacks;
   auto &watchdog_failure_callbacks() { return failure_callbacks; }
+  void closeVDisplayDevice();
 ''' + production_dispatch_watchdog + r'''
 
   struct Lease { std::uint64_t lease_id = 1; };
@@ -552,10 +553,10 @@ namespace VDISPLAY_SUNSHINE {
     const auto generation = g_watchdog_instance_generation;
     check(generation != old_generation && !dispatch_watchdog_fail_cb(fail, generation), "replacement waits for queued slot");
     failure_callbacks.pending({});
-    check(failures_handled == 0, "superseded failure leaves replacement feeder alone");
+    check(failures_handled == 0 && control_transport_snapshot(), "superseded failure leaves replacement feeder alone");
     check(dispatch_watchdog_fail_cb(fail, generation), "replacement can queue its own failure");
     failure_callbacks.pending({});
-    check(failures_handled == 1, "current-generation failure invokes its handler");
+    check(failures_handled == 1 && !control_transport_snapshot(), "current-generation failure closes the local transport and invokes its handler");
   }
 
   void test_unhealthy_recovery_reopens_and_recreates_for_stale_provenance() {
