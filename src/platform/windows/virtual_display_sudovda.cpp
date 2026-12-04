@@ -214,7 +214,6 @@ namespace VDISPLAY_SUDOVDA {
     std::mutex g_watchdog_thread_mutex;
     std::thread g_watchdog_thread;
     std::function<void()> g_watchdog_fail_cb;
-    std::atomic_bool g_watchdog_failure_callback_pending {false};
     std::atomic_bool g_watchdog_running {false};
     std::atomic<std::int64_t> g_last_teardown_ns {0};
     std::atomic<std::int64_t> g_last_restart_failure_ns {0};
@@ -405,19 +404,11 @@ namespace VDISPLAY_SUDOVDA {
       if (!fail_cb || !*fail_cb) {
         return;
       }
-      bool expected = false;
-      if (!g_watchdog_failure_callback_pending.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        // A callback is already closing this driver. Replacing it would make
-        // the watchdog wait on a callback that may itself be joining it.
-        return;
-      }
-
+      // Each watchdog reports failure once. A replacement must be able to
+      // queue its own failure without joining an older queued callback.
       if (!watchdog_failure_callbacks().start(
-            "watchdog-failure",
+            std::to_string(watchdog_generation),
             [fail_cb = std::move(fail_cb), driver_generation, watchdog_generation](std::stop_token stop_token) {
-              auto clear_pending = util::fail_guard([] {
-                g_watchdog_failure_callback_pending.store(false, std::memory_order_release);
-              });
               if (stop_token.stop_requested()) {
                 return;
               }
@@ -442,7 +433,6 @@ namespace VDISPLAY_SUDOVDA {
               }
             }
           )) {
-        g_watchdog_failure_callback_pending.store(false, std::memory_order_release);
         BOOST_LOG(error) << "SudoVDA watchdog: failed to queue failure callback.";
       }
     }

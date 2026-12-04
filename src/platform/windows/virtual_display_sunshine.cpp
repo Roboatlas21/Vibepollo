@@ -8292,14 +8292,17 @@ namespace VDISPLAY_SUNSHINE {
     bool cancel_recovery_monitor,
     std::stop_token stop_token
   ) {
-    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    const std::stop_token reopen_stop_token = cancel_recovery_monitor ? stop_token : std::stop_token {};
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(
+      display_helper::borrow::helper_process().load(std::memory_order_acquire),
+      [&] { return reopen_stop_token.stop_requested(); }
+    );
     if (!borrowed_output_mutation) return false;
     const auto guid_uuid = guid_to_uuid(guid);
     // A recovery-owned rollback must complete removal even after its monitor
     // has been stopped. Otherwise a stale transport at exactly that point can
     // orphan the display the cancelled recovery just created. External
     // removal, by contrast, may abandon before opening a new transport.
-    const std::stop_token reopen_stop_token = cancel_recovery_monitor ? stop_token : std::stop_token {};
     const auto reopen_recovery_behavior = cancel_recovery_monitor ?
                                             OpenRecoveryBehavior::transport_only :
                                             OpenRecoveryBehavior::recover_driver;
@@ -8316,7 +8319,15 @@ namespace VDISPLAY_SUNSHINE {
     if (cancel_recovery_monitor) {
       abort_recovery_monitor(guid_uuid);
     }
-    std::lock_guard<std::recursive_mutex> operation_lock(g_virtual_display_operation_mutex);
+    std::unique_lock operation_lock(g_virtual_display_operation_mutex, std::defer_lock);
+    if (reopen_stop_token.stop_possible()) {
+      while (!operation_lock.try_lock()) {
+        if (wait_for_monitor_stop(reopen_stop_token, std::chrono::milliseconds(25))) return false;
+      }
+      if (reopen_stop_token.stop_requested()) return false;
+    } else {
+      operation_lock.lock();
+    }
     if (!ensure_virtual_display_process_ownership()) {
       BOOST_LOG(error) << "Virtual display removal refused because another process owns the recovery journal.";
       return false;

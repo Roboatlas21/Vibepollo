@@ -864,7 +864,7 @@ namespace rtsp_stream {
   };
 }
 int disabled_requests = 0, creation_mutations = 0, preapply_requests = 0, apply_calls = 0;
-Time entry_deadline {}, apply_deadline {};
+Time expected_entry_deadline {}, entry_deadline {}, apply_deadline {};
 bool entry_input_only = false;
 namespace dispatch { bool include_request_identity_log_fields(int) { return true; } }
 std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session_from_snapshot(
@@ -888,14 +888,19 @@ namespace display_helper_integration {
 }
 using capture_clock = std::chrono::steady_clock;
 struct capture_startup_t {
+  Time started {};
   std::optional<std::string> physical_output;
   std::function<void()> pending_recovery_monitor;
   bool snapshot_attempted = false;
-  Time deadline() const { return fake_now + display_helper_integration::kStreamStartApplyVerificationTimeout; }
+  Time deadline() const { return started + display_helper_integration::kStreamStartApplyVerificationTimeout; }
 };
 constexpr auto kVirtualDisplayFallbackBudget = display_helper_integration::kStreamStartApplyVerificationTimeout;
 bool capture_shutdown_requested() { return shutting_down; }
-capture_startup_t begin_rtsp_capture_startup(const rtsp_stream::launch_session_t &, bool, Time) { return {}; }
+capture_startup_t begin_rtsp_capture_startup(const rtsp_stream::launch_session_t &, bool, Time started) {
+  capture_startup_t startup;
+  startup.started = started;
+  return startup;
+}
 struct capture_deadline_stop_t {
   explicit capture_deadline_stop_t(Time) {}
   int token() const { return 0; }
@@ -925,7 +930,7 @@ void production_ordinary_launch_entry(int appid, const std::string &appuuid_str)
   [[maybe_unused]] bool revert_display_configuration = false;
 """ + classification + r"""
   entry_input_only = is_input_only;
-  entry_deadline = fake_now + display_helper_integration::kStreamStartApplyVerificationTimeout;
+  expected_entry_deadline = fake_now + display_helper_integration::kStreamStartApplyVerificationTimeout;
 """ + ('' if has_capture_startup else '#ifdef _WIN32\n') + entry.replace('std::chrono::steady_clock::now()', 'clock_now()') + r"""
   std::optional<std::string> pending_output_override;
   std::optional<video::encoder_probe_adapter_hint_lease_t> pending_adapter_hint;
@@ -956,7 +961,8 @@ int main() {
                 "entry VDD route admitted failed recovery or input-only mutation");
         require(preapply_requests == (input_only ? 0 : 1) && apply_calls == (input_only ? 0 : 1),
                 "actual launch pre-APPLY condition admitted input-only or lacked ordinary positive control");
-        require(input_only || apply_deadline == entry_deadline, "pre-APPLY renewed the original absolute deadline");
+        require(entry_deadline == expected_entry_deadline, "preparation renewed the original absolute deadline");
+        require(input_only || apply_deadline == expected_entry_deadline, "pre-APPLY renewed the original absolute deadline");
       }
     }
   }

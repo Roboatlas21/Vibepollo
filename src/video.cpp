@@ -1085,7 +1085,7 @@ namespace video {
       av_image_fill_black(frame->data, linesize, (AVPixelFormat) frame->format, frame->color_range, frame->width, frame->height);
     }
 
-    int init(int in_width, int in_height, AVFrame *frame, AVPixelFormat format, bool hardware) {
+    int init(int in_width, int in_height, AVFrame *frame, AVPixelFormat format, bool hardware, int min_threads) {
       // If the device used is hardware, yet the image resides on main memory
       if (hardware) {
         sw_frame.reset(av_frame_alloc());
@@ -1135,7 +1135,7 @@ namespace video {
       av_dict_set_int(&options, "dsth", sws_output_frame->height, 0);
       av_dict_set_int(&options, "dst_format", sws_output_frame->format, 0);
       av_dict_set_int(&options, "sws_flags", SWS_LANCZOS | SWS_ACCURATE_RND, 0);
-      av_dict_set_int(&options, "threads", config::video.min_threads, 0);
+      av_dict_set_int(&options, "threads", min_threads, 0);
 
       auto status = av_opt_set_dict(sws.get(), &options);
       av_dict_free(&options);
@@ -4741,7 +4741,7 @@ namespace video {
     if (!encode_device->data) {
       auto software_encode_device = std::make_unique<avcodec_software_encode_device_t>();
 
-      if (software_encode_device->init(width, height, frame.get(), sw_fmt, hardware)) {
+      if (software_encode_device->init(width, height, frame.get(), sw_fmt, hardware, settings.min_threads)) {
         return nullptr;
       }
       software_encode_device->colorspace = colorspace;

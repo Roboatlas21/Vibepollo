@@ -2434,6 +2434,9 @@ namespace nvhttp {
       const bool reserve_normal_identity = true,
       rtsp_capture_startup_t *startup = nullptr
     ) {
+      if (capture_shutdown_requested()) {
+        return false;
+      }
       if (session->input_only || session->secondary_game_client || !may_change_display || has_stream_session_activity()) {
         return true;
       }
@@ -2514,9 +2517,10 @@ namespace nvhttp {
           }
           fallback_changed_topology = true;
           revert_display_configuration = true;
-          display_helper_integration::DisplayTopologyDefinition physical_topology;
-          physical_topology.topology = startup->physical_topology;
-          (void) display_helper_integration::apply_remote_composed_topology(physical_topology);
+          if (!display_helper_integration::restore_physical_capture_topology(
+                startup->physical_topology, *startup->physical_output, cancelled, deadline)) {
+            return false;
+          }
         }
         const auto topology = display_helper_integration::capture_physical_topology();
         if (!topology || cancelled()) {
@@ -2601,13 +2605,18 @@ namespace nvhttp {
           (initial == ready || initial == capture_failed ||
            (initial == encoder_unavailable && (!can_fall_back || !session->virtual_display)))) {
         // Keep the existing runtime retry for generic secure-desktop/backend errors.
-        return true;
+        return !capture_shutdown_requested();
       }
       if (protected_peers) {
         return try_physical_fallback();
       }
 
       auto recover_virtual = [&] {
+        const auto deadline = startup ? startup->deadline() :
+          capture_clock::now() + display_helper_integration::kStreamStartApplyVerificationTimeout;
+        if (capture_shutdown_requested() || capture_clock::now() >= deadline) {
+          return false;
+        }
         BOOST_LOG(warning) << "Capture initialization failed because its display is unavailable; retrying with a session-owned exclusive virtual display.";
         revert_display_configuration = true;
         session->capture_display_recovery = true;
@@ -2625,8 +2634,6 @@ namespace nvhttp {
         config::set_runtime_output_name_override(std::nullopt);
         pending_output_override.reset();
         clear_adapter_hint();
-        const auto deadline = can_fall_back && startup->physical_output ? startup->deadline() :
-          capture_clock::now() + display_helper_integration::kStreamStartApplyVerificationTimeout;
         capture_deadline_stop_t recovery_stop(startup ? deadline : capture_clock::time_point::max());
         const auto cancelled = [deadline] {
           const auto shutdown = mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr;
@@ -2686,8 +2693,8 @@ namespace nvhttp {
         return !(can_fall_back && startup->physical_output && cancelled()) &&
                (retry == ready || retry == capture_failed);
       };
-      if (!capture_shutdown_requested() && recover_virtual()) {
-        return true;
+      if (recover_virtual()) {
+        return !capture_shutdown_requested();
       }
       physical_attempted = false;
       return try_physical_fallback();
@@ -6630,6 +6637,15 @@ namespace nvhttp {
         tree.put("root.<xmlattr>.status_message", "Paired client authorization was revoked before stream admission");
         return;
       }
+#ifdef _WIN32
+      if (capture_shutdown_requested()) {
+        if (appid > 0) proc::proc.terminate(false, true, false, true, true);
+        tree.put("root.<xmlattr>.status_code", 503);
+        tree.put("root.<xmlattr>.status_message", "Host shutdown interrupted stream startup");
+        tree.put("root.gamesession", 0);
+        return;
+      }
+#endif
       if (!rtsp_stream::launch_session_raise(launch_session)) {
         if (appid > 0) proc::proc.terminate(false, true, false, true, true);
         tree.put("root.<xmlattr>.status_code", 409);
@@ -7448,6 +7464,13 @@ namespace nvhttp {
       return;
     }
 #ifdef _WIN32
+    if (capture_shutdown_requested()) {
+      tree.put("root.resume", 0);
+      tree.put("root.gamesession", 0);
+      tree.put("root.<xmlattr>.status_code", 503);
+      tree.put("root.<xmlattr>.status_message", "Host shutdown interrupted stream startup");
+      return;
+    }
     const bool retained_recovery_pending = retained_resume_recovery_rearm.pending();
     const bool session_admitted = retained_resume_recovery_rearm.admit_and_commit([&] {
       return rtsp_stream::launch_session_raise(launch_session);

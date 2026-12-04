@@ -189,6 +189,12 @@ namespace display_helper_integration {
   // Apply a remote-monitor coordinator composition directly. This is not a
   // stream APPLY/REVERT and deliberately never creates or restores snapshots.
   bool apply_remote_composed_topology(const DisplayTopologyDefinition &topology);
+  bool restore_physical_capture_topology(
+    const std::vector<std::vector<std::string>> &topology,
+    const std::string &device_id,
+    const std::function<bool()> &cancelled,
+    std::chrono::steady_clock::time_point deadline
+  );
 
   // Apply and read back HDR on one already-active Remote Monitor target.
   // A false return means the requested state was not verified.

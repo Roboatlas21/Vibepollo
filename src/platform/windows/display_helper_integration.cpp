@@ -3539,6 +3539,23 @@ namespace display_helper_integration {
     return apply_topology_definition(topology, "remote-monitor coordinator");
   }
 
+  bool restore_physical_capture_topology(
+    const std::vector<std::vector<std::string>> &topology,
+    const std::string &device_id,
+    const std::function<bool()> &cancelled,
+    std::chrono::steady_clock::time_point deadline
+  ) {
+    // Dispatch through the timed helper path. Native topology calls can
+    // outlive the RTSP request's budget and cannot run on its admission thread.
+    DisplayApplyRequest request {};
+    request.action = DisplayApplyAction::Apply;
+    request.configuration.emplace();
+    request.configuration->m_device_id = device_id;
+    request.configuration->m_device_prep = display_device::SingleDisplayConfiguration::DevicePreparation::EnsureActive;
+    request.topology.topology = topology;
+    return apply(request, nullptr, cancelled, ApplyRetryPolicy::StreamStart, deadline);
+  }
+
   // The display library's null HDR state conflates unsupported and failed
   // queries. Accept an SDR-only target only after an explicit successful
   // capability query for this exact active path.

@@ -437,6 +437,7 @@ bool active = false, protected_peer = false;
 bool has_stream_session_activity() { return active; }
 bool selected_display_active = true, recovery_display_active = true, lose_display_during_open = false;
 bool physical_active = false, physical_capture_ready = false;
+bool can_restore_topology = true, shutdown_during_capture = false;
 bool deactivate_virtual_on_restore = false, encoder_uses_stop_token = false, encoder_deadline_expired = false;
 std::chrono::milliseconds creation_delay {};
 std::chrono::milliseconds selected_capture_delay {};
@@ -475,6 +476,7 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<std::
  }
  if (config.capture_output == "selected-display" && lose_display_during_open) selected_display_active = false;
  if (config.capture_output == "selected-display") TestClock::current += selected_capture_delay;
+ if (shutdown_during_capture && mail::man) mail::man->shutdown_event.active = true;
  auto result = results.front(); results.erase(results.begin()); return result;
 }
 bool clear_pending_virtual_display_adapter_hint(unsigned) { calls.push_back("clear_hint"); return true; }
@@ -488,7 +490,6 @@ int probe_encoders(std::stop_token stop = {}) {
 }
 namespace display_helper_integration {
 constexpr auto kStreamStartApplyVerificationTimeout = 8s;
-struct DisplayTopologyDefinition { std::vector<std::vector<std::string>> topology; };
 std::optional<std::uint32_t> pending_virtual_apply;
 bool clear_pending_virtual_apply(std::uint32_t id, const std::function<bool()> &cancelled, TestClock::time_point) {
  if (cancelled()) return false;
@@ -502,9 +503,13 @@ std::optional<std::vector<std::vector<std::string>>> capture_physical_topology()
  if (physical_active) return std::vector<std::vector<std::string>>{{"physical-id"}};
  return std::vector<std::vector<std::string>>{};
 }
-bool apply_remote_composed_topology(const DisplayTopologyDefinition &request) {
- assert((request.topology == std::vector<std::vector<std::string>>{{"physical-id"}}));
+bool restore_physical_capture_topology(const std::vector<std::vector<std::string>> &topology,
+                                      const std::string &device_id, const std::function<bool()> &cancelled,
+                                      TestClock::time_point deadline) {
+ assert((topology == std::vector<std::vector<std::string>>{{"physical-id"}}));
+ assert(device_id == "physical-id" && !cancelled() && deadline == TestClock::now() + 1s);
  ++restored_topologies;
+ if (!can_restore_topology) return false;
  if (deactivate_virtual_on_restore) selected_display_active = false;
  physical_active = true;
  return true;
@@ -613,6 +618,15 @@ int main() {
  };
  assert(run({ready})); assert((calls == std::vector<std::string>{"capture"}));
  assert(run({capture_failed})); assert((calls == std::vector<std::string>{"capture"}));
+ for (auto result : {ready, capture_failed}) {
+  mail::man = &host;
+  host.shutdown_event.active = false;
+  shutdown_during_capture = true;
+  assert(!run({result}));
+  assert((calls == std::vector<std::string>{"capture"}));
+ }
+ mail::man = nullptr;
+ shutdown_during_capture = false;
  auto run_virtual = [&](std::vector<video::capture_probe_result_e> results, std::string device_id = "selected-virtual") {
   video::first_probed_output.reset();
   return run(std::move(results), true, false, false, true, device_id);
@@ -742,6 +756,13 @@ int main() {
  assert(TestClock::now() < recovery_fails.deadline() && restored_topologies == 1);
  assert(identity_rollbacks == rollbacks_before + 1);
 
+ physical_active = false;
+ can_restore_topology = false;
+ auto restore_fails = with_physical(8s);
+ assert(!run_rtsp(restore_fails, {}).first && restored_topologies == 2);
+ assert(std::count(calls.begin(), calls.end(), "physical capture") == 0);
+ can_restore_topology = physical_active = true;
+
  auto encoder_cache_miss = with_physical(5s);
  cache_ok = false;
  assert(run_rtsp(encoder_cache_miss, {}).second == "physical-id");
@@ -766,7 +787,10 @@ int main() {
  rtsp_capture_startup_t headless {TestClock::now() - 2s, {}, std::nullopt, {}};
  assert(run_rtsp(headless, {ready}).first && headless.pending_recovery_monitor);
  assert(TestClock::now() == headless.started + 6s);
- assert(last_creation_deadline == headless.started + 10s);
+ assert(last_creation_deadline == headless.started + 8s);
+ rtsp_capture_startup_t expired_headless {TestClock::now() - 8s, {}, std::nullopt, {}};
+ assert(!run_rtsp(expired_headless, {}).first);
+ assert(std::count(calls.begin(), calls.end(), "create") == 0);
  rtsp_capture_startup_t no_output {TestClock::now(), {}, std::nullopt, {}};
  assert(!run_rtsp(no_output, {display_unavailable}).first);
  assert(scheduled_monitors == 0);
