@@ -2398,14 +2398,16 @@ namespace display_helper_integration {
           return false;
         }
         BOOST_LOG(info) << "Display helper: sending REVERT request (builder).";
-        const bool ok =
-          retry_policy == ApplyRetryPolicy::StreamStart ?
-            platf::display_helper_client::send_revert_within(
-              {},
-              startup_deadline,
-              startup_cancellation_predicate
-            ) :
-            platf::display_helper_client::send_revert();
+        bool ok;
+        if (retry_policy == ApplyRetryPolicy::StreamStart) {
+          ok = platf::display_helper_client::send_revert_within(
+            {}, startup_deadline, startup_cancellation_predicate,
+            verification_ticket ? &verification_ticket->mutation_possible : nullptr
+          );
+        } else {
+          if (verification_ticket) verification_ticket->mutation_possible = true;
+          ok = platf::display_helper_client::send_revert();
+        }
         BOOST_LOG(info) << "Display helper: REVERT dispatch result=" << (ok ? "true" : "false");
         clear_active_session();
         return ok;

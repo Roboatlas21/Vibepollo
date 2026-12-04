@@ -722,7 +722,8 @@ namespace platf::display_helper_client {
     platf::dxgi::INamedPipe &pipe,
     MsgType type,
     const std::vector<uint8_t> &payload,
-    std::optional<int> send_timeout_override_ms = std::nullopt
+    std::optional<int> send_timeout_override_ms = std::nullopt,
+    bool *write_attempted_out = nullptr
   ) {
     display_helper::borrow::gate_t::scope_t borrow_mutation;
     const bool borrow_observer = type == MsgType::BorrowAcquire || type == MsgType::BorrowRelease ||
@@ -741,6 +742,7 @@ namespace platf::display_helper_client {
     out.push_back(static_cast<uint8_t>(type));
     out.insert(out.end(), payload.begin(), payload.end());
     const int timeout_ms = send_timeout_override_ms.value_or(effective_send_timeout());
+    if (write_attempted_out) *write_attempted_out = true;
     const bool ok = pipe.send(out, timeout_ms);
     if (!is_ping) {
       BOOST_LOG(info) << "Display helper IPC: send result=" << (ok ? "true" : "false");
@@ -1266,10 +1268,9 @@ namespace platf::display_helper_client {
     if (send_timeout_cap_ms) {
       send_timeout_ms = std::min(send_timeout_ms, *send_timeout_cap_ms);
     }
-    if (write_attempted_out && send_timeout_ms > 0) *write_attempted_out = true;
     const bool sent =
       send_timeout_ms > 0 &&
-      send_message(*session->pipe, type, payload, send_timeout_ms);
+      send_message(*session->pipe, type, payload, send_timeout_ms, write_attempted_out);
     if (!sent && reserve_untagged) {
       session->untagged_response_pending.store(false, std::memory_order_release);
     }
@@ -1800,8 +1801,10 @@ namespace platf::display_helper_client {
   bool send_revert_within(
     const std::string &json_payload,
     const std::chrono::steady_clock::time_point operation_deadline,
-    std::function<bool()> cancellation_predicate) {
+    std::function<bool()> cancellation_predicate,
+    bool *write_attempted_out) {
     BOOST_LOG(debug) << "Display helper IPC: bounded REVERT request queued";
+    if (write_attempted_out) *write_attempted_out = false;
     const auto operation_cancelled = [&] {
       return (cancellation_predicate && cancellation_predicate()) ||
              std::chrono::steady_clock::now() >= operation_deadline;
@@ -1837,7 +1840,8 @@ namespace platf::display_helper_client {
       kSendTimeoutMs,
       nullptr,
       false,
-      operation_cancelled
+      operation_cancelled,
+      write_attempted_out
     );
   }
 

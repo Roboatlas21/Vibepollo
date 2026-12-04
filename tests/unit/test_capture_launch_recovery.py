@@ -232,7 +232,7 @@ int main() {
  assert(!worker.select_switch(0, process_preferred, -1, pinned) && config::pin);
  assert(!worker.select_switch(0, exact_output, 1, pinned) && config::pin);
  assert(!worker.select_switch(0, process_preferred, 0, pinned) && config::pin);
- assert(worker.select_switch(0, process_preferred, 1, pinned) == "other-monitor");
+ assert(worker.select_switch(0, process_preferred, 1, {}) == "other-monitor");
  assert(!config::pin && config::override_name == "other-monitor");
 }
 '''
@@ -397,8 +397,10 @@ struct capture_clock : std::chrono::steady_clock {
 };
 std::chrono::milliseconds creation_time {0};
 std::chrono::milliseconds startup_elapsed {0};
+std::chrono::milliseconds restore_check_elapsed {0};
 std::vector<std::chrono::milliseconds> physical_probe_times;
 capture_clock::time_point last_recovery_deadline;
+capture_clock::time_point last_physical_apply_deadline;
 bool capture_shutdown_requested() { return false; }
 class capture_deadline_stop_t {
 public:
@@ -491,6 +493,7 @@ auto capture_current_topology() { return desktop; }
 struct device_t { std::string m_device_id, m_display_name; };
 std::optional<std::vector<device_t>> enumerate_devices() {
  std::vector<device_t> outputs{{"selected-virtual", "selected-display"}, {"unknown", "unclassified"}};
+ if (second_physical_active) outputs.push_back({"physical-1", "physical-name-1"});
  if (physical_active) outputs.push_back({"physical-2", "physical-name-2"});
  return outputs;
 }
@@ -499,10 +502,15 @@ struct DisplayApplyRequest {
  std::optional<display_device::SingleDisplayConfiguration> configuration;
  struct { topology_t topology; } topology;
 };
-bool restore_in_progress(const std::function<bool()> &, std::chrono::steady_clock::time_point) { return restoring; }
-bool apply(const DisplayApplyRequest &request, void *, const std::function<bool()> &, ApplyRetryPolicy, std::chrono::steady_clock::time_point) {
+bool restore_in_progress(const std::function<bool()> &, std::chrono::steady_clock::time_point) {
+ capture_clock::time += restore_check_elapsed;
+ restore_check_elapsed = std::chrono::milliseconds(0);
+ return restoring;
+}
+bool apply(const DisplayApplyRequest &request, void *, const std::function<bool()> &, ApplyRetryPolicy, std::chrono::steady_clock::time_point deadline) {
  assert(request.configuration->m_device_id == "physical-2" || request.configuration->m_device_id == "physical-1");
  assert(request.configuration->m_device_prep == display_device::SingleDisplayConfiguration::DevicePreparation::EnsureActive);
+ last_physical_apply_deadline = deadline;
  applied_physical_topology = request.topology.topology;
  calls.push_back("physical_apply");
  return physical_active = topology_applied;
@@ -678,7 +686,9 @@ int main() {
  encoder_ok = true; restoring = true;
  assert(!run_with_desktop({}) && std::count(calls.begin(), calls.end(), "physical_apply") == 0);
  restore_clears_on_disarm = true;
+ restore_check_elapsed = std::chrono::milliseconds(1400);
  assert(run_with_desktop({ready}, true) && last_physical_fallback);
+ assert(last_physical_apply_deadline == capture_clock::time_point{std::chrono::milliseconds(1700)});
  restore_clears_on_disarm = false;
  restoring = false;
  selected_display_active = true;
@@ -737,9 +747,11 @@ int main() {
  startup_elapsed = 0ms;
  creation_time = 0ms;
  physical_active = true;
+ second_physical_active = true;
  assert(run({ready}, true, false, false, true, std::nullopt, true, false, true));
  assert(last_physical_fallback && config::physical_pin == "physical-2");
  assert((calls == std::vector<std::string>{"clear_hint", "physical_encoder", "capture"}));
+ second_physical_active = false;
  display_helper_integration::desktop = display_helper_integration::topology_t{{"physical-1"}, {"physical-2"}};
  topology_applied = false;
  assert(run({ready}, true, false, false, true, std::nullopt, true, false, true));

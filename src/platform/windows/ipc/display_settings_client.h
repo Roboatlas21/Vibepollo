@@ -100,7 +100,8 @@ namespace platf::display_helper_client {
   bool send_revert_within(
     const std::string &json_payload,
     std::chrono::steady_clock::time_point operation_deadline,
-    std::function<bool()> cancellation_predicate = {});
+    std::function<bool()> cancellation_predicate = {},
+    bool *write_attempted_out = nullptr);
 
   // Ask the already-connected helper for the outcome of one exact restore
   // ticket. With park=true, a Failed reply also confirms the helper has parked

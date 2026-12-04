@@ -1664,6 +1664,15 @@ namespace nvhttp {
         return limit_virtual_deadline(normal_deadline);
       }
 
+      static void add_candidate(std::vector<std::string> &outputs, const std::string &id, const std::string &name) {
+        const auto &preferred = config::video.output_name;
+        if (!preferred.empty() && (boost::iequals(id, preferred) || boost::iequals(name, preferred))) {
+          outputs.insert(outputs.begin(), id);
+        } else {
+          outputs.push_back(id);
+        }
+      }
+
       void remember_desktop(const rtsp_stream::launch_session_t &session) {
         if (sampled || session.input_only || session.secondary_game_client || session.requested_resolution_only ||
             !remote_display_topology::instance().protected_remote_monitor_client_ids().empty()) {
@@ -1686,15 +1695,9 @@ namespace nvhttp {
         }
         std::erase_if(*current, [](const auto &group) { return group.empty(); });
         if (current->empty()) return;
-        const auto &preferred = config::video.output_name;
         for (const auto &group : *current) {
           for (const auto &id : group) {
-            const auto name = display_device::active_display_name_for_device_id(id);
-            if (!preferred.empty() && (boost::iequals(id, preferred) || (name && boost::iequals(*name, preferred)))) {
-              candidates.insert(candidates.begin(), id);
-            } else {
-              candidates.push_back(id);
-            }
+            add_candidate(candidates, id, display_device::active_display_name_for_device_id(id).value_or(""));
           }
         }
         topology = std::move(*current);
@@ -2467,6 +2470,11 @@ namespace nvhttp {
         const auto cancelled = [deadline] {
           return capture_shutdown_requested() || capture_clock::now() >= deadline;
         };
+        auto account_for_physical_probe = util::fail_guard([&] {
+          const auto finished = capture_clock::now();
+          physical_budget -= std::min(physical_budget, finished - started);
+          physical_probe_timed_out |= finished >= deadline;
+        });
         if (cancelled() || display_helper_integration::restore_in_progress(cancelled, deadline)) return false;
         auto candidates = physical_fallback->candidates;
         auto replacement_topology = physical_fallback->topology;
@@ -2507,18 +2515,13 @@ namespace nvhttp {
               if (cancelled()) break;
               if (device.m_display_name.empty()) continue;
               const auto managed = VDISPLAY::is_any_managed_virtual_display_output(device.m_device_id);
-              if (managed == false) candidates.push_back(device.m_device_id);
+              if (managed == false) rtsp_physical_fallback_t::add_candidate(candidates, device.m_device_id, device.m_display_name);
             }
           }
           if (candidates.empty()) return false;
         }
         physical_attempted = true;
         physical_probe_allowed = false;
-        auto account_for_physical_probe = util::fail_guard([&] {
-          const auto finished = capture_clock::now();
-          physical_budget -= std::min(physical_budget, finished - started);
-          physical_probe_timed_out |= finished >= deadline;
-        });
 
         if (retained_rearm) *retained_rearm = {};
         physical_fallback->start_recovery_monitor = {};

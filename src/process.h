@@ -63,6 +63,7 @@ namespace proc {
   vdisplay_driver_status_snapshot_t vDisplayDriverStatusSnapshot();
   void setVDisplayDriverStatus(VDISPLAY::DRIVER_STATUS status);
   void setVDisplayDriverStatus(VDISPLAY::DRIVER_STATUS status, VDISPLAY::DRIVER_SELECTION selection);
+  void markVDisplayDriverReadyIfUnknown(VDISPLAY::DRIVER_SELECTION selection);
   void onVDisplayWatchdogFailed();
   void initVDisplayDriver();
 #endif

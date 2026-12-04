@@ -5731,6 +5731,7 @@ namespace VDISPLAY_SUNSHINE {
           transport && transport->valid(),
           transport_responsive
         )) {
+      proc::markVDisplayDriverReadyIfUnknown(VDISPLAY::DRIVER_SELECTION::VIBESHINE);
       return true;
     }
 
