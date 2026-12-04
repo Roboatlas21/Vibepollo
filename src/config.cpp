@@ -3317,9 +3317,9 @@ namespace config {
     return g_runtime_output_is_pinned_physical ? g_runtime_output_name_override : std::nullopt;
   }
 
-  runtime_output_override_lease_t replace_runtime_physical_capture_output_if_lease(std::string output, runtime_output_override_lease_t lease) {
+  runtime_output_override_lease_t replace_runtime_physical_capture_output_if_lease(std::string device_id, runtime_output_override_lease_t lease) {
     if (lease == 0) return 0;
-    return set_runtime_output_name_override_impl(std::move(output), std::nullopt, false, false, lease);
+    return set_runtime_output_name_override_impl(std::move(device_id), std::nullopt, false, true, lease);
   }
 
   void request_deferred_virtual_output_reapply_shutdown() {

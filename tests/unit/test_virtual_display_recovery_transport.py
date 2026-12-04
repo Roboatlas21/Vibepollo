@@ -58,6 +58,7 @@ production_replace_transport = extract_function(
 )
 production_clear_transport = extract_function(SOURCE, "void clear_control_transport()")
 production_reset_transport = extract_function(SOURCE, "static void reset_control_transport(")
+production_lock_watchdog = extract_function(SOURCE, "static bool lock_watchdog_lifecycle(")
 production_luid_equal = extract_function(SOURCE, "bool luid_equal(const LUID &lhs, const LUID &rhs)")
 production_provenance_match = extract_function(
     SOURCE,
@@ -390,7 +391,7 @@ namespace VDISPLAY_SUNSHINE {
   }
 ''' + production_ensure_declaration + r'''
   static bool start_ping_thread_impl(std::function<void()>, std::stop_token, OpenRecoveryBehavior);
-''' + production_attempt + production_reset_transport + production_ensure + production_catalog_preflight + production_luid_equal + production_provenance_match + production_ping_start + r'''
+''' + production_attempt + production_reset_transport + production_lock_watchdog + production_ensure + production_catalog_preflight + production_luid_equal + production_provenance_match + production_ping_start + r'''
 
   void reset_fixture() {
     stop_watchdog_thread();

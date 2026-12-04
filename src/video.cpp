@@ -3256,7 +3256,7 @@ namespace video {
             [](const auto &device) -> const std::string & { return device.m_device_id; }
           );
           if (chosen_id && !boost::iequals(*chosen_id, *pin)) {
-            if (const auto lease = config::replace_runtime_physical_capture_output_if_lease(*chosen, pin_lease)) {
+            if (const auto lease = config::replace_runtime_physical_capture_output_if_lease(*chosen_id, pin_lease)) {
               manual_output_lease = lease;
               return chosen;
             }

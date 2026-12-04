@@ -235,11 +235,14 @@ runtime_output_override_lease_t set_runtime_output_name_override_with_lease(std:
 bool clear_runtime_output_name_override_if_lease(runtime_output_override_lease_t lease) {
  if (lease == 0 || lease != current_lease) return false;
  override_name.clear();
+ pin.reset();
  return true;
 }
 runtime_output_override_lease_t replace_runtime_physical_capture_output_if_lease(std::string name, runtime_output_override_lease_t expected) {
  if (!pin || expected != current_lease) return 0;
- return set_runtime_output_name_override_with_lease(std::move(name));
+ const auto lease = set_runtime_output_name_override_with_lease(std::move(name));
+ pin = override_name;
+ return lease;
 }
 }
 namespace platf {
@@ -283,9 +286,9 @@ int main() {
   assert(!worker.select_switch(0, process_preferred, 1, {}) && config::pin);
   display_helper_integration::republish_pin = false;
   assert(worker.select_switch(0, process_preferred, 1, {}) == "other-monitor");
-  assert(!config::pin && config::override_name == "other-monitor");
+  assert(config::pin == "other-id" && config::override_name == "other-id");
  }
- assert(config::override_name.empty());
+ assert(config::override_name.empty() && !config::pin);
  {
   config::pin = "physical-id";
   capture_worker previous;
