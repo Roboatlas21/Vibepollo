@@ -5827,6 +5827,7 @@ namespace VDISPLAY_SUNSHINE {
         continue;
       }
 
+      if (stop_token.stop_requested()) return DRIVER_STATUS::FAILED;
       transport = replace_control_transport(std::move(opened.transport));
       break;
     }
