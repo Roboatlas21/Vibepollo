@@ -264,7 +264,7 @@ namespace platf::dxgi {
     }
   }
 
-  static bool probe_wgc_capture(ipc_session_t *session, std::stop_token stop) {
+  static bool probe_wgc_capture(ipc_session_t *session, unsigned width, unsigned height, std::stop_token stop) {
     if (!session || stop.stop_requested()) return false;
     const std::stop_callback interrupt {stop, [session] { session->request_stop(); }};
     session->initialize_if_needed();
@@ -278,11 +278,15 @@ namespace platf::dxgi {
     std::uint64_t frame_id = 0;
     std::uint64_t frame_qpc = 0;
     const bool published = frame && frame->read(frame_id, frame_qpc) && frame_id != 0;
-    return (published || session->wait_for_frame(std::chrono::milliseconds(250)) == capture_e::ok) && healthy();
+    if ((!published && session->wait_for_frame(std::chrono::milliseconds(250)) != capture_e::ok) || !healthy()) {
+      return false;
+    }
+    D3D11_TEXTURE2D_DESC desc {};
+    return session->peek_shared_texture_desc(desc) && desc.Width == width && desc.Height == height;
   }
 
   bool display_wgc_ipc_vram_t::probe_capture_ready(std::stop_token stop) {
-    return probe_wgc_capture(_ipc_session.get(), stop);
+    return probe_wgc_capture(_ipc_session.get(), width_before_rotation, height_before_rotation, stop);
   }
 
   int display_wgc_ipc_vram_t::init(
@@ -676,7 +680,7 @@ namespace platf::dxgi {
   }
 
   bool display_wgc_ipc_ram_t::probe_capture_ready(std::stop_token stop) {
-    return probe_wgc_capture(_ipc_session.get(), stop);
+    return probe_wgc_capture(_ipc_session.get(), width_before_rotation, height_before_rotation, stop);
   }
 
   int display_wgc_ipc_ram_t::init(

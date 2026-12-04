@@ -271,7 +271,15 @@ namespace VDISPLAY_SUDOVDA {
         return true;
       }
 
-      std::unique_lock<std::mutex> acquire_lock(g_ensure_display_acquire_mutex);
+      std::unique_lock acquire_lock(g_ensure_display_acquire_mutex, std::defer_lock);
+      if (stop_token.stop_possible()) {
+        while (!stop_token.stop_requested() && !acquire_lock.try_lock()) {
+          if (wait_for_monitor_stop(stop_token, std::chrono::milliseconds(25))) return false;
+        }
+        if (stop_token.stop_requested()) return false;
+      } else {
+        acquire_lock.lock();
+      }
       GUID guid_to_remove {};
       std::uint64_t removal_generation = 0;
       {

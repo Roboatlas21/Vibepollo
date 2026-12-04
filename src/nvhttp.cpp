@@ -1650,8 +1650,12 @@ namespace nvhttp {
         return normal_deadline - display_helper_integration::kStreamStartApplyVerificationTimeout + std::chrono::seconds(5);
       }
 
+      capture_clock::time_point limit_virtual_deadline(capture_clock::time_point deadline) const {
+        return physical_capture_ready ? std::min(deadline, physical_host_deadline()) : deadline;
+      }
+
       capture_clock::time_point virtual_deadline() const {
-        return physical_capture_ready ? physical_host_deadline() : normal_deadline;
+        return limit_virtual_deadline(normal_deadline);
       }
 
       void remember_desktop(const rtsp_stream::launch_session_t &session) {
@@ -2094,7 +2098,7 @@ namespace nvhttp {
 
           std::optional<capture_deadline_stop_t> creation_stop;
           if (physical_fallback) {
-            creation_stop.emplace(std::min(display_startup_deadline, physical_fallback->virtual_deadline()));
+            creation_stop.emplace(physical_fallback->limit_virtual_deadline(display_startup_deadline));
             if (creation_stop->token().stop_requested()) {
               disable_virtual_display_request();
               launch_session->virtual_display_failed = true;
@@ -2440,12 +2444,12 @@ namespace nvhttp {
       bool physical_attempted = false;
       const auto try_physical_fallback = [&] {
         if (!can_fall_back || physical_attempted) return false;
-        physical_attempted = true;
         const auto deadline = capture_clock::now() + std::chrono::seconds(2);
         const auto cancelled = [deadline] {
           return capture_shutdown_requested() || capture_clock::now() >= deadline;
         };
         if (cancelled() || display_helper_integration::restore_in_progress(cancelled, deadline)) return false;
+        physical_attempted = true;
 
         if (retained_rearm) *retained_rearm = {};
         physical_fallback->start_recovery_monitor = {};
@@ -2535,7 +2539,7 @@ namespace nvhttp {
                              (encoder_probe_failed ? encoder_unavailable : probe_session_capture(virtual_deadline));
       if (virtual_time_exhausted()) return try_physical_fallback();
       if (initial == capture_failed && virtual_requested && try_physical_fallback()) return true;
-      if (initial != display_unavailable && initial != no_frame) {
+      if (initial != display_unavailable && initial != no_frame && !physical_attempted) {
         // Preserve locked-desktop and transient backend recovery. Encoder
         // failures are handled by the independent encoder-validation path.
         return true;
@@ -2633,7 +2637,7 @@ namespace nvhttp {
       const auto retry = probe_session_capture(deadline);
       // Secure-desktop/IPC failures retain the normal runtime retry behavior;
       // only another display failure (or a missing encoder) rejects recovery.
-      if (!cancelled() && (retry == ready || retry == capture_failed)) {
+      if (!cancelled() && (retry == ready || (retry == capture_failed && !physical_attempted))) {
         if (startup_encoder_failed) *startup_encoder_failed = false;
         return true;
       }

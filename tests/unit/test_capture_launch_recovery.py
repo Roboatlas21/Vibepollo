@@ -123,6 +123,7 @@ int main() {
 wgc_readiness = common + r'''
 #include <cstdint>
 enum class capture_e { ok, timeout };
+struct D3D11_TEXTURE2D_DESC { unsigned Width = 0, Height = 0; };
 struct frame_record_t {
  bool published = false;
  bool read(std::uint64_t &id, std::uint64_t &) const { id = published ? 1 : 0; return true; }
@@ -132,6 +133,7 @@ struct ipc_session_t {
  int starts = 0, waits = 0;
  capture_e result = capture_e::timeout;
  frame_record_t frame;
+ D3D11_TEXTURE2D_DESC texture_desc {1920, 1080};
  std::stop_source *stop_during_initialize = nullptr;
  void request_stop() { stopped = true; }
  void initialize_if_needed() { ++starts; if (stop_during_initialize) stop_during_initialize->request_stop(); }
@@ -139,6 +141,7 @@ struct ipc_session_t {
  bool should_reinit() const { return reinit; }
  bool should_swap_to_dxgi() const { return swapped; }
  const frame_record_t *frame_record() const { return &frame; }
+ bool peek_shared_texture_desc(D3D11_TEXTURE2D_DESC &desc) const { desc = texture_desc; return true; }
  capture_e wait_for_frame(std::chrono::milliseconds timeout) {
   assert(timeout == std::chrono::milliseconds(250)); ++waits; return result;
  }
@@ -146,18 +149,19 @@ struct ipc_session_t {
 ''' + function((root / 'src/platform/windows/display_wgc.cpp').read_text(), '  static bool probe_wgc_capture(') + r'''
 int main() {
  ipc_session_t session;
- assert(!probe_wgc_capture(&session, {}));
+ assert(!probe_wgc_capture(&session, 1920, 1080, {}));
  assert(session.starts == 1 && session.waits == 1);
  session.result = capture_e::ok;
- assert(probe_wgc_capture(&session, {}));
+ assert(probe_wgc_capture(&session, 1920, 1080, {}));
  session.frame.published = true; session.result = capture_e::timeout;
- assert(probe_wgc_capture(&session, {}) && session.waits == 2);
+ assert(probe_wgc_capture(&session, 1920, 1080, {}) && session.waits == 2);
+ assert(!probe_wgc_capture(&session, 2560, 1440, {}) && session.waits == 2);
  session.reinit = true;
- assert(!probe_wgc_capture(&session, {}) && session.waits == 2);
+ assert(!probe_wgc_capture(&session, 1920, 1080, {}) && session.waits == 2);
  session.reinit = false;
  std::stop_source cancellation;
  session.stop_during_initialize = &cancellation;
- assert(!probe_wgc_capture(&session, cancellation.get_token()) && session.stopped);
+ assert(!probe_wgc_capture(&session, 1920, 1080, cancellation.get_token()) && session.stopped);
 }
 '''
 
@@ -275,12 +279,13 @@ bool active = false, protected_peer = false;
 bool has_stream_session_activity() { return active; }
 bool selected_display_active = true, recovery_display_active = true, lose_display_during_open = false;
 bool physical_active = false, topology_applied = true, restoring = false;
-bool second_physical_active = false, desktop_can_capture = true;
+bool second_physical_active = false, desktop_can_capture = true, restore_clears_on_disarm = false;
 struct capture_clock : std::chrono::steady_clock {
  static inline time_point time;
  static time_point now() { return time; }
 };
 std::chrono::milliseconds creation_time {0};
+std::chrono::milliseconds startup_elapsed {0};
 capture_clock::time_point last_recovery_deadline;
 bool capture_shutdown_requested() { return false; }
 class capture_deadline_stop_t {
@@ -389,7 +394,10 @@ bool apply(int, void *, const std::function<bool()> &, ApplyRetryPolicy, std::ch
 }
 }
 auto make_stream_start_restore_disarm(std::function<bool()> c, std::chrono::steady_clock::time_point) {
- return [c] { assert(!c()); calls.push_back("disarm"); };
+ return [c] {
+  assert(!c()); calls.push_back("disarm");
+  if (restore_clears_on_disarm) restoring = false;
+ };
 }
 ''' + function((root / 'src/nvhttp.cpp').read_text(), '    video::config_t make_rtsp_capture_probe_config(') + '\n' + function((root / 'src/nvhttp.cpp').read_text(), '    struct rtsp_physical_fallback_t {') + r''';
 void prepare_virtual_display_for_session(
@@ -397,18 +405,18 @@ void prepare_virtual_display_for_session(
  bool idle, bool changes, bool input_only, std::optional<std::string> &output,
  std::optional<unsigned> &, void *, const std::function<void()> &disarm,
  const std::function<bool()> &cancelled, std::chrono::steady_clock::time_point deadline,
- bool preserve, bool, bool skip_snapshot, bool reserve_normal_identity, rtsp_physical_fallback_t *) {
+ bool preserve, bool, bool skip_snapshot, bool reserve_normal_identity, rtsp_physical_fallback_t *fallback) {
  assert(skip_snapshot);
  assert(idle && changes && !input_only && !preserve && !cancelled());
  assert(!s->output_name_override && !config::output && !output);
  assert(s->virtual_display && s->client_requests_virtual_display && s->client_virtual_display_override == true);
  assert(s->virtual_display_mode_override == config::video_t::virtual_display_mode_e::per_client);
  disarm(); calls.push_back("create");
- last_recovery_deadline = deadline;
+ last_recovery_deadline = fallback ? fallback->limit_virtual_deadline(deadline) : deadline;
  capture_clock::time += creation_time;
  s->normal_vdd_identity_token = reserve_normal_identity ? 7 : 0;
- s->virtual_display_failed = !creation_ok;
- if (creation_ok) { s->virtual_display_device_id = "virtual"; output = "virtual"; config::output = "virtual"; }
+ s->virtual_display_failed = !creation_ok || capture_clock::now() >= last_recovery_deadline;
+ if (!s->virtual_display_failed) { s->virtual_display_device_id = "virtual"; output = "virtual"; config::output = "virtual"; }
 }
 ''' + function((root / 'src/nvhttp.cpp').read_text(), '    bool recover_failed_capture_for_session(') + r'''
 namespace util {
@@ -445,6 +453,7 @@ int main() {
   last_recovery_deadline = {};
   rtsp_physical_fallback_t fallback {capture_clock::now() + display_helper_integration::kStreamStartApplyVerificationTimeout};
   if (sample) fallback.remember_desktop(*session);
+  capture_clock::time += startup_elapsed;
   const auto result = recover_failed_capture_for_session(session, audio, output, hint, may_change, false, revert, &rearm, true, sample ? &fallback : nullptr, &encoder_failed);
   if (session->capture_display_recovery) { assert(revert && !rearm.pending()); }
   if (fallback.used) {
@@ -529,7 +538,16 @@ int main() {
  assert(!run_with_desktop({}) && calls.back() == "physical_encoder");
  encoder_ok = true; restoring = true;
  assert(!run_with_desktop({}) && std::count(calls.begin(), calls.end(), "physical_apply") == 0);
+ restore_clears_on_disarm = true;
+ assert(run_with_desktop({ready}, true) && last_physical_fallback);
+ restore_clears_on_disarm = false;
  restoring = false;
+ selected_display_active = true;
+ assert(!run_with_desktop({capture_failed, capture_failed}) && !last_physical_fallback);
+ creation_ok = true;
+ assert(!run_with_desktop({capture_failed, capture_failed, capture_failed}) && !last_physical_fallback);
+ assert(run_with_desktop({capture_failed, capture_failed, ready}) && !last_physical_fallback);
+ selected_display_active = false;
  protected_peer = true;
  assert(!run_with_desktop({}) && calls.empty());
  protected_peer = false;
@@ -545,6 +563,10 @@ int main() {
  display_helper_integration::desktop.reset();
  assert(run_with_desktop({ready}) && !last_physical_fallback);
  assert(last_recovery_deadline == capture_clock::time_point{8s});
+ startup_elapsed = 8s;
+ assert(run_with_desktop({ready}) && !last_physical_fallback);
+ assert(last_recovery_deadline == capture_clock::time_point{16s});
+ startup_elapsed = 0ms;
  creation_time = 0ms;
  display_helper_integration::desktop = display_helper_integration::topology_t{{"physical-1", "selected-virtual"}};
  display_helper_integration::desktop->front().push_back("unknown");
