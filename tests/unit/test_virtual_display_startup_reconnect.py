@@ -839,7 +839,9 @@ def target_entry():
     preapply = nvhttp[apply_begin:apply_end] + '\n#endif\n}\n'
     body = admission(False).split('int main() {', 1)[0]
     body += r"""
+#ifndef _WIN32
 #define _WIN32
+#endif
 namespace config {
   struct Input { bool enable_input_only_mode = true; } input;
   int video = 0;
@@ -851,9 +853,11 @@ namespace VDISPLAY::policy { using retained_resume_recovery_rearm_t = int; }
 namespace rtsp_stream {
   struct launch_session_t {
     bool input_only = false, display_config_preapply_attempted = false, display_config_preapplied = false;
+    bool virtual_display = false;
     std::shared_ptr<void> audio_context_guard;
   };
 }
+struct rtsp_physical_fallback_t { void remember_desktop(const rtsp_stream::launch_session_t &) {} };
 int disabled_requests = 0, creation_mutations = 0, preapply_requests = 0, apply_calls = 0;
 Time entry_deadline {}, apply_deadline {};
 bool entry_input_only = false;
@@ -886,7 +890,8 @@ void prepare_virtual_display_for_session(
   std::optional<video::encoder_probe_adapter_hint_lease_t> &,
   VDISPLAY::policy::retained_resume_recovery_rearm_t *,
   const std::function<void()> &disarm_startup_restore,
-  const std::function<bool()> &display_startup_cancelled, Time display_startup_deadline, bool, bool) {
+  const std::function<bool()> &display_startup_cancelled, Time display_startup_deadline, bool, bool,
+  bool, bool, rtsp_physical_fallback_t *) {
   entry_deadline = display_startup_deadline;
   auto disable_virtual_display_request = [] { ++disabled_requests; };
 """ + input_guard + r"""
@@ -904,6 +909,7 @@ void production_ordinary_launch_entry(int appid, const std::string &appuuid_str)
   entry_deadline = fake_now + display_helper_integration::kStreamStartApplyVerificationTimeout;
 #ifdef _WIN32
 """ + entry.replace('std::chrono::steady_clock::now()', 'clock_now()') + r"""
+  rtsp_physical_fallback_t physical_fallback;
   std::optional<std::string> pending_output_override;
   std::optional<video::encoder_probe_adapter_hint_lease_t> pending_adapter_hint;
 """ + prepare + preapply + r"""

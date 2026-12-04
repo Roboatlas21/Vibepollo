@@ -168,6 +168,9 @@ namespace video {
 
 #ifdef _WIN32
     bool should_prefer_virtual_display() {
+      if (config::runtime_physical_capture_output()) {
+        return false;
+      }
       if (platf::is_lock_screen_active() && VDISPLAY::has_active_physical_display()) {
         return false;
       }
@@ -482,6 +485,16 @@ namespace video {
     probe_target_t resolve_probe_target(const bool materialize_capture_output = true,
                                         safe::signal_t *shutdown = nullptr) {
 #ifdef _WIN32
+      if (const auto pin = config::runtime_physical_capture_output()) {
+        const auto name = display_device::active_display_name_for_device_id(*pin);
+        if (name) {
+          if (const auto adapter = platf::resolve_output_adapter(*name)) {
+            return {*name, adapter_id_from_luid(*adapter.luid), {luid_cache_identity(*adapter.luid), "physical-capture-pin", true}};
+          }
+        }
+        return {{}, std::nullopt, {"", "physical-capture-pin-unavailable", false}};
+      }
+
       std::optional<LUID> pending_virtual_display_adapter_hint;
       bool pending_virtual_display_adapter_hint_ready_for_verification = false;
       {
@@ -2886,7 +2899,10 @@ namespace video {
   }
 #endif
 
-  static std::optional<int> probe_encoders_impl(safe::signal_t *shutdown);
+  static std::optional<int> probe_encoders_impl(
+    safe::signal_t *shutdown,
+    std::optional<platf::adapter_id_t> physical_adapter = std::nullopt
+  );
 
   advertised_encoder_capabilities_t advertised_encoder_capabilities(
     const bool probe_before_negative,
@@ -3008,6 +3024,23 @@ namespace video {
   ) {
     const auto runtime_output_override = config::runtime_output_name_override();
     const bool log_failure = policy::should_log_display_retry(consecutive_failures);
+#ifdef _WIN32
+    if (!require_exact_output && !required_output) {
+      if (const auto pin = config::runtime_physical_capture_output()) {
+        display_names.clear();
+        current_display_index = -1;
+        if (consecutive_failures >= 7) {
+          BOOST_LOG(error) << "Capture could not reopen the pinned physical display.";
+          return false;
+        }
+        if (const auto output = display_device::active_display_name_for_device_id(*pin)) {
+          display_names.push_back(*output);
+          current_display_index = 0;
+        }
+        return true;
+      }
+    }
+#endif
 #ifdef __linux__
     // Normal game/WebRTC clients share a producer but still own a specific
     // private connector. Its reservation survives a transient empty DRM list.
@@ -7414,8 +7447,13 @@ namespace video {
   }
 
 #ifdef _WIN32
-  capture_probe_result_e probe_capture(const config_t &config) {
-    std::lock_guard<std::mutex> lock(encoder_probe_mutex);
+  capture_probe_result_e probe_capture(const config_t &config, std::optional<platf::adapter_id_t> physical_adapter) {
+    std::unique_lock lock(encoder_probe_mutex, std::defer_lock);
+    if (physical_adapter) {
+      if (!lock.try_lock()) return capture_probe_result_e::capture_failed;
+    } else {
+      lock.lock();
+    }
     if (!chosen_encoder) {
       return capture_probe_result_e::encoder_unavailable;
     }
@@ -7445,6 +7483,9 @@ namespace video {
     // as a live capture instance or retain its backend across RTSP admission.
     auto display = platf::display(type, outputs[selected], config);
     if (display) {
+      if (physical_adapter && display->capture_adapter_id() != physical_adapter) {
+        return capture_probe_result_e::capture_failed;
+      }
       return capture_probe_result_e::ready;
     }
     return platf::dxgi::capture_initialization_display_unavailable ?
@@ -7817,7 +7858,10 @@ namespace video {
     return 1;
   }
 
-  static std::optional<int> probe_encoders_impl(safe::signal_t *shutdown) {
+  static std::optional<int> probe_encoders_impl(
+    safe::signal_t *shutdown,
+    [[maybe_unused]] std::optional<platf::adapter_id_t> physical_adapter
+  ) {
     const auto cancelled = [shutdown]() { return shutdown && shutdown->peek(); };
     std::unique_lock lock(encoder_probe_mutex, std::defer_lock);
     if (shutdown) {
@@ -7829,7 +7873,11 @@ namespace video {
     } else {
       lock.lock();
     }
-    const auto probe_target = resolve_probe_target(true, shutdown);
+    const auto probe_target =
+#ifdef _WIN32
+      physical_adapter ? probe_target_t {{}, physical_adapter, {adapter_cache_identity(*physical_adapter), "physical-fallback", true}} :
+#endif
+      resolve_probe_target(true, shutdown);
     if (cancelled()) {
       return std::nullopt;
     }
@@ -8289,6 +8337,13 @@ namespace video {
   int probe_encoders() {
     return probe_encoders_impl(nullptr).value_or(-1);
   }
+
+#ifdef _WIN32
+  bool probe_physical_capture_encoder(const platf::adapter_id_t &adapter) {
+    const auto shutdown = mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr;
+    return probe_encoders_impl(shutdown.get(), adapter).value_or(-1) == 0;
+  }
+#endif
 
   // Linux only declaration
   typedef int (*vaapi_init_avcodec_hardware_input_buffer_fn)(platf::avcodec_encode_device_t *encode_device, AVBufferRef **hw_device_buf);

@@ -527,7 +527,11 @@ namespace video {
 
   // Opens the real capture backend without encoding. Only a display-specific
   // initialization failure authorizes session-owned display recovery.
-  capture_probe_result_e probe_capture(const config_t &config);
+  capture_probe_result_e probe_capture(
+    const config_t &config,
+    std::optional<platf::adapter_id_t> physical_adapter = std::nullopt
+  );
+  bool probe_physical_capture_encoder(const platf::adapter_id_t &adapter);
 #endif
 
   bool validate_encoder(

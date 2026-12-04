@@ -71,6 +71,7 @@ namespace display_helper::borrow {
 namespace display_helper_integration {
   enum class ApplyRetryPolicy { Full, StreamStart };
   enum class ApplyVerificationStatus { Verified, Unknown, Failed };
+  enum class DisplayApplyAction { Apply };
   struct ApplyVerificationTicket {
     bool uses_v2_helper = false;
     std::chrono::steady_clock::time_point startup_deadline {};
@@ -82,7 +83,8 @@ namespace display_helper_integration {
     bool display_config_preapply_attempted = false;
   };
   struct Overrides { std::optional<std::string> device_id_override; };
-  struct DisplayApplyRequest { Session *session = nullptr; Overrides session_overrides; };
+  struct DisplayApplyRequest { Session *session = nullptr; Overrides session_overrides; DisplayApplyAction action = DisplayApplyAction::Apply; };
+  std::atomic<bool> g_restore_expected {true};
   constexpr auto kStreamStartApplyVerificationTimeout = 100ms;
   constexpr auto kApplyVerificationTimeout = 100ms;
   namespace fake {
@@ -98,8 +100,11 @@ namespace display_helper_integration {
       verification = ApplyVerificationStatus::Verified;
       blank_delay = 0ms;
       events.clear();
+      g_restore_expected.store(true);
     }
   }
+  void clear_active_session() { fake::events.emplace_back("retire-session"); }
+  void note_successful_apply() { fake::events.emplace_back("applied"); }
   namespace statefile { void remember_virtual_display_device(const std::string &) {} }
   bool cancellation_requested(const std::function<bool()> &cancelled) {
     return cancelled && cancelled();
@@ -164,7 +169,8 @@ program += skip_revert + "\nreturn skip_display_revert;\n}\n"
 program += r'''
 int main() {
   using namespace display_helper_integration;
-  const DisplayApplyRequest request;
+  Session starting_session;
+  const DisplayApplyRequest request {&starting_session};
   auto start_stream = [&](std::chrono::steady_clock::time_point deadline = {}) {
     if (!apply(request, nullptr, [] { return fake::cancelled; }, ApplyRetryPolicy::StreamStart, deadline, false)) return false;
     fake::events.emplace_back("probe");
@@ -208,6 +214,14 @@ int main() {
   fake::reset(); ApplyVerificationTicket ticket;
   assert(apply(request, &ticket, {}, ApplyRetryPolicy::StreamStart, {}, false));
   assert(ticket.uses_v2_helper);
+  const DisplayApplyRequest physical_request;
+  fake::reset(); fake::verification = ApplyVerificationStatus::Failed;
+  assert(!apply(physical_request, nullptr, {}, ApplyRetryPolicy::StreamStart));
+  assert(g_restore_expected && fake::events.back() == "verify");
+  fake::reset();
+  assert(apply(physical_request, nullptr, {}, ApplyRetryPolicy::StreamStart));
+  assert(!g_restore_expected);
+  assert((fake::events == std::vector<std::string>{"apply", "hdr-restored", "verify", "retire-session", "applied"}));
   // Reboot/login-screen failures, verification failures/timeouts, and missing
   // requests all reach capture through every real startup decision block.
   for (int scenario = 0; scenario < 6; ++scenario) {

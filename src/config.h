@@ -620,6 +620,9 @@ namespace config {
   bool clear_runtime_output_name_override_if_lease(runtime_output_override_lease_t lease);
 
 #ifdef _WIN32
+  void set_runtime_physical_capture_output(std::string device_id);
+  std::optional<std::string> runtime_physical_capture_output();
+
   // The lock-screen virtual-output retry worker is owned work.  Main stops
   // and joins it before configuration, display-helper, and mail teardown.
   void request_deferred_virtual_output_reapply_shutdown();
