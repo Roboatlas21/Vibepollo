@@ -35,6 +35,10 @@ read_timeout = source[read_timeout_start:read_timeout_end]
 receive_start = source.index('  PipeResult WinPipe::receive(')
 receive_body = source.index('{', receive_start) + 1
 receive_reset = source[receive_body:source.index('    if (!_connected', receive_body)]
+connect_start = source.index('  void WinPipe::handle_pending_connection(')
+connect_timeout = source.index('      CancelIoEx(_pipe.get(), ctx.get());', connect_start)
+connect_end = source.index('    } else {', connect_timeout)
+connection_timeout = source[connect_timeout:connect_end]
 factory_decl = '\n'.join(re.findall(r'^    std::unique_ptr<INamedPipe> create_server\([^\n]+', header[header.index('  class AnonymousPipeFactory:'):], re.M)).replace(' override;', ';')
 create = 'factory.create_server("control", [&] { return stop.load(); })' if 'stop_requested' in factory else 'factory.create_server("control")'
 code = r'''
@@ -164,6 +168,19 @@ PipeResult drain_timed_out_read(bool completed, size_t &bytesRead){
  };
 // READ_TIMEOUT
 }
+bool finish_timed_out_connection(bool completed) {
+ bool _connected = false;
+ auto _pipe=std::make_unique<int>(0), storage=std::make_unique<int>(0);
+ struct Context { int *value; int *get(){return value;} } ctx{storage.get()};
+ auto CancelIoEx=[](int*,int*){};
+ constexpr int wait_for_completion=1;
+ auto GetOverlappedResult=[&](int*,int*,DWORD*,int wait) {
+  check(wait == wait_for_completion,"connection cancellation drains native completion");
+  return completed;
+ };
+// CONNECTION_TIMEOUT
+ return _connected;
+}
 std::unique_ptr<INamedPipe> make_pipe(std::shared_ptr<State> state,std::atomic_bool& stop){
  AnonymousPipeFactory factory;factory._pipe_factory.state=std::move(state);
  return CREATE;
@@ -214,6 +231,8 @@ int main(){
  framed->wait_for_client_connection(5000);size_t bytes=0;std::array<uint8_t,8> buffer{};
  check(framed->receive(buffer,bytes,250)==PipeResult::Success&&bytes==4,"framed fallback preserves prefetched bytes");
  check(fallback->data_connections==0&&fallback->disconnects==0,"framed fallback keeps control connection");
+ check(finish_timed_out_connection(true),"completed connection survives the polling timeout race");
+ check(!finish_timed_out_connection(false),"cancelled connection remains disconnected");
  size_t transferred=0;
  check(drain_timed_out_read(true,transferred)==PipeResult::Success&&transferred==1,"a completed ACK survives the timeout race");
  check(drain_timed_out_read(false,transferred)==PipeResult::Timeout&&transferred==0,"a cancelled read remains a timeout");
@@ -221,7 +240,7 @@ int main(){
  return failures?1:0;
 }
 '''
-for name,value in [('INTERFACE',interface),('MESSAGE',message),('HELPERS',helpers),('FACTORY',factory),('FACTORY_DECL',factory_decl),('CLASSES',classes),('READ_TIMEOUT',read_timeout.replace('TRUE', 'wait_for_completion')),('RECEIVE_RESET',receive_reset)]:
+for name,value in [('INTERFACE',interface),('MESSAGE',message),('HELPERS',helpers),('FACTORY',factory),('FACTORY_DECL',factory_decl),('CLASSES',classes),('READ_TIMEOUT',read_timeout.replace('TRUE', 'wait_for_completion')),('RECEIVE_RESET',receive_reset),('CONNECTION_TIMEOUT',connection_timeout.replace('TRUE','wait_for_completion'))]:
     code = code.replace('// '+name+'\n',value+'\n')
 code=code.replace('CREATE',create)
 with tempfile.TemporaryDirectory(prefix='wgc-anonymous-replay-') as temp:

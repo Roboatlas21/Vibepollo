@@ -325,8 +325,13 @@ namespace video {
             const auto named = std::find_if(display_names.begin(), display_names.end(), [&](const auto &name) {
               return boost::iequals(name, *target);
             });
-            if (named == display_names.end()) return false;
-            output = *named;
+            if (named != display_names.end()) {
+              output = *named;
+            } else {
+              const auto device_id = VDISPLAY::resolveActiveVirtualDisplayDeviceId(*target, {}, false);
+              if (device_id) output = display_device::active_display_name_for_device_id(*device_id);
+              if (!output) return false;
+            }
           }
           const auto match = std::find_if(display_names.begin(), display_names.end(), [&](const auto &name) {
             return boost::iequals(name, *output);

@@ -67,6 +67,10 @@ namespace config {
 }
 namespace platf::dxgi { bool secure = false; bool is_secure_desktop_active() { return secure; } }
 namespace VDISPLAY {
+  std::optional<std::string> resolveActiveVirtualDisplayDeviceId(const std::string &name, const std::string &, bool allow_any) {
+    if (allow_any) throw "exact output resolution required";
+    return name == "virtual" ? std::optional<std::string>{"vdd-id"} : std::nullopt;
+  }
   std::optional<bool> is_any_managed_virtual_display_output(const std::string &id) { return id == "vdd-id" || id == "virtual"; }
 }
 namespace display_device {
@@ -151,6 +155,8 @@ int main() {
   check(ensure_virtual_display_ready(names, index, false) && index == 0, "locked exact-output session is unchanged");
   config::target = "virtual"; index = 0;
   check(ensure_virtual_display_ready(names, index) && index == 1, "named managed output uses its verified capture-list entry");
+  names = {"physical"}; index = 0;
+  check(ensure_virtual_display_ready(names, index) && names.at(index) == "virtual", "named VDD resolves independently of duplication enumeration");
   config::target = "vdd-id";
   display_device::attached.reset();
   check(!ensure_virtual_display_ready(names, index), "withdrawn VDD cannot authorize the other monitor");

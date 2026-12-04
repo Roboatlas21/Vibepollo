@@ -1471,7 +1471,9 @@ namespace platf::dxgi {
       CancelIoEx(_pipe.get(), ctx.get());
       // Wait for cancellation to complete to ensure OVERLAPPED structure safety
       DWORD transferred = 0;
-      GetOverlappedResult(_pipe.get(), ctx.get(), &transferred, TRUE);
+      if (GetOverlappedResult(_pipe.get(), ctx.get(), &transferred, TRUE)) {
+        _connected = true;
+      }
     } else {
       BOOST_LOG(error) << "ConnectNamedPipe wait failed, waitResult=" << waitResult << ", error=" << GetLastError();
     }
