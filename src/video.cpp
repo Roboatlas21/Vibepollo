@@ -7597,7 +7597,8 @@ namespace video {
     const config_t &config,
     std::optional<platf::adapter_id_t> physical_adapter,
     std::optional<std::stop_token> readiness_probe,
-    std::optional<std::string> output_device_id
+    std::optional<std::string> output_device_id,
+    std::string *verified_output
   ) {
     const auto stop = readiness_probe.value_or(std::stop_token {});
     std::unique_lock lock(encoder_probe_mutex, std::defer_lock);
@@ -7687,6 +7688,7 @@ namespace video {
         return capture_probe_result_e::display_unavailable;
       }
       if (stop.stop_requested()) return capture_probe_result_e::no_frame;
+      if (verified_output) *verified_output = outputs[selected];
       return capture_probe_result_e::ready;
     }
   }

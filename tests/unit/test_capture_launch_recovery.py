@@ -128,7 +128,7 @@ void refresh_displays(int, std::vector<std::string> &outputs, int &selected,
   outputs = {pin_adapter ? "physical-pin" : ""}; selected = 0;
   if (pin_adapter) *target = physical_capture_target_t{"physical-id", *pin_adapter};
 }
-capture_probe_result_e probe_capture(const config_t &, std::optional<platf::adapter_id_t> = std::nullopt, std::optional<std::stop_token> = std::nullopt, std::optional<std::string> = std::nullopt);
+capture_probe_result_e probe_capture(const config_t &, std::optional<platf::adapter_id_t> = std::nullopt, std::optional<std::stop_token> = std::nullopt, std::optional<std::string> = std::nullopt, std::string * = nullptr);
 ''' + function((root / 'src/video.cpp').read_text(), '  capture_probe_result_e probe_capture(') + r'''
 }
 int main() {
@@ -171,8 +171,9 @@ int main() {
   assert(video::probe_capture(exact, std::nullopt, std::stop_token{}) == ready);
   assert(platf::attempts == before_reopen + 2);
   platf::display_t::reinit_once = platf::display_t::renumber_on_reinit = true;
-  assert(video::probe_capture(exact, platf::adapter_id_t{1, 2}, std::stop_token{}, "physical-id") == ready);
-  assert(platf::attempted_output == "renumbered");
+  std::string verified_output;
+  assert(video::probe_capture(exact, platf::adapter_id_t{1, 2}, std::stop_token{}, "physical-id", &verified_output) == ready);
+  assert(platf::attempted_output == "renumbered" && verified_output == "renumbered");
   const auto prior_name = exact.capture_output;
   exact.capture_output.reset();
   assert(video::probe_capture(exact, std::nullopt, std::stop_token{}, "physical-id") == ready);
@@ -646,6 +647,7 @@ bool active = false, protected_peer = false;
 bool has_stream_session_activity() { return active; }
 bool selected_display_active = true, recovery_display_active = true, lose_display_during_open = false;
 bool lose_display_during_encoder = false;
+bool rename_virtual_during_probe = false, selected_display_renamed = false;
 bool physical_active = false, topology_applied = true, restoring = false;
 bool desktop_encoder_ok = true;
 int sampled_encoder_calls = 0;
@@ -710,7 +712,7 @@ std::optional<std::string> active_display_name_for_device_id(const std::string &
    if (finish_probe_at_deadline) capture_clock::advance_after_read = std::chrono::milliseconds(1);
    selected_output_probed = false;
   }
-  return "selected-display";
+  return selected_display_renamed ? "renamed-display" : "selected-display";
  }
  if (device_id == "virtual" && recovery_display_active) return "virtual";
  if (device_id == "physical-2" && physical_active) return "physical-name-2";
@@ -757,7 +759,8 @@ std::vector<capture_probe_result_e> results;
 std::optional<std::string> first_probed_output;
 capture_probe_result_e probe_capture(const config_t &config, std::optional<platf::adapter_id_t> adapter = std::nullopt,
                                     std::optional<std::stop_token> stop = std::nullopt,
-                                    std::optional<std::string> device_id = std::nullopt) {
+                                    std::optional<std::string> device_id = std::nullopt,
+                                    std::string *verified_output = nullptr) {
  if (adapter) {
   const auto expected = config.capture_output == "physical-name-2" ? "physical-2" : "physical-1";
   assert(device_id == expected);
@@ -771,6 +774,7 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<platf
    capture_clock::time = readiness_deadline;
    return capture_probe_result_e::no_frame;
   }
+  if (desktop_can_capture && verified_output) *verified_output = *config.capture_output;
   return desktop_can_capture ? capture_probe_result_e::ready : capture_probe_result_e::capture_failed;
  }
  calls.push_back("capture"); assert(!results.empty());
@@ -792,7 +796,12 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<platf
  if (config.capture_output == "selected-display" && (selected_output_lookup_delay.count() > 0 || finish_probe_at_deadline)) {
   selected_output_probed = true;
  }
- auto result = results.front(); results.erase(results.begin()); return result;
+ auto result = results.front(); results.erase(results.begin());
+ if (result == capture_probe_result_e::ready && verified_output) {
+  if (rename_virtual_during_probe && config.capture_output == "selected-display") selected_display_renamed = true;
+  *verified_output = selected_display_renamed ? "renamed-display" : *config.capture_output;
+ }
+ return result;
 }
 bool clear_pending_virtual_display_adapter_hint(unsigned) { calls.push_back("clear_hint"); return true; }
 bool mark_pending_virtual_display_adapter_hint_ready_for_verification(unsigned hint) { assert(hint == 7); return true; }
@@ -1025,6 +1034,10 @@ int main() {
  assert(run({ready, ready}, true, false, false, true, "selected-virtual", true));
  assert(std::count(calls.begin(), calls.end(), "create") == 1);
  selected_output_lookup_delay = std::chrono::milliseconds(0);
+ rename_virtual_during_probe = true;
+ assert(run_virtual({ready}));
+ assert((calls == std::vector<std::string>{"capture"}));
+ rename_virtual_during_probe = selected_display_renamed = false;
  assert(run_virtual({capture_failed})); // An active virtual display may be on the secure desktop.
  assert(video::first_probed_output == "selected-display" && calls.size() == 1);
  lose_display_during_open = true;

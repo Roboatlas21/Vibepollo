@@ -533,11 +533,13 @@ namespace video {
 
   // Opens the real capture backend without encoding. Only a display-specific
   // initialization failure authorizes session-owned display recovery.
+  // On ready, verified_output receives the name verified by this probe.
   capture_probe_result_e probe_capture(
     const config_t &config,
     std::optional<platf::adapter_id_t> physical_adapter = std::nullopt,
     std::optional<std::stop_token> readiness_probe = std::nullopt,
-    std::optional<std::string> output_device_id = std::nullopt
+    std::optional<std::string> output_device_id = std::nullopt,
+    std::string *verified_output = nullptr
   );
   int probe_startup_encoder(std::stop_token stop, std::optional<platf::adapter_id_t> physical_adapter = std::nullopt);
 #endif
