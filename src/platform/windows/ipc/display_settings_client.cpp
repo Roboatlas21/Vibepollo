@@ -1524,8 +1524,10 @@ namespace platf::display_helper_client {
     std::uint64_t *connection_generation_out,
     std::function<bool()> cancellation_predicate,
     int operation_timeout_ms,
-    bool shutdown_class_caller) {
+    bool shutdown_class_caller,
+    bool *write_attempted_out) {
     BOOST_LOG(debug) << "Display helper IPC: APPLY request queued (json_len=" << json.size() << ")";
+    if (write_attempted_out) *write_attempted_out = false;
     const bool operation_is_bounded = operation_timeout_ms > 0;
     const auto operation_deadline =
       operation_is_bounded ?
@@ -1655,7 +1657,8 @@ namespace platf::display_helper_client {
           send_cap,
           &sent_connection_generation,
           true,
-          response_cancelled)) {
+          response_cancelled,
+          write_attempted_out)) {
       return false;
     }
     remember_issued_apply_request_id(request_id);

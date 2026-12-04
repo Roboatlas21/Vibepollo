@@ -859,7 +859,7 @@ namespace rtsp_stream {
 }
 struct rtsp_physical_fallback_t {
   Time deadline;
-  bool virtual_apply_attempted = false;
+  bool display_apply_pending = false;
   Time virtual_deadline() const { return deadline; }
   void remember_desktop(const rtsp_stream::launch_session_t &) {}
 };
@@ -878,14 +878,15 @@ std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session_from_snapshot
 namespace display_helper_integration {
   constexpr auto kStreamStartApplyVerificationTimeout = 2s;
   enum class ApplyRetryPolicy { StreamStart };
+  struct ApplyVerificationTicket { bool mutation_possible = false; };
   namespace helpers {
     std::optional<int> build_request_from_session(int, const rtsp_stream::launch_session_t &, bool) {
       ++preapply_requests;
       return 1;
     }
   }
-  bool apply(int, std::nullptr_t, const std::function<bool()> &, ApplyRetryPolicy, Time deadline) {
-    ++apply_calls; apply_deadline = deadline; return true;
+  bool apply(int, ApplyVerificationTicket *ticket, const std::function<bool()> &, ApplyRetryPolicy, Time deadline) {
+    ++apply_calls; apply_deadline = deadline; ticket->mutation_possible = true; return true;
   }
 }
 void prepare_virtual_display_for_session(

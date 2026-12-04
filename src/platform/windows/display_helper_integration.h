@@ -30,6 +30,8 @@ namespace display_helper_integration {
     std::uint64_t client_wait_generation {0};
     std::uint64_t connection_generation {0};
     bool uses_v2_helper {false};
+    // Even on failure, a write or a deferred apply may still change the display.
+    bool mutation_possible {false};
     std::chrono::steady_clock::time_point startup_deadline {};
   };
 

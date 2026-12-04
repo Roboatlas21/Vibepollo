@@ -378,6 +378,7 @@ int probe_startup_encoder(std::stop_token stop, std::optional<platf::adapter_id_
 namespace display_helper_integration {
 constexpr auto kStreamStartApplyVerificationTimeout = std::chrono::seconds(8);
 enum class ApplyRetryPolicy { StreamStart };
+struct ApplyVerificationTicket { bool mutation_possible = false; };
 enum class DisplayApplyAction { Apply };
 using topology_t = std::vector<std::vector<std::string>>;
 std::optional<topology_t> desktop = topology_t{{"physical-1", "selected-virtual"}, {"other-vdd"}, {"physical-2"}};
@@ -408,8 +409,8 @@ std::optional<int> build_request_from_session(const config::video_t &, const rts
  calls.push_back("request"); return 1;
 }
 }
-bool apply(int, void *, const std::function<bool()> &, ApplyRetryPolicy, std::chrono::steady_clock::time_point) {
- calls.push_back("apply"); return apply_ok;
+bool apply(int, ApplyVerificationTicket *ticket, const std::function<bool()> &, ApplyRetryPolicy, std::chrono::steady_clock::time_point) {
+ calls.push_back("apply"); ticket->mutation_possible = true; return apply_ok;
 }
 }
 auto make_stream_start_restore_disarm(std::function<bool()> c, std::chrono::steady_clock::time_point) {
@@ -615,6 +616,8 @@ int main() {
  topology_applied = false;
  assert(run({ready}, true, false, false, true, std::nullopt, true, false, true));
  assert(last_physical_fallback && std::count(calls.begin(), calls.end(), "physical_apply") == 0);
+ assert(run_with_desktop({ready}, true) && last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
  topology_applied = true;
  display_helper_integration::desktop = display_helper_integration::topology_t{{"physical-1", "selected-virtual"}};
  display_helper_integration::desktop->front().push_back("unknown");

@@ -1644,7 +1644,7 @@ namespace nvhttp {
       std::function<void()> start_recovery_monitor;
       bool sampled = false;
       bool physical_capture_ready = false;
-      bool virtual_apply_attempted = false;
+      bool display_apply_pending = false;
       bool used = false;
 
       capture_clock::time_point physical_host_deadline() const {
@@ -2445,9 +2445,9 @@ namespace nvhttp {
       auto physical_budget = std::chrono::duration_cast<capture_clock::duration>(std::chrono::seconds(2));
       const auto try_physical_fallback = [&] {
         if (!may_fall_back || !physical_probe_allowed) return false;
-        const bool no_virtual_apply = session->virtual_display_failed && !session->virtual_display &&
-                                      !physical_fallback->virtual_apply_attempted;
-        if (!can_fall_back && !no_virtual_apply) return false;
+        const bool can_probe_without_snapshot = session->virtual_display_failed && !session->virtual_display &&
+                                                !physical_fallback->display_apply_pending;
+        if (!can_fall_back && !can_probe_without_snapshot) return false;
         const auto started = capture_clock::now();
         const auto retry_reserve = !physical_attempted && started < physical_fallback->virtual_deadline() ?
           std::min(physical_budget / 2, std::chrono::duration_cast<capture_clock::duration>(std::chrono::milliseconds(500))) :
@@ -2459,7 +2459,7 @@ namespace nvhttp {
         if (cancelled() || display_helper_integration::restore_in_progress(cancelled, deadline)) return false;
         auto candidates = physical_fallback->candidates;
         bool probe_live_desktop = false;
-        if (no_virtual_apply && can_fall_back) {
+        if (!physical_fallback->display_apply_pending && can_fall_back) {
           const auto current = display_helper_integration::capture_current_topology();
           probe_live_desktop = current && *current == physical_fallback->topology;
         } else if (!can_fall_back) {
@@ -2653,14 +2653,15 @@ namespace nvhttp {
       if (!request) {
         return try_physical_fallback();
       }
-      if (physical_fallback) physical_fallback->virtual_apply_attempted = true;
+      display_helper_integration::ApplyVerificationTicket ticket;
       session->display_config_preapplied = display_helper_integration::apply(
         *request,
-        nullptr,
+        &ticket,
         cancelled,
         display_helper_integration::ApplyRetryPolicy::StreamStart,
         deadline
       );
+      if (physical_fallback) physical_fallback->display_apply_pending |= ticket.mutation_possible;
       if (!session->display_config_preapplied) {
         BOOST_LOG(warning) << "Exclusive display setup was not confirmed; checking capture on the recovery display before failing.";
       }
@@ -6385,13 +6386,14 @@ namespace nvhttp {
         if (request) {
           // Wait for display setup when possible, but keep locked-desktop access
           // available when setup fails, times out, or is deferred until unlock.
-          physical_fallback.virtual_apply_attempted = launch_session->virtual_display;
+          display_helper_integration::ApplyVerificationTicket ticket;
           const bool applied = display_helper_integration::apply(
             *request,
-            nullptr,
+            &ticket,
             display_startup_cancelled,
             display_helper_integration::ApplyRetryPolicy::StreamStart,
             physical_fallback.virtual_deadline());
+          physical_fallback.display_apply_pending = ticket.mutation_possible;
           launch_session->display_config_preapplied = applied;
           if (!applied) {
             BOOST_LOG(warning) << "Display helper: display setup did not complete; continuing stream startup with the existing display.";
@@ -7267,13 +7269,14 @@ namespace nvhttp {
 
         if (request) {
           // Display setup is best effort; a locked desktop must remain reachable.
-          physical_fallback.virtual_apply_attempted = launch_session->virtual_display;
+          display_helper_integration::ApplyVerificationTicket ticket;
           const bool applied = display_helper_integration::apply(
             *request,
-            nullptr,
+            &ticket,
             display_startup_cancelled,
             display_helper_integration::ApplyRetryPolicy::StreamStart,
             physical_fallback.virtual_deadline());
+          physical_fallback.display_apply_pending = ticket.mutation_possible;
           if (!applied) {
             BOOST_LOG(warning) << "Display helper: display setup did not complete; continuing stream resume with the existing display.";
           }

@@ -60,7 +60,8 @@ namespace platf::display_helper_client {
     // Shutdown-class callers (owned recovery/teardown workers) collapse the
     // connect and send caps to kShutdownIpcTimeoutMs. Ordinary applies always
     // carry a cancellation predicate now, so it cannot imply this by itself.
-    bool shutdown_class_caller = false);
+    bool shutdown_class_caller = false,
+    bool *write_attempted_out = nullptr);
 
   // Wait for helper verification result after APPLY (v2 engine only).
   // Returns nullopt on timeout/unavailable.

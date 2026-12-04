@@ -241,21 +241,22 @@ namespace {
     return true;
   }
 
-  void maybe_queue_deferred_resolution_apply(
+  bool maybe_queue_deferred_resolution_apply(
     const display_helper_integration::DisplayApplyRequest &request,
     bool allow_resolution_deferral
   ) {
     if (!allow_resolution_deferral) {
-      return;
+      return false;
     }
     if (!should_defer_resolution_apply(request)) {
-      return;
+      return false;
     }
     bool expected = true;
     if (!cold_start_resolution_deferral_armed().compare_exchange_strong(expected, false)) {
-      return;
+      return false;
     }
     queue_deferred_resolution_apply(request);
+    return true;
   }
 
   bool user_session_ready() {
@@ -2507,7 +2508,8 @@ namespace display_helper_integration {
           &connection_generation,
           startup_cancellation_predicate,
           static_cast<int>(remaining_apply_budget.count()),
-          shutdown_class_caller);
+          shutdown_class_caller,
+          verification_ticket ? &verification_ticket->mutation_possible : nullptr);
         BOOST_LOG(info) << "Display helper: APPLY dispatch result=" << (ok ? "true" : "false");
         if (ok && startup_cancellation_predicate()) {
           BOOST_LOG(debug) << "Display helper: APPLY completion was cancelled before its session state was published.";
@@ -2549,13 +2551,16 @@ namespace display_helper_integration {
         if (!ok && allow_resolution_deferral && request.session && platf::is_lock_screen_active()) {
           BOOST_LOG(info) << "Display helper: APPLY failed during lock screen; queuing deferred apply for retry after unlock.";
           queue_deferred_resolution_apply(request);
+          if (verification_ticket) verification_ticket->mutation_possible = true;
         }
         return ok;
       }
 
       if (system_no_user_session) {
         BOOST_LOG(warning) << "Display helper: helper unavailable in SYSTEM context without user session; skipping in-process APPLY fallback.";
-        maybe_queue_deferred_resolution_apply(request, allow_resolution_deferral);
+        if (maybe_queue_deferred_resolution_apply(request, allow_resolution_deferral) && verification_ticket) {
+          verification_ticket->mutation_possible = true;
+        }
         return false;
       }
 
@@ -2575,6 +2580,7 @@ namespace display_helper_integration {
         return false;
       }
 
+      if (verification_ticket) verification_ticket->mutation_possible = true;
       const auto apply_result = apply_in_process(request);
       if (apply_result != display_device::SettingsManagerInterface::ApplyResult::Ok) {
         if (apply_result == display_device::SettingsManagerInterface::ApplyResult::ApiTemporarilyUnavailable) {
@@ -2696,6 +2702,7 @@ namespace display_helper_integration {
     ApplyRetryPolicy retry_policy,
     std::chrono::steady_clock::time_point startup_deadline,
     const bool shutdown_class_caller) {
+    if (verification_ticket) verification_ticket->mutation_possible = false;
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(false);
     if (!borrowed_output_mutation) return false;
     const auto verification_timeout =
@@ -2743,6 +2750,9 @@ namespace display_helper_integration {
       startup_deadline,
       shutdown_class_caller
     );
+    if (verification_ticket && retry_policy == ApplyRetryPolicy::StreamStart) {
+      verification_ticket->mutation_possible = capture_ticket.mutation_possible;
+    }
     if (!applied) return false;
     if (retry_policy == ApplyRetryPolicy::StreamStart) {
       // Legacy APPLY success already includes verification. V2 also returns a

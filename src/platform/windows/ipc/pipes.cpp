@@ -1377,7 +1377,10 @@ namespace platf::dxgi {
     } else if (waitResult == WAIT_TIMEOUT) {
       CancelIoEx(_pipe.get(), ctx.get());
       DWORD transferred = 0;
-      GetOverlappedResult(_pipe.get(), ctx.get(), &transferred, TRUE);
+      if (GetOverlappedResult(_pipe.get(), ctx.get(), &transferred, TRUE) && transferred > 0) {
+        bytesRead = static_cast<size_t>(transferred);
+        return Success;
+      }
       return Timeout;
     } else {
       BOOST_LOG(error) << "WinPipe::receive() wait failed, result=" << waitResult << ", error=" << GetLastError();

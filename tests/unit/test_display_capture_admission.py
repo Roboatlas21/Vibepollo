@@ -74,6 +74,7 @@ namespace display_helper_integration {
   enum class DisplayApplyAction { Apply };
   struct ApplyVerificationTicket {
     bool uses_v2_helper = false;
+    bool mutation_possible = false;
     std::chrono::steady_clock::time_point startup_deadline {};
   };
   struct Session {
@@ -90,12 +91,14 @@ namespace display_helper_integration {
   namespace fake {
     bool applied = true, v2 = true, hdr = false, cancelled = false, has_request = true;
     bool cancel_on_verify = false;
+    bool write_attempted = true;
     ApplyVerificationStatus verification = ApplyVerificationStatus::Verified;
     std::chrono::milliseconds blank_delay {0};
     std::vector<std::string> events;
     void reset() {
       applied = v2 = true;
       has_request = true;
+      write_attempted = true;
       hdr = cancelled = cancel_on_verify = false;
       verification = ApplyVerificationStatus::Verified;
       blank_delay = 0ms;
@@ -124,7 +127,11 @@ namespace display_helper_integration {
     std::this_thread::sleep_for(fake::blank_delay);
     fake::hdr = true;
     fake::events.emplace_back("hdr-restored");
-    if (ticket) { ticket->uses_v2_helper = fake::v2; ticket->startup_deadline = deadline; }
+    if (ticket) {
+      ticket->uses_v2_helper = fake::v2;
+      ticket->mutation_possible = fake::write_attempted;
+      ticket->startup_deadline = deadline;
+    }
     return fake::applied;
   }
   ApplyVerificationStatus wait_for_apply_verification(const ApplyVerificationTicket &ticket,
@@ -163,7 +170,7 @@ for name, block in (("launch", launch_block), ("resume", resume_block), ("webrtc
         program += r'''
   struct {
     std::chrono::steady_clock::time_point deadline;
-    bool virtual_apply_attempted = false;
+    bool display_apply_pending = false;
     auto virtual_deadline() const { return deadline; }
   } physical_fallback {display_startup_deadline};
 '''
@@ -222,6 +229,10 @@ int main() {
   fake::reset(); ApplyVerificationTicket ticket;
   assert(apply(request, &ticket, {}, ApplyRetryPolicy::StreamStart, {}, false));
   assert(ticket.uses_v2_helper);
+  fake::reset(); fake::applied = false;
+  assert(!apply(request, &ticket, {}, ApplyRetryPolicy::StreamStart) && ticket.mutation_possible);
+  fake::write_attempted = false;
+  assert(!apply(request, &ticket, {}, ApplyRetryPolicy::StreamStart) && !ticket.mutation_possible);
   const DisplayApplyRequest physical_request;
   fake::reset(); fake::verification = ApplyVerificationStatus::Failed;
   assert(!apply(physical_request, nullptr, {}, ApplyRetryPolicy::StreamStart));
