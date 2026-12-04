@@ -264,6 +264,27 @@ namespace platf::dxgi {
     }
   }
 
+  static bool probe_wgc_capture(ipc_session_t *session, std::stop_token stop) {
+    if (!session || stop.stop_requested()) return false;
+    const std::stop_callback interrupt {stop, [session] { session->request_stop(); }};
+    session->initialize_if_needed();
+    const auto healthy = [&] {
+      return !stop.stop_requested() && session->is_initialized() &&
+             !session->should_reinit() && !session->should_swap_to_dxgi();
+    };
+    if (!healthy()) return false;
+    // Initialization can already have the most recent frame of a static desktop.
+    const auto frame = session->frame_record();
+    std::uint64_t frame_id = 0;
+    std::uint64_t frame_qpc = 0;
+    const bool published = frame && frame->read(frame_id, frame_qpc) && frame_id != 0;
+    return (published || session->wait_for_frame(std::chrono::milliseconds(250)) == capture_e::ok) && healthy();
+  }
+
+  bool display_wgc_ipc_vram_t::probe_capture_ready(std::stop_token stop) {
+    return probe_wgc_capture(_ipc_session.get(), stop);
+  }
+
   int display_wgc_ipc_vram_t::init(
     const ::video::config_t &config,
     const std::string &display_name,
@@ -652,6 +673,10 @@ namespace platf::dxgi {
     if (_ipc_session) {
       _ipc_session->request_stop();
     }
+  }
+
+  bool display_wgc_ipc_ram_t::probe_capture_ready(std::stop_token stop) {
+    return probe_wgc_capture(_ipc_session.get(), stop);
   }
 
   int display_wgc_ipc_ram_t::init(

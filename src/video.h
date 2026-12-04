@@ -522,6 +522,7 @@ namespace video {
     ready,
     display_unavailable,
     capture_failed,
+    no_frame,
     encoder_unavailable,
   };
 
@@ -529,9 +530,10 @@ namespace video {
   // initialization failure authorizes session-owned display recovery.
   capture_probe_result_e probe_capture(
     const config_t &config,
-    std::optional<platf::adapter_id_t> physical_adapter = std::nullopt
+    std::optional<platf::adapter_id_t> physical_adapter = std::nullopt,
+    std::optional<std::stop_token> readiness_probe = std::nullopt
   );
-  bool probe_physical_capture_encoder(const platf::adapter_id_t &adapter);
+  int probe_startup_encoder(std::stop_token stop, std::optional<platf::adapter_id_t> physical_adapter = std::nullopt);
 #endif
 
   bool validate_encoder(

@@ -159,6 +159,13 @@ for name, block in (("launch", launch_block), ("resume", resume_block), ("webrtc
   const auto display_startup_deadline = std::chrono::steady_clock::now() + 100ms;
   const std::function<bool()> display_startup_cancelled = [] { return display_helper_integration::fake::cancelled; };
 '''
+    if name != "webrtc":
+        program += r'''
+  const struct {
+    std::chrono::steady_clock::time_point deadline;
+    auto virtual_deadline() const { return deadline; }
+  } physical_fallback {display_startup_deadline};
+'''
     program += block
     program += '  display_helper_integration::fake::events.emplace_back("capture");\n'
     if name == "webrtc":

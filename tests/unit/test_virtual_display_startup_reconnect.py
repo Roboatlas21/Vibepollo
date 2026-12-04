@@ -857,7 +857,11 @@ namespace rtsp_stream {
     std::shared_ptr<void> audio_context_guard;
   };
 }
-struct rtsp_physical_fallback_t { void remember_desktop(const rtsp_stream::launch_session_t &) {} };
+struct rtsp_physical_fallback_t {
+  Time deadline;
+  Time virtual_deadline() const { return deadline; }
+  void remember_desktop(const rtsp_stream::launch_session_t &) {}
+};
 int disabled_requests = 0, creation_mutations = 0, preapply_requests = 0, apply_calls = 0;
 Time entry_deadline {}, apply_deadline {};
 bool entry_input_only = false;
@@ -909,7 +913,7 @@ void production_ordinary_launch_entry(int appid, const std::string &appuuid_str)
   entry_deadline = fake_now + display_helper_integration::kStreamStartApplyVerificationTimeout;
 #ifdef _WIN32
 """ + entry.replace('std::chrono::steady_clock::now()', 'clock_now()') + r"""
-  rtsp_physical_fallback_t physical_fallback;
+  rtsp_physical_fallback_t physical_fallback {display_startup_deadline};
   std::optional<std::string> pending_output_override;
   std::optional<video::encoder_probe_adapter_hint_lease_t> pending_adapter_hint;
 """ + prepare + preapply + r"""

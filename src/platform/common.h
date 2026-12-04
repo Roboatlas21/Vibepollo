@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <thread>
 
@@ -916,6 +917,11 @@ namespace platf {
     virtual std::optional<adapter_id_t> capture_adapter_id() const {
       return std::nullopt;
     }
+
+#ifdef _WIN32
+    // WGC opens lazily and must see a frame before a startup probe is ready.
+    virtual bool probe_capture_ready(std::stop_token stop) { return !stop.stop_requested(); }
+#endif
 
     virtual ~display_t() = default;
 

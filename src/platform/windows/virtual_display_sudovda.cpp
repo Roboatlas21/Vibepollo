@@ -116,7 +116,8 @@ namespace VDISPLAY_SUDOVDA {
     std::optional<bool> hdr_requested = std::nullopt,
     bool allow_pending_enumeration = false,
     bool replace_existing = true,
-    bool preserve_peer_displays = false
+    bool preserve_peer_displays = false,
+    std::stop_token stop_token = {}
   );
   bool removeVirtualDisplay(const GUID &guid);
   static bool remove_virtual_display_impl(
@@ -4440,9 +4441,18 @@ namespace VDISPLAY_SUDOVDA {
     bool allow_reinstall,
     std::stop_token stop_token
   ) {
-    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(
+      display_helper::borrow::helper_process().load(std::memory_order_acquire), [&] { return stop_token.stop_requested(); }
+    );
     if (!borrowed_output_mutation) return std::nullopt;
-    std::lock_guard<std::recursive_mutex> operation_lock(g_virtual_display_operation_mutex);
+    std::unique_lock operation_lock(g_virtual_display_operation_mutex, std::defer_lock);
+    if (stop_token.stop_possible()) {
+      while (!stop_token.stop_requested() && !operation_lock.try_lock()) {
+        if (wait_for_monitor_stop(stop_token, std::chrono::milliseconds(25))) return std::nullopt;
+      }
+    } else {
+      operation_lock.lock();
+    }
     if (stop_token.stop_requested()) {
       return std::nullopt;
     }
@@ -4639,11 +4649,14 @@ namespace VDISPLAY_SUDOVDA {
     std::optional<bool> hdr_requested,
     bool allow_pending_enumeration,
     bool replace_existing,
-    bool preserve_peer_displays
+    bool preserve_peer_displays,
+    std::stop_token stop_token
   ) {
-    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
-    if (!borrowed_output_mutation) return {};
-    if (!release_retained_ensure_display_for_stream(s_client_uid)) {
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(
+      display_helper::borrow::helper_process().load(std::memory_order_acquire), [&] { return stop_token.stop_requested(); }
+    );
+    if (!borrowed_output_mutation || stop_token.stop_requested()) return {};
+    if (!release_retained_ensure_display_for_stream(s_client_uid, stop_token)) {
       return std::nullopt;
     }
     return create_virtual_display_with_stop(
@@ -4661,8 +4674,8 @@ namespace VDISPLAY_SUDOVDA {
       allow_pending_enumeration,
       replace_existing,
       preserve_peer_displays,
-      true,
-      {}
+      !stop_token.stop_possible(),
+      stop_token
     );
   }
 

@@ -2901,7 +2901,8 @@ namespace video {
 
   static std::optional<int> probe_encoders_impl(
     safe::signal_t *shutdown,
-    std::optional<platf::adapter_id_t> physical_adapter = std::nullopt
+    std::optional<platf::adapter_id_t> physical_adapter = std::nullopt,
+    bool wait_for_probe = false
   );
 
   advertised_encoder_capabilities_t advertised_encoder_capabilities(
@@ -7265,6 +7266,7 @@ namespace video {
     const encoder_t::codec_flags_t &probe_flags,
     [[maybe_unused]] bool &amf_retry
   ) {
+    const auto cancelled = [shutdown] { return shutdown && shutdown->peek(); };
     const int max_attempts = config.videoFormat >= 1 ? 3 : 1;  // HEVC/AV1 can fail transiently during probing
     // The tight submission/wall-clock bounds exist for AMF drivers that stall in
     // INPUT_FULL; probing for every other encoder keeps the pre-existing limits
@@ -7303,7 +7305,7 @@ namespace video {
           bool legacy_gate_contended = false;
           auto legacy = make_legacy_amf_session_bounded(
             disp, config, disp->width, disp->height,
-            probe_deadline, []() { return false; },
+            probe_deadline, cancelled,
             legacy_cancelled, legacy_gate_contended, std::nullopt, nullptr, probe_flags);
           if (legacy_cancelled || legacy_gate_contended) {
             return util::false_v<util::optional_t<int>>;
@@ -7317,7 +7319,7 @@ namespace video {
             amf::lifecycle::initialization_failure_e failure = amf::lifecycle::initialization_failure_e::device_or_capture;
             session = make_encode_session(
               disp.get(), encoder, config, disp->width, disp->height,
-              std::move(encode_device), probe_deadline, []() { return false; }, nullptr, nullptr, &failure, probe_flags);
+              std::move(encode_device), probe_deadline, cancelled, nullptr, nullptr, &failure, probe_flags);
 #ifdef _WIN32
             if (&encoder == &amdvce_experimental && config.videoFormat == 0) {
               amf_retry = !session && (failure == amf::lifecycle::initialization_failure_e::encoder_create ||
@@ -7447,18 +7449,27 @@ namespace video {
   }
 
 #ifdef _WIN32
-  capture_probe_result_e probe_capture(const config_t &config, std::optional<platf::adapter_id_t> physical_adapter) {
+  capture_probe_result_e probe_capture(
+    const config_t &config,
+    std::optional<platf::adapter_id_t> physical_adapter,
+    std::optional<std::stop_token> readiness_probe
+  ) {
     std::unique_lock lock(encoder_probe_mutex, std::defer_lock);
-    if (physical_adapter) {
+    if (readiness_probe) {
+      while (!readiness_probe->stop_requested() && !lock.try_lock()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      if (readiness_probe->stop_requested()) return capture_probe_result_e::no_frame;
+    } else if (physical_adapter) {
       if (!lock.try_lock()) return capture_probe_result_e::capture_failed;
     } else {
       lock.lock();
     }
-    if (!chosen_encoder) {
+    if (!chosen_encoder && !readiness_probe) {
       return capture_probe_result_e::encoder_unavailable;
     }
     display_device::DisplayRecoveryBehaviorGuard skip_recovery(display_device::DisplayRecoveryBehavior::Skip);
-    const auto type = chosen_encoder->platform_formats->dev_type;
+    const auto type = chosen_encoder ? chosen_encoder->platform_formats->dev_type : platf::mem_type_e::dxgi;
     std::vector<std::string> outputs;
     int selected = -1;
     if (config.capture_source == capture_source_e::exact_output) {
@@ -7485,6 +7496,9 @@ namespace video {
     if (display) {
       if (physical_adapter && display->capture_adapter_id() != physical_adapter) {
         return capture_probe_result_e::capture_failed;
+      }
+      if (readiness_probe && !display->probe_capture_ready(*readiness_probe)) {
+        return capture_probe_result_e::no_frame;
       }
       return capture_probe_result_e::ready;
     }
@@ -7860,11 +7874,17 @@ namespace video {
 
   static std::optional<int> probe_encoders_impl(
     safe::signal_t *shutdown,
-    [[maybe_unused]] std::optional<platf::adapter_id_t> physical_adapter
+    [[maybe_unused]] std::optional<platf::adapter_id_t> physical_adapter,
+    bool wait_for_probe
   ) {
     const auto cancelled = [shutdown]() { return shutdown && shutdown->peek(); };
     std::unique_lock lock(encoder_probe_mutex, std::defer_lock);
-    if (shutdown) {
+    if (wait_for_probe) {
+      while (!cancelled() && !lock.try_lock()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      if (cancelled()) return std::nullopt;
+    } else if (shutdown) {
       // A discovery request can still answer from the cache while another
       // probe owns the encoder. Never queue behind a driver during shutdown.
       if (cancelled() || !lock.try_lock() || cancelled()) {
@@ -8339,9 +8359,10 @@ namespace video {
   }
 
 #ifdef _WIN32
-  bool probe_physical_capture_encoder(const platf::adapter_id_t &adapter) {
-    const auto shutdown = mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr;
-    return probe_encoders_impl(shutdown.get(), adapter).value_or(-1) == 0;
+  int probe_startup_encoder(std::stop_token stop, std::optional<platf::adapter_id_t> physical_adapter) {
+    safe::signal_t cancelled;
+    const std::stop_callback cancel {stop, [&] { cancelled.raise(true); }};
+    return probe_encoders_impl(&cancelled, physical_adapter, true).value_or(-1);
   }
 #endif
 
