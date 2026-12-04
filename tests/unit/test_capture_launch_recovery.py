@@ -172,12 +172,36 @@ int main() {
 '''
 
 video_source = (root / 'src/video.cpp').read_text()
+config_source = (root / 'src/config.cpp').read_text()
 pin_start = video_source.index('    if (!require_exact_output && !required_output) {', video_source.index('  bool refresh_displays('))
 pin_end = video_source.index('#endif', pin_start)
 shared_physical_capture = common + r'''
+#include <shared_mutex>
+#ifndef _WIN32
+#define _WIN32
+#endif
+namespace platf {
+bool is_lock_screen_active() { return false; }
+}
+namespace VDISPLAY {
+bool has_active_physical_display() { return true; }
+}
+namespace boost {
+bool iequals(const std::string &left, const std::string &right) { return left == right; }
+}
 namespace config {
-std::optional<std::string> pinned = "physical-id";
-auto runtime_physical_capture_output() { return pinned; }
+std::shared_mutex g_output_override_mutex;
+std::optional<std::string> g_runtime_output_name_override, g_exclusive_private_capture, g_deferred_virtual_output_name_override;
+std::uint64_t g_next_runtime_output_override_lease {}, g_runtime_output_override_lease {}, g_deferred_virtual_output_override_lease {};
+bool g_runtime_output_is_pinned_physical = false;
+bool is_virtual_output_override(const std::optional<std::string> &) { return false; }
+void schedule_deferred_virtual_output_reapply() {}
+''' + '\n'.join(function(config_source, signature) for signature in [
+    'std::uint64_t set_runtime_output_name_override_impl(',
+    'void set_runtime_output_name_override(',
+    'void set_runtime_physical_capture_output(',
+    'std::optional<std::string> runtime_physical_capture_output()',
+]) + r'''
 }
 namespace display_device {
 std::optional<std::string> active_name = "DISPLAY2";
@@ -197,21 +221,29 @@ std::optional<int> resolve_display_output(const std::string &name, const std::ve
 }
 }
 bool select(int dev_type, std::vector<std::string> &display_names, int &current_display_index,
-            bool require_exact_output = false, std::optional<std::string> required_output = std::nullopt) {
+            bool require_exact_output = false, std::optional<std::string> required_output = std::nullopt,
+            std::size_t consecutive_failures = 0) {
 ''' + video_source[pin_start:pin_end] + r'''
  return false; // The existing Remote Monitor or ordinary selection path owns the request.
 }
 int main() {
  std::vector<std::string> names;
  int selected = -1;
+ config::set_runtime_physical_capture_output("physical-id");
+ config::set_runtime_output_name_override("physical-id");
  assert(select(0, names, selected) && names == std::vector<std::string>{"DISPLAY2"} && selected == 0);
  display_device::active_name = "DISPLAY3"; // The same physical device acquired a new Windows name.
  assert(select(0, names, selected) && names == std::vector<std::string>{"DISPLAY3"} && selected == 0);
  assert(!select(0, names, selected, true, "remote-monitor"));
  display_device::active_name.reset();
  assert(select(0, names, selected) && names.empty() && selected == -1);
- config::pinned.reset();
+ assert(!select(0, names, selected, false, std::nullopt, 7));
+ config::set_runtime_output_name_override("other-output");
+ assert(!config::runtime_physical_capture_output());
  assert(!select(0, names, selected));
+ config::set_runtime_physical_capture_output("physical-id");
+ config::set_runtime_output_name_override(std::nullopt);
+ assert(!config::runtime_physical_capture_output());
 }
 '''
 
@@ -255,6 +287,7 @@ int main() {
 interruptible_encoder = common + r'''
 #include <shared_mutex>
 #include "src/amf/amf_lifecycle.h"
+using namespace std::chrono_literals;
 namespace config {
 struct video_t { int nv = 0; } video;
 }
@@ -268,12 +301,33 @@ template<class F> struct guard {
 template<class F> auto fail_guard(F action) { return guard<F>{action}; }
 }
 namespace platf {
-struct display_t { int width = 1920, height = 1080; };
+enum class mem_type_e { system, dxgi };
+using adapter_id_t = int;
+struct display_t { int width = 1920, height = 1080; virtual ~display_t() = default; };
 struct encode_device_t { virtual ~encode_device_t() = default; };
 struct nvenc_encode_device_t : encode_device_t { int initialization_settings = -1; };
 }
 using initialization_cancel_t = std::function<bool()>;
 using video::config_t;
+std::promise<void> d3d_entered, unblock_d3d, d3d_released;
+auto d3d_unblocked = unblock_d3d.get_future();
+struct synthetic_display_t : platf::display_t {
+ std::optional<platf::adapter_id_t> adapter;
+ bool was_blocked = false;
+ ~synthetic_display_t() override { if (was_blocked) d3d_released.set_value(); }
+};
+std::shared_ptr<platf::display_t> make_synthetic_probe_display(
+ platf::mem_type_e type, const config_t &, const std::optional<platf::adapter_id_t> &adapter) {
+ auto display = std::make_shared<synthetic_display_t>();
+ display->adapter = adapter;
+ if (type == platf::mem_type_e::dxgi && adapter == 7) {
+  d3d_entered.set_value();
+  d3d_unblocked.wait();
+  display->was_blocked = true;
+ }
+ return display;
+}
+''' + function(video_source, '  static std::shared_ptr<platf::display_t> open_synthetic_probe_display(') + r'''
 struct encoder_t {
  using codec_flags_t = int;
  mutable std::atomic_flag probe_initialization_active {};
@@ -319,6 +373,27 @@ auto make_encode_session(platf::display_t *, const encoder_t &encoder, const vid
 ''' + function(video_source, '  static std::unique_ptr<encode_session_t> make_interruptible_probe_session(') + r'''
 int main() {
  using namespace std::chrono_literals;
+ auto hardware_entered = d3d_entered.get_future();
+ auto hardware_released = d3d_released.get_future();
+ std::stop_source d3d_stop;
+ auto hardware = std::async(std::launch::async, [&] {
+  return open_synthetic_probe_display(platf::mem_type_e::dxgi, {}, 7, [&] { return d3d_stop.stop_requested(); });
+ });
+ assert(hardware_entered.wait_for(2s) == std::future_status::ready);
+ d3d_stop.request_stop();
+ assert(hardware.wait_for(1s) == std::future_status::ready && !hardware.get());
+ assert(!open_synthetic_probe_display(platf::mem_type_e::dxgi, {}, 8, {}));
+ assert(open_synthetic_probe_display(platf::mem_type_e::system, {}, 8, {}));
+ unblock_d3d.set_value();
+ assert(hardware_released.wait_for(1s) == std::future_status::ready);
+ std::shared_ptr<platf::display_t> reopened;
+ const auto open_deadline = std::chrono::steady_clock::now() + 1s;
+ while (!reopened && std::chrono::steady_clock::now() < open_deadline) {
+  reopened = open_synthetic_probe_display(platf::mem_type_e::dxgi, {}, 8, [] { return false; });
+  std::this_thread::yield();
+ }
+ assert(reopened && static_cast<synthetic_display_t &>(*reopened).adapter == 8);
+
  auto started = entered.get_future();
  auto reaped = destroyed.get_future();
  std::stop_source stop;

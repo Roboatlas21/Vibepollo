@@ -3122,8 +3122,10 @@ namespace config {
 #ifdef _WIN32
       // Lock screen can black out external outputs. Defer virtual override only when we
       // have a usable physical fallback; otherwise keep virtual to avoid capture loss.
-      g_runtime_output_is_pinned_physical = pin_physical_capture;
-      if (!pin_physical_capture && is_virtual_output_override(output_name) &&
+      g_runtime_output_is_pinned_physical = pin_physical_capture ||
+        (g_runtime_output_is_pinned_physical && g_runtime_output_name_override &&
+         boost::iequals(*g_runtime_output_name_override, *output_name));
+      if (!g_runtime_output_is_pinned_physical && is_virtual_output_override(output_name) &&
           platf::is_lock_screen_active() &&
           VDISPLAY::has_active_physical_display()) {
         if (!g_deferred_virtual_output_name_override || *g_deferred_virtual_output_name_override != *output_name) {

@@ -713,6 +713,7 @@ namespace platf {
   };
 
   struct amf_encode_device_t: encode_device_t {
+    decltype(config::video.amd) initialization_settings {};
     // Set only by the AMF runtime/component boundary; D3D/capture preparation
     // failures must never authorize an implementation fallback.
     ::amf::lifecycle::initialization_failure_e initialization_failure = ::amf::lifecycle::initialization_failure_e::device_or_capture;

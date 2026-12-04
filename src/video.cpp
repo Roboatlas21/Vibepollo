@@ -1888,6 +1888,61 @@ namespace video {
     return display;
   }
 
+  static std::shared_ptr<platf::display_t> open_synthetic_probe_display(
+    platf::mem_type_e type,
+    const config_t &config,
+    const std::optional<platf::adapter_id_t> &required_adapter,
+    const std::function<bool()> &cancelled
+  ) {
+    if (cancelled && cancelled()) {
+      return {};
+    }
+    if (type == platf::mem_type_e::system) {
+      return make_synthetic_probe_display(type, config, required_adapter);
+    }
+
+    // A stuck D3D device creation can outlive its caller. Keep hardware
+    // probe creation single-flight while that worker owns the vendor call.
+    static std::atomic_flag hardware_probe_open_active {};
+    if (hardware_probe_open_active.test_and_set(std::memory_order_acquire)) {
+      return {};
+    }
+    auto release_gate = util::fail_guard([] { hardware_probe_open_active.clear(std::memory_order_release); });
+    if (!cancelled) {
+      return make_synthetic_probe_display(type, config, required_adapter);
+    }
+
+    auto handoff = std::make_shared<amf::lifecycle::worker_handoff_t<std::shared_ptr<platf::display_t>>>();
+    std::stop_source abandon;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    std::thread worker;
+    try {
+      worker = std::thread([type, config, required_adapter, handoff, stop = abandon.get_token()] {
+        auto release = util::fail_guard([] { hardware_probe_open_active.clear(std::memory_order_release); });
+        std::shared_ptr<platf::display_t> display;
+        try {
+          if (!stop.stop_requested()) {
+            display = make_synthetic_probe_display(type, config, required_adapter);
+          }
+        } catch (...) {
+          BOOST_LOG(warning) << "Video probe could not open a synthetic D3D display.";
+        }
+        handoff->publish(std::move(display));
+      });
+    } catch (const std::system_error &) {
+      return {};
+    }
+    release_gate.disable();
+    auto result = handoff->accept_until(deadline, cancelled);
+    if (!result) {
+      abandon.request_stop();
+      worker.detach();
+      return {};
+    }
+    worker.join();
+    return std::move(*result);
+  }
+
   // A protocol video stream is still required for Remote Input, but it must
   // never open a desktop/WGC/DD capture target. Reuse the synthetic D3D source
   // and feed black frames at the client cadence.
@@ -3012,11 +3067,16 @@ namespace video {
     if (!require_exact_output && !required_output) {
       if (const auto physical = config::runtime_physical_capture_output()) {
         // All clients on the shared game producer use this one verified target.
+        display_names.clear();
+        current_display_index = -1;
+        if (consecutive_failures >= 7) {
+          BOOST_LOG(error) << "Capture could not reopen the pinned physical display after "
+                           << consecutive_failures << " attempts.";
+          return false;
+        }
         const auto output = display_device::active_display_name_for_device_id(*physical);
         const auto outputs = output ? platf::display_names(dev_type) : std::vector<std::string> {};
         const auto selected = output ? policy::resolve_display_output(*output, outputs) : std::nullopt;
-        display_names.clear();
-        current_display_index = -1;
         if (selected) {
           display_names.push_back(outputs[*selected]);
           current_display_index = 0;
@@ -4867,6 +4927,7 @@ namespace video {
 
     auto display_lease = encode_device->release_display_lease_for_initialization();
     auto handoff = std::make_shared<amf::lifecycle::worker_handoff_t<std::unique_ptr<platf::amf_encode_device_t>>>();
+    encode_device->initialization_settings = config::video.amd;
     const auto colorspace = encode_device->colorspace;
     auto worker_failure = std::make_shared<amf::lifecycle::initialization_failure_e>(
       amf::lifecycle::initialization_failure_e::device_or_capture);
@@ -5166,10 +5227,12 @@ namespace video {
     prepared_bundle.hdr_metadata = prepared_device->hdr_metadata;
     auto display_lease = prepared_device->release_display_lease_for_initialization();
     auto handoff = std::make_shared<amf::lifecycle::worker_handoff_t<legacy_amf_session_bundle_t>>();
+    auto settings = snapshot_avcodec_settings(amdvce_ffmpeg, config);
     std::thread initialization_thread;
     try {
       initialization_thread = std::thread {
-        [config, width, height, prepared_device = std::move(prepared_device), prepared_bundle = std::move(prepared_bundle), handoff, probe_flags]() mutable {
+        [config, width, height, prepared_device = std::move(prepared_device), prepared_bundle = std::move(prepared_bundle),
+         handoff, probe_flags, settings = std::move(settings)]() mutable {
           bool gate_finished = false;
           auto gate_cleanup = util::fail_guard([&gate_finished]() {
             if (!gate_finished) {
@@ -5180,7 +5243,7 @@ namespace video {
             if (prepared_device->is_codec_supported(amdvce_ffmpeg.codec_from_config(config).name, config)) {
               prepared_bundle.session = make_encode_session(
                 nullptr, amdvce_ffmpeg, config, width, height, std::move(prepared_device),
-                std::chrono::steady_clock::time_point::max(), {}, nullptr, nullptr, nullptr, probe_flags);
+                std::chrono::steady_clock::time_point::max(), {}, nullptr, nullptr, nullptr, probe_flags, &settings);
             }
             const bool initialized = static_cast<bool>(prepared_bundle.session);
             const bool accepted = handoff->publish(std::move(prepared_bundle));
@@ -7673,11 +7736,13 @@ namespace video {
       // A short retry covers transient D3D device creation without waiting for
       // display topology to converge.
       disp.reset();
+      const std::function<bool()> cancel_display_open = shutdown ? std::function<bool()> {cancelled} : nullptr;
       for (int attempt = 0; attempt < 2 && !disp && !cancelled(); ++attempt) {
-        disp = make_synthetic_probe_display(
+        disp = open_synthetic_probe_display(
           encoder.platform_formats->dev_type,
           probe_config,
-          required_adapter
+          required_adapter,
+          cancel_display_open
         );
         if (!disp && attempt == 0 && !cancelled()) {
           std::this_thread::sleep_for(100ms);

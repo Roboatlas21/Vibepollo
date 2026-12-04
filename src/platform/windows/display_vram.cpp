@@ -2257,6 +2257,7 @@ namespace platf::dxgi {
         return false;
       }
 
+      const auto &amd = initialization_settings;
       ::amf::amf_config amf_cfg;
       // Initialization is single-flight at the video layer. Count this session
       // as active only after AMF Init succeeds so a timed-out vendor call cannot
@@ -2269,35 +2270,35 @@ namespace platf::dxgi {
       // AMF SDK integer values are passed straight through from the existing
       // amd_* config (shared with the FFmpeg amdvce_ffmpeg path).
       if (client_config.videoFormat == 0) {
-        amf_cfg.usage = config::video.amd.amd_usage_h264;
-        amf_cfg.quality_preset = config::video.amd.amd_quality_h264;
-        amf_cfg.rc_mode = config::video.amd.amd_rc_h264;
+        amf_cfg.usage = amd.amd_usage_h264;
+        amf_cfg.quality_preset = amd.amd_quality_h264;
+        amf_cfg.rc_mode = amd.amd_rc_h264;
       } else if (client_config.videoFormat == 1) {
-        amf_cfg.usage = config::video.amd.amd_usage_hevc;
-        amf_cfg.quality_preset = config::video.amd.amd_quality_hevc;
-        amf_cfg.rc_mode = config::video.amd.amd_rc_hevc;
+        amf_cfg.usage = amd.amd_usage_hevc;
+        amf_cfg.quality_preset = amd.amd_quality_hevc;
+        amf_cfg.rc_mode = amd.amd_rc_hevc;
       } else {
-        amf_cfg.usage = config::video.amd.amd_usage_av1;
-        amf_cfg.quality_preset = config::video.amd.amd_quality_av1;
-        amf_cfg.rc_mode = config::video.amd.amd_rc_av1;
+        amf_cfg.usage = amd.amd_usage_av1;
+        amf_cfg.quality_preset = amd.amd_quality_av1;
+        amf_cfg.rc_mode = amd.amd_rc_av1;
       }
 
-      amf_cfg.vbaq = config::video.amd.amd_vbaq;
-      amf_cfg.enforce_hrd = config::video.amd.amd_enforce_hrd;
-      amf_cfg.qvbr_quality_level = config::video.amd.amd_qvbr_quality_level;
-      amf_cfg.h264_cabac = ::amf::lifecycle::resolve_h264_cabac(config::video.amd.amd_coder);
+      amf_cfg.vbaq = amd.amd_vbaq;
+      amf_cfg.enforce_hrd = amd.amd_enforce_hrd;
+      amf_cfg.qvbr_quality_level = amd.amd_qvbr_quality_level;
+      amf_cfg.h264_cabac = ::amf::lifecycle::resolve_h264_cabac(amd.amd_coder);
 
       // QVBR/HQVBR/HQCBR require PreAnalysis. Native AMF uses AMD's one-frame
       // ultra-low-latency PA depth so those modes stay native without inheriting
       // the much deeper transcoding/high-quality lookahead defaults.
       const auto preanalysis_plan = ::amf::lifecycle::resolve_preanalysis(
         amf_cfg.rc_mode,
-        config::video.amd.amd_preanalysis);
+        amd.amd_preanalysis);
       amf_cfg.preanalysis = preanalysis_plan.enabled ? 1 : 0;
       if (preanalysis_plan.enabled) {
         amf_cfg.pa_lookahead_depth = preanalysis_plan.lookahead_depth;
         if (preanalysis_plan.enabled_for_rate_control &&
-            (!config::video.amd.amd_preanalysis || !*config::video.amd.amd_preanalysis)) {
+            (!amd.amd_preanalysis || !*amd.amd_preanalysis)) {
           BOOST_LOG(info) << "AMF: enabling native PreAnalysis required by the selected rate-control mode";
         }
       }
@@ -2309,12 +2310,12 @@ namespace platf::dxgi {
       amf_cfg.enable_statistics_feedback = false;
 
       // Native-AMF tuning knobs.
-      amf_cfg.max_ltr_frames = config::video.amd.amd_ltr_frames;  // 0 = RFI off
-      if (config::video.amd.amd_input_queue_size > 0) {
-        amf_cfg.input_queue_size = config::video.amd.amd_input_queue_size;
-        if (client_config.vrr_low_latency && config::video.amd.amd_input_queue_size > 1) {
+      amf_cfg.max_ltr_frames = amd.amd_ltr_frames;  // 0 = RFI off
+      if (amd.amd_input_queue_size > 0) {
+        amf_cfg.input_queue_size = amd.amd_input_queue_size;
+        if (client_config.vrr_low_latency && amd.amd_input_queue_size > 1) {
           BOOST_LOG(info) << "AMF: explicit input queue size "
-                          << config::video.amd.amd_input_queue_size
+                          << amd.amd_input_queue_size
                           << " overrides the VRR low-latency queue request";
         }
       } else if (client_config.vrr_low_latency) {
@@ -2361,11 +2362,11 @@ namespace platf::dxgi {
         }
         return *v != 0;
       };
-      amf_cfg.lowlatency_mode = amf_tristate(config::video.amd.amd_lowlatency_mode);
-      amf_cfg.high_motion_quality_boost_enable = amf_tristate(config::video.amd.amd_high_motion_quality_boost);
-      amf_cfg.av1_screen_content_tools = amf_tristate(config::video.amd.amd_av1_screen_content);
-      amf_cfg.av1_encoding_latency_mode = config::video.amd.amd_av1_latency_mode;
-      amf_cfg.av1_tiles = config::video.amd.amd_av1_tiles;
+      amf_cfg.lowlatency_mode = amf_tristate(amd.amd_lowlatency_mode);
+      amf_cfg.high_motion_quality_boost_enable = amf_tristate(amd.amd_high_motion_quality_boost);
+      amf_cfg.av1_screen_content_tools = amf_tristate(amd.amd_av1_screen_content);
+      amf_cfg.av1_encoding_latency_mode = amd.amd_av1_latency_mode;
+      amf_cfg.av1_tiles = amd.amd_av1_tiles;
 
       const auto concurrent_feature_plan = ::amf::lifecycle::resolve_concurrent_session_features(
         active_encoder_count,
@@ -2383,7 +2384,7 @@ namespace platf::dxgi {
       // Mode: a second concurrent session that suppressed LLM must not also
       // lose an explicit SAV opt-in based on the stale pre-suppression value.
       const auto smart_access_video_plan = ::amf::lifecycle::resolve_smart_access_video(
-        amf_tristate(config::video.amd.amd_smart_access_video),
+        amf_tristate(amd.amd_smart_access_video),
         amf_cfg.lowlatency_mode);
       amf_cfg.smart_access_video = smart_access_video_plan.enabled;
       if (smart_access_video_plan.disabled_for_low_latency) {

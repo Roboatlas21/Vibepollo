@@ -6611,6 +6611,12 @@ namespace nvhttp {
           }
 
 #ifdef _WIN32
+          if (capture_shutdown_requested()) {
+            tree.put("root.<xmlattr>.status_code", 503);
+            tree.put("root.<xmlattr>.status_message", "Host shutdown interrupted stream startup");
+            tree.put("root.gamesession", 0);
+            return;
+          }
           rtsp_stream::set_vulkan_hdr_layer_pending_stream(rtsp_stream::effective_hdr_requested(*launch_session));
 #endif
           auto err = proc::proc.execute(*requested_app, launch_session, true);
