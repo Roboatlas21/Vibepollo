@@ -62,10 +62,12 @@ struct physical_deadline_t {
   Time deadline;
   mutable int samples = 0;
   std::function<bool()> restore_pending {};
+  std::function<void()> on_sample {};
   Time limit_virtual_deadline(Time normal) const { return std::min(deadline, normal); }
   void remember_desktop(const auto &) const {
     assert(!restore_pending || !restore_pending());
     ++samples;
+    if (on_sample) on_sample();
   }
 };
 Time fake_now = Time{} + 100s;
@@ -92,8 +94,8 @@ def statement(source, signature, start=0):
 def admission(preflight=False):
     integration = (args.integration_source or root / 'src/platform/windows/display_helper_integration.cpp').read_text()
     nvhttp = (args.nvhttp_source or root / 'src/nvhttp.cpp').read_text()
-    start = nvhttp.index('const bool virtual_display_mutation_allowed =')
-    end = nvhttp.index('        if (!virtual_display_mutation_allowed)', start)
+    start = nvhttp.index('const auto restore_blocks_creation =')
+    end = nvhttp.index('        if (!virtual_display_mutation_allowed', start)
     admission_block = nvhttp[start:end].replace('std::chrono::steady_clock::now()', 'clock_now()')
     mutation_gate_start = nvhttp.rfind('if (request_virtual_display) {', 0, start)
     mutation_gate = function(nvhttp[mutation_gate_start:], 'if (request_virtual_display)')
@@ -793,7 +795,7 @@ namespace display_helper_integration {
 }
 int creation_entries = 0;
 bool identity_available = true;
-void prepare_resume(ResumeSession &session, bool request_virtual_display) {
+void prepare_resume(ResumeSession &session, bool request_virtual_display, bool restore_during_sample = false) {
   ResumeSession *launch_session = &session;
   const bool allow_display_changes = false, shared_virtual_display_mode = false;
   bool retained_resume_recovery_rearm = false;
@@ -804,7 +806,11 @@ void prepare_resume(ResumeSession &session, bool request_virtual_display) {
   auto apply_framegen_refresh_policy = [](bool) {};
   const auto display_startup_deadline = fake_now + 2s;
   [[maybe_unused]] const bool sample_physical_desktop = true, no_active_sessions = true, capture_display_recovery = false;
-  const physical_deadline_t baseline {display_startup_deadline, 0, [] { return display_helper_integration::resume_restore_pending; }};
+  const physical_deadline_t baseline {
+    display_startup_deadline, 0,
+    [] { return display_helper_integration::resume_restore_pending; },
+    [restore_during_sample] { display_helper_integration::resume_restore_pending = restore_during_sample; }
+  };
   [[maybe_unused]] const auto *physical_fallback = &baseline;
   display_helper_integration::resume_restore_pending = true;
   const std::function<bool()> display_startup_cancelled = [] { return false; };
@@ -825,6 +831,11 @@ int main() {
   prepare_resume(missing, true);
   require(missing.virtual_display_recreated_on_demand && creation_entries == 1,
           "missing resume display did not continue to creation with revert-on-disconnect disabled");
+  creation_entries = 0;
+  ResumeSession restoring;
+  prepare_resume(restoring, true, true);
+  require(restoring.virtual_display_failed && creation_entries == 0,
+          "resume attempted virtual display creation after a restore began during the sample");
   creation_entries = 0; VDISPLAY::existing = "DISPLAY10";
   ResumeSession existing; prepare_resume(existing, true);
   require(existing.virtual_display && existing.virtual_display_needs_resume_apply &&
@@ -842,7 +853,7 @@ int main() {
   ResumeSession denied; prepare_resume(denied, true);
   require(!denied.virtual_display_recreated_on_demand && creation_entries == 0,
           "failed identity reservation continued to creation");
-  std::cout << "5 production resume scenarios passed\n";
+  std::cout << "6 production resume scenarios passed\n";
 }
 '''
 

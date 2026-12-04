@@ -4482,7 +4482,7 @@ namespace VDISPLAY_SUDOVDA {
     const bool feed_requested = g_watchdog_feed_requested.load(std::memory_order_acquire);
     const auto open_driver = [&] {
       if (open_vdisplay_device_with_status(stop_token, allow_reinstall) != DRIVER_STATUS::OK) return false;
-      if (stop_token.stop_possible() && !start_ping_thread_impl(proc::onVDisplayWatchdogFailed, stop_token)) {
+      if (!start_ping_thread_impl(proc::onVDisplayWatchdogFailed, stop_token)) {
         // A later launch must open a fresh handle and watchdog.
         closeVDisplayDevice();
         if (stop_token.stop_requested()) {

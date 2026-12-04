@@ -5230,7 +5230,10 @@ namespace video {
       return std::nullopt;
     }
 
-    const auto gate_deadline = std::min(deadline, std::chrono::steady_clock::now() + 1s);
+    // A cancelled probe may still own the fence while its worker exits.
+    // Probes can wait inside their budget while retaining a second for opening.
+    const auto gate_deadline = probe_flags ? deadline - 1s :
+      std::min(deadline, std::chrono::steady_clock::now() + 1s);
     if (!acquire_amf_initialization_fence_until(gate_deadline, cancelled)) {
       operation_cancelled = cancelled();
       gate_contended = !operation_cancelled && !native_amf_lifecycle_gate.is_quarantined();
@@ -7558,12 +7561,13 @@ namespace video {
     std::optional<platf::adapter_id_t> physical_adapter,
     std::optional<std::stop_token> readiness_probe
   ) {
+    const auto stop = readiness_probe.value_or(std::stop_token {});
     std::unique_lock lock(encoder_probe_mutex, std::defer_lock);
     if (readiness_probe) {
-      while (!readiness_probe->stop_requested() && !lock.try_lock()) {
+      while (!stop.stop_requested() && !lock.try_lock()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
       }
-      if (readiness_probe->stop_requested()) return capture_probe_result_e::no_frame;
+      if (stop.stop_requested()) return capture_probe_result_e::no_frame;
     } else if (physical_adapter) {
       if (!lock.try_lock()) return capture_probe_result_e::capture_failed;
     } else {
@@ -7585,6 +7589,7 @@ namespace video {
       // Open the exact recovery target even if that filter cannot see it; the
       // native open reports whether this is a display or secure-desktop error.
       outputs.push_back(display_device::map_output_name(*config.capture_output));
+      if (stop.stop_requested()) return capture_probe_result_e::no_frame;
       if (outputs.back().empty()) {
         return capture_probe_result_e::display_unavailable;
       }
@@ -7593,19 +7598,20 @@ namespace video {
       refresh_displays(type, outputs, selected, std::nullopt, 0, &config, false, &capture_target);
       if (!physical_adapter && capture_target) physical_adapter = capture_target->adapter;
     }
+    if (stop.stop_requested()) return capture_probe_result_e::no_frame;
     if (outputs.empty() || selected < 0 || selected >= static_cast<int>(outputs.size())) {
       return capture_probe_result_e::display_unavailable;
     }
-    if (readiness_probe && readiness_probe->stop_requested()) return capture_probe_result_e::no_frame;
     // Match normal capture selection and adapter policy. Never publish a probe
     // as a live capture instance or retain its backend across RTSP admission.
     auto probe_config = config;
-    probe_config.capture_probe_stop = readiness_probe.value_or(std::stop_token {});
+    probe_config.capture_probe_stop = stop;
     for (bool can_retry = true;; can_retry = false) {
       auto display = platf::display(type, outputs[selected], probe_config, physical_adapter);
-      if (probe_config.capture_probe_stop.stop_requested()) return capture_probe_result_e::no_frame;
+      if (stop.stop_requested()) return capture_probe_result_e::no_frame;
       const bool opened = static_cast<bool>(display);
       check_physical_capture_target(display, capture_target, outputs[selected]);
+      if (stop.stop_requested()) return capture_probe_result_e::no_frame;
       if (opened && !display) return capture_probe_result_e::display_unavailable;
       if (!display) {
         return platf::dxgi::capture_initialization_display_unavailable ?
@@ -7616,16 +7622,17 @@ namespace video {
         return capture_probe_result_e::capture_failed;
       }
       if (readiness_probe) {
-        const auto status = display->probe_capture_ready(*readiness_probe);
-        if (status == platf::capture_e::timeout || status == platf::capture_e::interrupted) {
+        const auto status = display->probe_capture_ready(stop);
+        if (stop.stop_requested() || status == platf::capture_e::timeout || status == platf::capture_e::interrupted) {
           return capture_probe_result_e::no_frame;
         }
-        if (status == platf::capture_e::reinit && can_retry && !readiness_probe->stop_requested()) {
+        if (status == platf::capture_e::reinit && can_retry && !stop.stop_requested()) {
           // An output can still be settling after a topology change.
           continue;
         }
         if (status != platf::capture_e::ok) return capture_probe_result_e::capture_failed;
         check_physical_capture_target(display, capture_target, outputs[selected]);
+        if (stop.stop_requested()) return capture_probe_result_e::no_frame;
         if (!display) return capture_probe_result_e::display_unavailable;
       }
       return capture_probe_result_e::ready;

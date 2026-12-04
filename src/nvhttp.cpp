@@ -2387,28 +2387,27 @@ namespace nvhttp {
             // Disarm it before any driver mutation; checking first used to return
             // early and made the DISARM below unreachable in the exact race it was
             // intended to prevent.
+            const auto restore_blocks_creation = [&] {
+              const auto restore_deadline = physical_fallback ?
+                physical_fallback->limit_virtual_deadline(display_startup_deadline) : display_startup_deadline;
+              const auto restore_cancelled = [&] {
+                return display_startup_cancelled() || std::chrono::steady_clock::now() >= restore_deadline;
+              };
+              const bool restoring = display_helper_integration::restore_in_progress(restore_cancelled, restore_deadline);
+              return restore_cancelled() || restoring;
+            };
             const bool virtual_display_mutation_allowed =
               display_helper_integration::request_policy::supersede_restore_for_virtual_display(
-                disarm_startup_restore,
-                [&] {
-                  const auto restore_deadline = physical_fallback ?
-                    physical_fallback->limit_virtual_deadline(display_startup_deadline) : display_startup_deadline;
-                  const auto restore_cancelled = [&] {
-                    return display_startup_cancelled() || std::chrono::steady_clock::now() >= restore_deadline;
-                  };
-                  const bool restoring = display_helper_integration::restore_in_progress(
-                    restore_cancelled,
-                    restore_deadline
-                  );
-                  return restore_cancelled() || restoring;
-                }
+                disarm_startup_restore, restore_blocks_creation
               );
-            if (sample_physical_desktop && no_active_sessions && !capture_display_recovery && !display_startup_cancelled()) {
+            const bool sample_before_creation =
+              sample_physical_desktop && no_active_sessions && !capture_display_recovery && !display_startup_cancelled();
+            if (sample_before_creation) {
               // Sample only after DISARM has had a chance to settle the desktop,
               // before creation can change the physical layout.
               physical_fallback->remember_desktop(*launch_session);
             }
-            if (!virtual_display_mutation_allowed) {
+            if (!virtual_display_mutation_allowed || (sample_before_creation && restore_blocks_creation())) {
               BOOST_LOG(warning) << "Display helper: virtual display creation deferred because physical display restoration is still in progress; using physical fallback for this session.";
               launch_session->virtual_display = false;
               launch_session->virtual_display_failed = true;

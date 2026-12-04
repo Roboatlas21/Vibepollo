@@ -56,12 +56,15 @@ enum class DisplayRecoveryBehavior { Skip };
 struct DisplayRecoveryBehaviorGuard { explicit DisplayRecoveryBehaviorGuard(DisplayRecoveryBehavior) {} };
 std::stop_source *cancel_name_lookup = nullptr;
 auto map_output_name(const std::string &output) {
-  if (cancel_name_lookup) cancel_name_lookup->request_stop();
+  if (cancel_name_lookup) { cancel_name_lookup->request_stop(); return std::string {}; }
   return output;
 }
 std::optional<std::string> pinned_display_name = "physical-pin";
+std::stop_source *cancel_identity_lookup = nullptr;
+int identity_lookups_before_stop = 0;
 auto active_display_name_for_device_id(const std::string &id) {
   assert(id == "physical-id");
+  if (cancel_identity_lookup && --identity_lookups_before_stop == 0) cancel_identity_lookup->request_stop();
   return pinned_display_name;
 }
 }
@@ -109,10 +112,12 @@ struct encoder_t { formats_t *platform_formats = &formats; } encoder;
 encoder_t *chosen_encoder = &encoder;
 int enumerations = 0;
 std::optional<platf::adapter_id_t> pin_adapter;
+std::stop_source *cancel_refresh = nullptr;
 void refresh_displays(int, std::vector<std::string> &outputs, int &selected,
                       std::optional<std::string>, std::size_t, const config_t *, bool,
                       std::optional<physical_capture_target_t> *target) {
   ++enumerations;
+  if (cancel_refresh) { cancel_refresh->request_stop(); return; }
   // Normal capture's refresh supplies an automatic open when no names exist.
   outputs = {pin_adapter ? "physical-pin" : ""}; selected = 0;
   if (pin_adapter) *target = physical_capture_target_t{"physical-id", *pin_adapter};
@@ -162,6 +167,15 @@ int main() {
   video::pin_adapter = platf::adapter_id_t{1, 2};
   assert(video::probe_capture({}) == ready);
   assert(platf::attempted_adapter == video::pin_adapter && platf::attempted_output == "physical-pin");
+  std::stop_source during_identity_lookup;
+  display_device::cancel_identity_lookup = &during_identity_lookup;
+  display_device::identity_lookups_before_stop = 2;
+  assert(video::probe_capture({}, std::nullopt, during_identity_lookup.get_token()) == no_frame);
+  display_device::cancel_identity_lookup = nullptr;
+  std::stop_source during_refresh;
+  video::cancel_refresh = &during_refresh;
+  assert(video::probe_capture({}, std::nullopt, during_refresh.get_token()) == no_frame);
+  video::cancel_refresh = nullptr;
   display_device::pinned_display_name.reset(); // The old name still opens a different monitor.
   assert(video::probe_capture({}) == display_unavailable);
   video::pin_adapter.reset();
