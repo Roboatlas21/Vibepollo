@@ -1680,6 +1680,12 @@ namespace nvhttp {
         return limit_virtual_deadline(normal_deadline);
       }
 
+      static bool adapter_allowed(const platf::adapter_id_t &adapter) {
+        if (config::video.adapter_name.empty() && config::video.adapter_pnp_id.empty()) return true;
+        const auto configured = platf::resolve_preferred_render_adapter(config::video.adapter_name, config::video.adapter_pnp_id);
+        return configured && adapter == platf::adapter_id_t {configured.luid->HighPart, configured.luid->LowPart};
+      }
+
       static void add_candidate(std::vector<std::string> &outputs, const std::string &id, const std::string &name) {
         const auto &preferred = config::video.output_name;
         if (!preferred.empty() && (boost::iequals(id, preferred) || boost::iequals(name, preferred))) {
@@ -1747,6 +1753,7 @@ namespace nvhttp {
           const auto adapter = platf::resolve_output_adapter(*name);
           if (!adapter) continue;
           const platf::adapter_id_t adapter_id {adapter.luid->HighPart, adapter.luid->LowPart};
+          if (!adapter_allowed(adapter_id)) continue;
           capture_config.capture_output = *name;
           capture_deadline_stop_t stop(candidate_deadline);
           if (stop.token().stop_requested()) continue;
@@ -2704,6 +2711,7 @@ namespace nvhttp {
           const auto adapter = platf::resolve_output_adapter(*output);
           if (!adapter || probe_expired()) continue;
           const platf::adapter_id_t adapter_id {adapter.luid->HighPart, adapter.luid->LowPart};
+          if (!rtsp_physical_fallback_t::adapter_allowed(adapter_id)) continue;
           capture_deadline_stop_t stop(probe_deadline);
           const int encoder_result = video::probe_startup_encoder(stop.token(), adapter_id);
           if (probe_expired() || stop.token().stop_requested() || encoder_result != 0) continue;

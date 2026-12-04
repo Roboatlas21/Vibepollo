@@ -586,7 +586,7 @@ struct video_t {
  enum class virtual_display_mode_e { disabled, per_client };
  virtual_display_mode_e virtual_display_mode = virtual_display_mode_e::disabled;
  bool virtual_display_fast_fallback = true;
- std::string output_name;
+ std::string output_name, adapter_name, adapter_pnp_id;
  enum class virtual_display_layout_e { extended, exclusive };
  struct dd_t { enum class config_option_e { verify_only, ensure_only_display }; };
 } video;
@@ -722,6 +722,11 @@ struct fake_adapter {
  std::optional<fake_luid> luid;
  explicit operator bool() const { return luid.has_value(); }
 };
+fake_adapter resolve_preferred_render_adapter(const std::string &name, const std::string &pnp) {
+ if (name == "other-gpu" || pnp == "other-pnp") return {fake_luid{9,9}};
+ if (name == "missing") return {};
+ return {fake_luid{1,2}};
+}
 fake_adapter resolve_output_adapter(const std::string &name) {
  assert(name == "physical-name-2" || name == "physical-name-1");
  return {fake_luid{1, name == "physical-name-2" ? 2u : 1u}};
@@ -733,7 +738,10 @@ std::optional<std::string> first_probed_output;
 capture_probe_result_e probe_capture(const config_t &config, std::optional<platf::adapter_id_t> adapter = std::nullopt,
                                     std::optional<std::stop_token> stop = std::nullopt,
                                     std::optional<std::string> device_id = std::nullopt) {
- (void) device_id;
+ if (adapter) {
+  const auto expected = config.capture_output == "physical-name-2" ? "physical-2" : "physical-1";
+  assert(device_id == expected);
+ }
  assert(config.framerate == 60 && config.framerateX100 == 6000);
  assert(config.width == 3840 && config.height == 2160 && config.dynamicRange == 1);
  if (sampling_desktop) {
@@ -1208,6 +1216,18 @@ int main() {
  assert(!run_with_desktop({}) && calls.empty());
  protected_peer = false;
  creation_ok = true; physical_active = true; cache_ok = true;
+ // Configured adapter selection applies to both sampling and final fallback.
+ config::video.adapter_name = "other-gpu";
+ creation_ok = false;
+ assert(!run({}, true, false, false, true, std::nullopt, true, false, true));
+ assert(!last_physical_fallback);
+ config::video.adapter_name = "missing";
+ assert(!rtsp_physical_fallback_t::adapter_allowed(platf::adapter_id_t{1,2}));
+ config::video.adapter_name.clear();
+ config::video.adapter_pnp_id = "other-pnp";
+ assert(!run({}, true, false, false, true, std::nullopt, true, false, true));
+ config::video.adapter_pnp_id.clear();
+ creation_ok = true;
  // An inconclusive desktop sample permits full virtual recovery even in fast
  // mode. A working physical output must still get a bounded check after 12.6s.
  const auto original_topology = display_helper_integration::desktop;
