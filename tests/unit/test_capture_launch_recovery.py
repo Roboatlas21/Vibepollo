@@ -919,6 +919,7 @@ bool apply(const DisplayApplyRequest &request, ApplyVerificationTicket *ticket, 
  } else {
   physical_active = topology_applied;
  }
+ if (topology_applied) desktop = request.topology.topology;
  return topology_applied;
 }
 namespace helpers {
