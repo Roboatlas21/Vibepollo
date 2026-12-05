@@ -240,6 +240,7 @@ namespace VDISPLAY_SUNSHINE {
     std::condition_variable g_watchdog_wake_cv;
     std::uint64_t g_watchdog_wake_generation = 0;
     std::thread g_watchdog_thread;
+    std::atomic_bool g_watchdog_running {false};
     std::shared_ptr<sunshine_driver::WindowsControlTransport> g_watchdog_transport;
     std::function<void()> g_watchdog_fail_cb;
     std::atomic_bool g_watchdog_failure_callback_pending {false};
@@ -418,7 +419,7 @@ namespace VDISPLAY_SUNSHINE {
 
     bool watchdog_thread_running() {
       std::lock_guard<std::mutex> lock(g_watchdog_thread_mutex);
-      return g_watchdog_thread.joinable();
+      return g_watchdog_thread.joinable() && g_watchdog_running.load(std::memory_order_acquire);
     }
 
     bool ensure_watchdog_thread_active_for_lease(
@@ -6063,6 +6064,7 @@ namespace VDISPLAY_SUNSHINE {
     auto start_feeding = std::make_shared<std::latch>(1);
     auto run_watchdog = [sleep_duration, ping_transport, start_feeding]() mutable {
       start_feeding->wait();
+      auto mark_stopped = util::fail_guard([] { g_watchdog_running.store(false, std::memory_order_release); });
       sunshine_driver::ControlClient client {*ping_transport};
       uint8_t fail_count = 0;
       std::uint64_t observed_generation = 0;
@@ -6140,6 +6142,7 @@ namespace VDISPLAY_SUNSHINE {
       std::lock_guard<std::mutex> lock(g_watchdog_thread_mutex);
       g_watchdog_transport = std::move(ping_transport);
       g_watchdog_thread = std::move(ping_thread);
+      g_watchdog_running.store(true, std::memory_order_release);
     }
     start_feeding->count_down();
     return true;

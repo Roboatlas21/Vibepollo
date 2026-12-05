@@ -171,10 +171,11 @@ PipeResult drain_timed_out_read(bool completed, size_t &bytesRead){
  auto WaitForSingleObject=[&](int *event,int timeout){check(event==ctx.event()&&timeout==50,"read timeout uses the original wait");return WAIT_TIMEOUT;};
  bool drained=false;DrainCheck guard{drained};
  int *cancelled_pipe=nullptr,*cancelled_context=nullptr;
- auto CancelIoEx=[&](int *pipe,int *context) {cancelled_pipe=pipe;cancelled_context=context;};
+ auto CancelIoEx=[&](int *pipe,int *context) {check(pipe==_pipe.get() && context==ctx.get(),"cancellation targets the original native operation");cancelled_pipe=pipe;cancelled_context=context;};
  constexpr int wait_for_completion = 1;
  auto GetOverlappedResult=[&](int *pipe,int *context,DWORD *transferred,int wait){
   drained=wait==wait_for_completion;
+  check(pipe==_pipe.get() && context==ctx.get(),"read completion drains the original native operation");
   check(cancelled_pipe==pipe && cancelled_context==context,"read completion follows cancellation of the matching operation");
   check(wait == wait_for_completion,"timeout cleanup waits for completed or cancelled I/O");
   *transferred=completed?1:0;
@@ -190,10 +191,11 @@ bool finish_timed_out_connection(bool completed) {
  auto WaitForSingleObject=[&](int *event,int timeout){check(event==ctx.event()&&timeout==50,"connection timeout uses the original wait");return WAIT_TIMEOUT;};
  bool drained=false;DrainCheck guard{drained};
  int *cancelled_pipe=nullptr,*cancelled_context=nullptr;
- auto CancelIoEx=[&](int *pipe,int *context) {cancelled_pipe=pipe;cancelled_context=context;};
+ auto CancelIoEx=[&](int *pipe,int *context) {check(pipe==_pipe.get() && context==ctx.get(),"cancellation targets the original native operation");cancelled_pipe=pipe;cancelled_context=context;};
  constexpr int wait_for_completion=1;
  auto GetOverlappedResult=[&](int *pipe,int *context,DWORD*,int wait) {
   drained=wait==wait_for_completion;
+  check(pipe==_pipe.get() && context==ctx.get(),"connection completion drains the original native operation");
   check(cancelled_pipe==pipe && cancelled_context==context,"connection completion follows cancellation of the matching operation");
   check(wait == wait_for_completion,"connection cancellation drains native completion");
   return completed;

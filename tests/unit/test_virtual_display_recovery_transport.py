@@ -68,6 +68,11 @@ production_ping_start = extract_function(
     SOURCE,
     "static bool start_ping_thread_impl(\n    std::function<void()> failCb,",
 )
+production_watchdog_running = extract_function(SOURCE, "    bool watchdog_thread_running() {")
+production_ping_start = production_ping_start.replace(
+    "      start_feeding->wait();",
+    "      start_feeding->wait();\n      auto observe_worker_exit = util::fail_guard([] { watchdog_body_finished.store(true, std::memory_order_release); });",
+)
 production_dispatch_watchdog = extract_function(SOURCE, "void dispatch_watchdog_fail_cb(")
 production_start_ping = extract_function(SOURCE, "bool startPingThread(std::function<void()> failCb) {")
 production_open = extract_function(
@@ -223,6 +228,8 @@ namespace VDISPLAY_SUNSHINE {
   std::mutex g_watchdog_wake_mutex;
   std::condition_variable g_watchdog_wake_cv;
   std::thread g_watchdog_thread;
+  std::atomic_bool g_watchdog_running {false};
+  std::atomic_bool watchdog_body_finished {false};
   std::shared_ptr<Transport> g_watchdog_transport;
   std::function<void()> g_watchdog_fail_cb;
   std::atomic_bool g_watchdog_feed_requested {false};
@@ -303,10 +310,7 @@ namespace VDISPLAY_SUNSHINE {
   bool ensure_driver_is_ready_impl(RestartCooldownBehavior, std::stop_token) { return true; }
   void store_watchdog_fail_cb(const std::function<void()> &cb) { g_watchdog_fail_cb = cb; }
   std::function<void()> copy_watchdog_fail_cb() { return g_watchdog_fail_cb; }
-  bool watchdog_thread_running() {
-    std::lock_guard<std::mutex> lock(g_watchdog_thread_mutex);
-    return g_watchdog_thread.joinable();
-  }
+''' + production_watchdog_running + r'''
   std::int64_t steady_ticks_from_time(std::chrono::steady_clock::time_point) { return 1; }
   bool within_grace_period(std::chrono::steady_clock::time_point) { return false; }
   std::function<bool()> check_watchdog_wait;
@@ -615,6 +619,26 @@ namespace VDISPLAY_SUNSHINE {
     check(!startPingThread([] {}), "failed startup reports failure without an existing watchdog");
   }
 
+  void test_completed_feeder_cannot_satisfy_failed_replacement() {
+    reset_fixture();
+    replace_control_transport(std::make_unique<Transport>(Transport {1, true, true, 0}));
+    lease_owned = true;
+    watchdog_body_finished.store(false);
+    check_watchdog_wait = [] { return true; };
+    check(startPingThread([] {}), "feeder starts before completing");
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    while (!watchdog_body_finished.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(1ms);
+    check(watchdog_body_finished.load(), "previous feeder has completed");
+    check(g_watchdog_thread.joinable() && !watchdog_thread_running(), "completed joinable feeder is not alive");
+    open_succeeds = false;
+    check(!startPingThread([] {}), "failed replacement cannot use a completed feeder");
+    stop_watchdog_thread();
+    check_watchdog_wait = {};
+    failure_callbacks.pending = {};
+    g_watchdog_failure_callback_pending.store(false);
+  }
+
   void test_cancel_after_control_open_does_not_publish_transport() {
     reset_fixture();
     const auto original = replace_control_transport(std::make_unique<Transport>(Transport {1, true, true, 0}));
@@ -817,6 +841,7 @@ namespace VDISPLAY_SUNSHINE {
     test_cancelled_ping_replacement_keeps_existing_feeder();
     test_cancelled_health_check_keeps_cached_transport();
     test_replacement_failure_retains_existing_feeder();
+    test_completed_feeder_cannot_satisfy_failed_replacement();
     test_cancel_after_control_open_does_not_publish_transport();
     test_unhealthy_recovery_reopens_and_recreates_for_stale_provenance();
     test_same_transport_with_changed_luid_still_recreates();

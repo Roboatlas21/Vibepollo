@@ -167,11 +167,12 @@ int main() {
   config::target = "vdd-id";
   display_device::attached.reset();
   check(!ensure_virtual_display_ready(names, index), "withdrawn VDD cannot authorize the other monitor");
-  config::target = "vdd-id";
+  config::target = "physical-id-2";
   display_device::attached = "virtual";
+  names = {"physical-1", "physical-2", "virtual"};
   config::physical_pin = true;
-  index = 0;
-  check(ensure_virtual_display_ready(names, index) && index == 0, "locked physical pin remains physical");
+  index = 1;
+  check(ensure_virtual_display_ready(names, index) && names.at(index) == "physical-2", "locked physical pin keeps its selected monitor");
   config::physical_pin = platf::dxgi::secure = false;
   display_device::attached.reset();
   config::target.reset();

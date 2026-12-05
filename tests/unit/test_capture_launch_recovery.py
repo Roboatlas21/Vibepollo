@@ -247,7 +247,9 @@ struct ipc_session_t {
  capture_e wait_for_frame(std::chrono::milliseconds timeout) {
   assert(timeout == std::chrono::milliseconds(250));
   assert(++waits <= 8); // Unexpected readiness retries must fail instead of hanging.
-  return ready_on_wait && waits >= ready_on_wait ? capture_e::ok : result;
+  const auto status = ready_on_wait && waits >= ready_on_wait ? capture_e::ok : result;
+  if (status == capture_e::ok) frame.published = true;
+  return status;
  }
 };
 bool secure_desktop = false;
@@ -282,6 +284,7 @@ int main() {
  session.ready_on_wait = 4;
  assert(probe_wgc_capture(&session, 1920, 1080, "target", late_frame.get_token()) == capture_e::ok && session.waits == 4);
  session.ready_on_wait = 0;
+ session.frame.published = false;
  secure_desktop = true;
  assert(probe_wgc_capture(&session, 1920, 1080, "target", late_frame.get_token()) == capture_e::reinit && desktop_switches == 1);
  std::stop_source cancellation;
@@ -456,6 +459,7 @@ struct duplication_t {
   assert(timeout == std::chrono::milliseconds(50));
   ++wait_count;
   info.AccumulatedFrames = desktop_frame_at != 0 && wait_count >= desktop_frame_at;
+  info.LastPresentTime.QuadPart = info.AccumulatedFrames ? 1 : 0;
   *frame = &desktop_frame_at;
   return status;
  }
@@ -828,9 +832,10 @@ int probe_startup_encoder(std::stop_token stop, std::optional<platf::adapter_id_
 }
 namespace display_helper_integration {
 constexpr auto kStreamStartApplyVerificationTimeout = std::chrono::seconds(8);
-bool snapshot_completed = true;
-bool snapshot_current_display_state(const std::function<bool()> &cancelled, std::chrono::steady_clock::time_point, bool require_completion) {
+bool snapshot_completed = true, snapshot_times_out_once = false;
+bool snapshot_current_display_state(const std::function<bool()> &cancelled, std::chrono::steady_clock::time_point deadline, bool require_completion) {
  assert(require_completion);
+ if (std::exchange(snapshot_times_out_once, false)) { capture_clock::time = deadline; return false; }
  return !cancelled() && snapshot_completed;
 }
 enum class ApplyRetryPolicy { StreamStart };
@@ -1151,6 +1156,21 @@ int main() {
  unconfirmed.remember_desktop(rtsp_stream::launch_session_t {});
  assert(unconfirmed.topology.empty() && !unconfirmed.physical_capture_ready);
  display_helper_integration::snapshot_completed = true;
+ sampling_desktop = true;
+ unconfirmed.remember_desktop(rtsp_stream::launch_session_t {});
+ assert(unconfirmed.topology.empty()); // Later callers cannot silently resample after creation.
+ unconfirmed.remember_desktop(rtsp_stream::launch_session_t {}, true);
+ assert(!unconfirmed.topology.empty());
+ rtsp_physical_fallback_t transient_snapshot {capture_clock::now() + std::chrono::seconds(8)};
+ display_helper_integration::snapshot_times_out_once = true;
+ {
+  auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
+  auto *physical_fallback = &transient_snapshot;
+  const bool sample_before_creation = true;
+''' + function((root / 'src/nvhttp.cpp').read_text(), '            if (sample_before_creation) {') + r'''
+ }
+ assert(!transient_snapshot.topology.empty() && transient_snapshot.physical_capture_ready);
+ sampling_desktop = false;
  const auto desktop_before_encoder_timeout = display_helper_integration::desktop;
  display_helper_integration::desktop = display_helper_integration::topology_t{{"physical-2"}, {"selected-virtual"}};
  next_encoder_elapsed = std::chrono::seconds(5);

@@ -1701,13 +1701,13 @@ namespace nvhttp {
         }
       }
 
-      bool can_sample_desktop(const rtsp_stream::launch_session_t &session) const {
-        return !sampled && !session.input_only && !session.secondary_game_client && !session.requested_resolution_only &&
+      bool can_sample_desktop(const rtsp_stream::launch_session_t &session, bool retry_before_creation = false) const {
+        return (!sampled || (retry_before_creation && topology.empty())) && !session.input_only && !session.secondary_game_client && !session.requested_resolution_only &&
                remote_display_topology::instance().protected_remote_monitor_client_ids().empty();
       }
 
-      void remember_desktop(const rtsp_stream::launch_session_t &session) {
-        if (!can_sample_desktop(session)) return;
+      void remember_desktop(const rtsp_stream::launch_session_t &session, bool retry_before_creation = false) {
+        if (!can_sample_desktop(session, retry_before_creation)) return;
         sampled = true;
         const auto deadline = std::min(physical_host_deadline(), capture_clock::now() + std::chrono::seconds(1));
         const auto cancelled = [deadline] {
@@ -2433,6 +2433,10 @@ namespace nvhttp {
               // Sample only after DISARM has had a chance to settle the desktop,
               // before creation can change the physical layout.
               physical_fallback->remember_desktop(*launch_session);
+              if (physical_fallback->topology.empty()) {
+                // Retry once before mutation, within the physical preflight allowance.
+                physical_fallback->remember_desktop(*launch_session, true);
+              }
             }
             if (!virtual_display_mutation_allowed || (sample_before_creation && restore_blocks_creation())) {
               BOOST_LOG(warning) << "Display helper: virtual display creation deferred because physical display restoration is still in progress.";
