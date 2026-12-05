@@ -2269,8 +2269,6 @@ int main() {
 
 
 config = (root / 'src/config.cpp').read_text(encoding='utf-8')
-setter_start = config.index('    std::uint64_t set_runtime_output_name_override_impl(')
-setter_guard_end = config.index('      // Increment for every publication', setter_start)
 override_guard = common + r'''
 #include <shared_mutex>
 #define _WIN32 1
@@ -2278,18 +2276,36 @@ using runtime_output_override_lease_t = std::uint64_t;
 std::shared_mutex g_output_override_mutex;
 bool g_runtime_output_is_pinned_physical = true;
 std::optional<std::string> g_exclusive_private_capture;
-std::uint64_t g_runtime_output_override_lease = 5;
-''' + config[setter_start:setter_guard_end] + r'''
- (void)output_name; (void)exclusive_private_capture; (void)pin_physical_capture;
- (void)should_schedule_deferred_reapply;
- lease = ++g_runtime_output_override_lease;
- return lease;
-}
+std::optional<std::string> g_runtime_output_name_override = "physical";
+std::optional<std::string> g_deferred_virtual_output_name_override;
+std::uint64_t g_runtime_output_override_lease = 5, g_next_runtime_output_override_lease = 40;
+std::uint64_t g_deferred_virtual_output_override_lease = 0;
+namespace boost {bool iequals(const std::string &a,const std::string &b){return a==b;}}
+namespace platf {bool locked=false;bool is_lock_screen_active(){return locked;}}
+namespace VDISPLAY {bool has_active_physical_display(){return true;}}
+bool is_virtual_output_override(const std::optional<std::string> &){return true;}
+int deferred_schedules=0;
+void schedule_deferred_virtual_output_reapply(){++deferred_schedules;}
+''' + function(config, '    std::uint64_t set_runtime_output_name_override_impl(') + r'''
 int main() {
  assert(set_runtime_output_name_override_impl("virtual",{},false,false,0,true)==0);
- assert(g_runtime_output_override_lease==5);
+ assert(g_runtime_output_override_lease==5&&g_next_runtime_output_override_lease==40&&
+        g_runtime_output_name_override=="physical");
  g_runtime_output_is_pinned_physical=false;
- assert(set_runtime_output_name_override_impl("virtual",{},false,false,0,true)==6);
+ assert(set_runtime_output_name_override_impl("virtual",{},false,false,0,true)==41);
+ assert(g_runtime_output_override_lease==41&&g_next_runtime_output_override_lease==41&&
+        g_runtime_output_name_override=="virtual");
+ assert(set_runtime_output_name_override_impl("virtual",{},false,false,0,true)==42);
+ assert(g_runtime_output_override_lease==42&&g_next_runtime_output_override_lease==42);
+ platf::locked=true;
+ assert(set_runtime_output_name_override_impl("virtual",{},false,false,0,true)==43);
+ assert(!g_runtime_output_name_override&&g_runtime_output_override_lease==0&&
+        g_deferred_virtual_output_name_override=="virtual"&&g_deferred_virtual_output_override_lease==43&&deferred_schedules==1);
+ assert(set_runtime_output_name_override_impl("physical-2",{},false,true)==44);
+ assert(g_runtime_output_is_pinned_physical&&g_runtime_output_name_override=="physical-2"&&
+        g_runtime_output_override_lease==44&&!g_deferred_virtual_output_name_override&&g_deferred_virtual_output_override_lease==0);
+ assert(set_runtime_output_name_override_impl("virtual",{},false,false,0,true)==0);
+ assert(g_runtime_output_override_lease==44&&g_next_runtime_output_override_lease==44&&deferred_schedules==1);
 }
 '''
 
