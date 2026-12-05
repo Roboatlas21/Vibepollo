@@ -2438,7 +2438,7 @@ namespace nvhttp {
                 physical_fallback->remember_desktop(*launch_session, true);
               }
             }
-            if (!virtual_display_mutation_allowed || (sample_before_creation && restore_blocks_creation())) {
+            if ((!virtual_display_mutation_allowed || sample_before_creation) && restore_blocks_creation()) {
               BOOST_LOG(warning) << "Display helper: virtual display creation deferred because physical display restoration is still in progress.";
               launch_session->virtual_display = false;
               launch_session->virtual_display_failed = true;

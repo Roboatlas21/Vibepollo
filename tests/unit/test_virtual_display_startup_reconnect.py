@@ -63,11 +63,13 @@ struct physical_deadline_t {
   mutable int samples = 0;
   std::function<bool()> restore_pending {};
   std::function<void()> on_sample {};
+  mutable std::vector<std::vector<std::string>> topology {};
   Time limit_virtual_deadline(Time normal) const { return std::min(deadline, normal); }
-  void remember_desktop(const auto &) const {
-    assert(!restore_pending || !restore_pending());
+  void remember_desktop(const auto &, bool = false) const {
+    if (!topology.empty() || (restore_pending && restore_pending())) return;
     ++samples;
     if (on_sample) on_sample();
+    topology = {{"physical"}};
   }
 };
 Time fake_now = Time{} + 100s;
@@ -95,7 +97,9 @@ def admission(preflight=False):
     integration = (args.integration_source or root / 'src/platform/windows/display_helper_integration.cpp').read_text()
     nvhttp = (args.nvhttp_source or root / 'src/nvhttp.cpp').read_text()
     start = nvhttp.index('const auto restore_blocks_creation =')
-    end = nvhttp.index('        if (!virtual_display_mutation_allowed', start)
+    rejection_log = nvhttp.index('BOOST_LOG(warning) << "Display helper: virtual display creation deferred', start)
+    end = nvhttp.rfind('            if (', start, rejection_log)
+    assert end > start
     admission_block = nvhttp[start:end].replace('std::chrono::steady_clock::now()', 'clock_now()')
     mutation_gate_start = nvhttp.rfind('if (request_virtual_display) {', 0, start)
     mutation_gate = function(nvhttp[mutation_gate_start:], 'if (request_virtual_display)')
@@ -359,6 +363,22 @@ int main() {
     require(first_launch_tv_off(fake_now + 2s), "TV-off first launch did not recover its stale pipe");
     require(fast_calls == 2 && reset_calls == 1 && ping_calls == 1 && !g_restore_expected && killed == 0,
             "successful reconnect did not dispatch exactly one retry and clear restore guard");
+  }
+  for (int final_event : {0, 1, 2}) {
+    reset();
+    const auto deadline = fake_now + 2s;
+    const physical_deadline_t settles_during_sample {
+      deadline, 0,
+      [] { g_restore_expected = false; return false; },
+      [final_event] {
+        if (final_event == 1) shutting_down = true;
+        if (final_event == 2) advance(3000);
+      }
+    };
+    int mutations = 0;
+    production_mutation(deadline, [] { return shutting_down; }, [] {}, mutations, &settles_during_sample);
+    require(mutations == (final_event == 0 ? 1 : 0),
+            "creation used a stale restore decision or ignored final shutdown/deadline");
   }
   reset(); ping_ok = false; g_last_revert_us = now_steady_us();
   require(!admit(fake_now + 2s, [] { return false; }) && g_restore_expected && killed == 0,

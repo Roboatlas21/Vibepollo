@@ -208,6 +208,7 @@ namespace VDISPLAY_SUDOVDA {
     std::atomic<std::int64_t> g_watchdog_grace_deadline_ns {0};
     std::mutex g_watchdog_thread_mutex;
     std::thread g_watchdog_thread;
+    std::atomic_bool g_watchdog_running {false};
     std::function<void()> g_watchdog_fail_cb;
     std::atomic_bool g_watchdog_failure_callback_pending {false};
     std::atomic<std::int64_t> g_last_teardown_ns {0};
@@ -3554,7 +3555,10 @@ namespace VDISPLAY_SUDOVDA {
     const auto sleep_duration = std::chrono::milliseconds(interval_ms);
 
     // The startup token bounds setup. The open driver owns the running watchdog.
+    g_watchdog_running.store(true, std::memory_order_release);
+    auto clear_running_on_failure = util::fail_guard([] { g_watchdog_running.store(false, std::memory_order_release); });
     std::thread ping_thread([sleep_duration, failure_cb = std::move(failure_cb), ping_handle] {
+      auto mark_stopped = util::fail_guard([] { g_watchdog_running.store(false, std::memory_order_release); });
       auto close_ping_handle = [ping_handle]() {
         if (ping_handle != INVALID_HANDLE_VALUE) {
           CloseHandle(ping_handle);
@@ -3620,8 +3624,9 @@ namespace VDISPLAY_SUDOVDA {
       std::lock_guard<std::mutex> lock(g_watchdog_thread_mutex);
       g_watchdog_thread = std::move(ping_thread);
     }
+    clear_running_on_failure.disable();
 
-    return true;
+    return g_watchdog_running.load(std::memory_order_acquire);
   }
 
   bool startPingThread(std::function<void()> failCb) {
@@ -4488,8 +4493,9 @@ namespace VDISPLAY_SUDOVDA {
       }
       const bool watchdog_running = [] {
         std::lock_guard<std::mutex> lock(g_watchdog_thread_mutex);
-        return g_watchdog_thread.joinable();
+        return g_watchdog_thread.joinable() && g_watchdog_running.load(std::memory_order_acquire);
       }();
+      if (g_watchdog_failure_callback_pending.load(std::memory_order_acquire)) return std::nullopt;
       if (SUDOVDA_DRIVER_HANDLE == INVALID_HANDLE_VALUE || !watchdog_running) {
         if (!open_driver()) {
           BOOST_LOG(warning) << "Unable to open SudoVDA driver handle for virtual display creation.";

@@ -1936,22 +1936,75 @@ sudovda = (root / 'src/platform/windows/virtual_display_sudovda.cpp').read_text(
 watchdog_begin = sudovda.index('      const bool watchdog_running = [] {')
 watchdog_end = sudovda.index('      auto result = create_virtual_display_once(', watchdog_begin)
 watchdog_admission = common + r'''
+#include <atomic>
 struct FakeThread { bool active = false; bool joinable() const { return active; } } g_watchdog_thread;
 std::mutex g_watchdog_thread_mutex;
+std::atomic_bool g_watchdog_running {false}, g_watchdog_failure_callback_pending {false};
 constexpr int INVALID_HANDLE_VALUE = -1;
 int SUDOVDA_DRIVER_HANDLE = 1, opens = 0;
 bool can_open = true;
 std::optional<int> create() {
- auto open_driver = [] { ++opens; g_watchdog_thread.active = can_open; return can_open; };
+ auto open_driver = [] { ++opens; g_watchdog_thread.active = can_open; g_watchdog_running.store(can_open); return can_open; };
 ''' + sudovda[watchdog_begin:watchdog_end] + r'''
  return 1;
 }
 int main() {
  assert(create() && opens == 1 && g_watchdog_thread.active);
  assert(create() && opens == 1);
+ g_watchdog_running.store(false);
+ g_watchdog_failure_callback_pending.store(true);
+ assert(!create() && opens == 1); // A queued old failure must settle before reopening.
+ g_watchdog_failure_callback_pending.store(false);
+ assert(create() && opens == 2 && g_watchdog_running.load()); // Joinable but exited worker is replaced.
  g_watchdog_thread.active = false;
  can_open = false;
- assert(!create() && opens == 2);
+ assert(!create() && opens == 3);
+}
+'''
+
+
+
+sudovda_ping = function(sudovda, '  static bool start_ping_thread_impl(std::function<void()> failCb, std::stop_token stop_token) {')
+sudovda_worker = sudovda_ping[sudovda_ping.index('    // The startup token bounds setup.'):]
+watchdog_worker = common + r'''
+#include <atomic>
+#include <cstdint>
+#include <future>
+namespace util {
+template<class F> struct Guard {
+ F fn; bool active=true;
+ ~Guard(){if(active)fn();}
+ void disable(){active=false;}
+};
+template<class F> auto fail_guard(F fn){return Guard<F>{std::move(fn)};}
+}
+std::thread g_watchdog_thread;
+std::mutex g_watchdog_thread_mutex;
+std::atomic_bool g_watchdog_running{false},g_watchdog_stop_requested{false},g_watchdog_feed_requested{true};
+std::atomic<std::uint64_t> g_watchdog_feed_recovery_epoch{0};
+std::atomic_int closed{0},pings{0};
+constexpr int INVALID_HANDLE_VALUE=-1;
+bool within_grace_period(std::chrono::steady_clock::time_point){return true;}
+void CloseHandle(int handle){assert(handle==7);++closed;}
+bool PingDriver(int handle){assert(handle==7&&g_watchdog_running.load());++pings;g_watchdog_stop_requested.store(true);return true;}
+template<class... T> bool dispatch_watchdog_fail_cb(T&&...){return true;}
+bool start_feeder(){
+ auto failure_cb=std::make_shared<std::function<void()>>([]{});
+ const int ping_handle=7;
+ [[maybe_unused]] const std::uint64_t watchdog_generation=1;
+ const auto sleep_duration=std::chrono::milliseconds(0);
+''' + sudovda_worker + r'''
+int main(){
+ std::unique_lock publication_lock(g_watchdog_thread_mutex);
+ auto start=std::async(std::launch::async,[]{return start_feeder();});
+ const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(1);
+ while((closed.load()!=1||g_watchdog_running.load())&&std::chrono::steady_clock::now()<deadline)
+  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+ const bool completed=closed.load()==1&&!g_watchdog_running.load();
+ publication_lock.unlock();
+ assert(!start.get()&&completed&&g_watchdog_thread.joinable());
+ g_watchdog_thread.join();
+ assert(pings==1&&closed==1&&!g_watchdog_running.load());
 }
 '''
 
@@ -2138,7 +2191,7 @@ int main() {
 
 with tempfile.TemporaryDirectory(prefix='capture-launch-recovery-') as directory:
     directory = Path(directory)
-    for name, program in [('peer driver policy', peer_open), ('deadline timer', timer), ('override guard', override_guard), ('lease identity', lease_identity), ('watchdog admission', watchdog_admission), ('fallback preference', fallback_preference), ('classification', classification), ('WGC readiness', wgc_readiness), ('DXGI readiness', dxgi_readiness), ('frame-push readiness', frame_push_readiness), ('manual switch', manual_switch), ('duplication', duplication), ('recovery', recovery), ('abort cleanup', abort_cleanup), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
+    for name, program in [('peer driver policy', peer_open), ('deadline timer', timer), ('override guard', override_guard), ('lease identity', lease_identity), ('watchdog admission', watchdog_admission), ('watchdog worker', watchdog_worker), ('fallback preference', fallback_preference), ('classification', classification), ('WGC readiness', wgc_readiness), ('DXGI readiness', dxgi_readiness), ('frame-push readiness', frame_push_readiness), ('manual switch', manual_switch), ('duplication', duplication), ('recovery', recovery), ('abort cleanup', abort_cleanup), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
         source = directory / f'{name}.cpp'
         binary = directory / name
         source.write_text(program)
