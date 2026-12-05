@@ -243,6 +243,8 @@ int main() {
   config::target = "current";
   config::deferred_target = "deferred";
   check(config::runtime_output_name_override(true) == "current", "non-Windows getter ignores deferred state");
+  config::target.reset();
+  check(!config::runtime_output_name_override(true), "non-Windows getter has no implicit deferred output");
   index = 5;
   check(ensure_virtual_display_ready(names, index) && index == 0, "non-Windows clamps index");
   names.clear();
