@@ -108,6 +108,7 @@ class NativePipe:public INamedPipe {
  public:
  NativePipe(std::shared_ptr<State> s,bool d):state(std::move(s)),data(d){}
  bool send(std::span<const uint8_t>,int timeout) override {
+  if(!connected)return false;
   ++state->sends;if(data)++state->data_sends;else state->control_send_budget=timeout;state->operation(data?6:1,timeout);return !state->send_fail;
  }
  PipeResult receive(std::span<uint8_t> dst,size_t& bytes,int timeout) override {
