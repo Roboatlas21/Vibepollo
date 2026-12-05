@@ -117,7 +117,8 @@ namespace VDISPLAY_SUDOVDA {
     bool allow_pending_enumeration = false,
     bool replace_existing = true,
     bool preserve_peer_displays = false,
-    std::stop_token stop_token = {}
+    std::stop_token stop_token = {},
+    bool allow_driver_reinstall = false
   );
   bool removeVirtualDisplay(const GUID &guid);
   static bool remove_virtual_display_impl(
@@ -3429,7 +3430,7 @@ namespace VDISPLAY_SUDOVDA {
         // Device node is completely missing. Attempt to reinstall the driver
         // as a last resort before giving up (once per process lifetime).
         if (!allow_reinstall) {
-          BOOST_LOG(warning) << "SudoVDA device node is missing during cancellation-aware recovery; refusing to reinstall it automatically.";
+          BOOST_LOG(warning) << "SudoVDA device node is missing; automatic reinstall is disabled for this recovery attempt.";
           return false;
         }
         if (try_reinstall_sudovda_driver()) {
@@ -4696,7 +4697,8 @@ namespace VDISPLAY_SUDOVDA {
     bool allow_pending_enumeration,
     bool replace_existing,
     bool preserve_peer_displays,
-    std::stop_token stop_token
+    std::stop_token stop_token,
+    bool allow_driver_reinstall
   ) {
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(
       display_helper::borrow::helper_process().load(std::memory_order_acquire), [&] { return stop_token.stop_requested(); }
@@ -4720,7 +4722,7 @@ namespace VDISPLAY_SUDOVDA {
       allow_pending_enumeration,
       replace_existing,
       preserve_peer_displays,
-      !stop_token.stop_possible(),
+      allow_driver_reinstall || !stop_token.stop_possible(),
       stop_token
     );
   }

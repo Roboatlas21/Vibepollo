@@ -2315,6 +2315,10 @@ namespace nvhttp {
           }
           VDISPLAY::setWatchdogFeedingEnabled(true);
           const char *hdr_profile = launch_session->hdr_profile ? launch_session->hdr_profile->c_str() : nullptr;
+          // A verified fast fallback avoids native reinstall work. Normal
+          // recovery keeps the original repair policy while honoring cancellation.
+          const bool allow_driver_reinstall = physical_fallback &&
+            (!physical_fallback->fast_fallback || !physical_fallback->physical_capture_ready);
           auto display_info = VDISPLAY::createVirtualDisplay(
             display_uuid_source.c_str(),
             client_label.c_str(),
@@ -2331,7 +2335,8 @@ namespace nvhttp {
             !shared_mode,
             preserve_owned_peers || !remote_display_topology::instance().protected_remote_monitor_client_ids().empty(),
             launch_session->requested_resolution_only,
-            creation_stop ? creation_stop->token() : std::stop_token {}
+            creation_stop ? creation_stop->token() : std::stop_token {},
+            allow_driver_reinstall
           );
           if (display_info) {
             if (physical_fallback && !display_info->reused_existing) physical_fallback->created_virtual_display = true;

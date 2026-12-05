@@ -616,7 +616,8 @@ namespace VDISPLAY_SUDOVDA {
     bool allow_pending_enumeration,
     bool replace_existing,
     bool preserve_peer_displays,
-    std::stop_token stop_token
+    std::stop_token stop_token,
+    bool allow_driver_reinstall
   );
   void applyHdrProfileToOutput(const char *s_client_name, const char *s_hdr_profile, const char *s_device_id);
   void restorePhysicalHdrProfiles();
@@ -827,7 +828,8 @@ namespace VDISPLAY {
     bool replace_existing,
     bool preserve_peer_displays,
     bool requested_resolution_only,
-    std::stop_token stop_token
+    std::stop_token stop_token,
+    bool allow_driver_reinstall
   ) {
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(
       display_helper::borrow::helper_process().load(std::memory_order_acquire), [&] { return stop_token.stop_requested(); }
@@ -837,7 +839,7 @@ namespace VDISPLAY {
       return VDISPLAY_SUNSHINE::createVirtualDisplay(s_client_uid, s_client_name, s_hdr_profile, width, height, fps, guid, base_fps_millihz, framegen_refresh_active, framegen_refresh_multiplier, hdr_requested, allow_pending_enumeration, replace_existing, preserve_peer_displays, requested_resolution_only, stop_token);
     }
     if (requested_resolution_only) return std::nullopt;
-    return VDISPLAY_SUDOVDA::createVirtualDisplay(s_client_uid, s_client_name, s_hdr_profile, width, height, fps, guid, base_fps_millihz, framegen_refresh_active, framegen_refresh_multiplier, hdr_requested, allow_pending_enumeration, replace_existing, preserve_peer_displays, stop_token);
+    return VDISPLAY_SUDOVDA::createVirtualDisplay(s_client_uid, s_client_name, s_hdr_profile, width, height, fps, guid, base_fps_millihz, framegen_refresh_active, framegen_refresh_multiplier, hdr_requested, allow_pending_enumeration, replace_existing, preserve_peer_displays, stop_token, allow_driver_reinstall);
   }
 
   bool hasOwnedSunshineVirtualDisplays() {

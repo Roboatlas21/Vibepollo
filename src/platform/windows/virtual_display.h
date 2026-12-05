@@ -215,7 +215,8 @@ namespace VDISPLAY {
     bool replace_existing = true,
     bool preserve_peer_displays = false,
     bool requested_resolution_only = false,
-    std::stop_token stop_token = {}
+    std::stop_token stop_token = {},
+    bool allow_driver_reinstall = false
   );
 
   // Apply an HDR color profile to a physical output (best-effort).

@@ -2247,6 +2247,13 @@ int main() {
 persistence_start = sudovda.index('      const auto name_utf8 = result->display_name')
 persistence_end = sudovda.index('      if (!open_driver()) {', persistence_start)
 persistence_failure = sudovda[persistence_start:persistence_end]
+create_signature = '  std::optional<VirtualDisplayCreationResult> createVirtualDisplay('
+sudo_create = function(sudovda[sudovda.rindex(create_signature):], create_signature)
+router_source = (root / 'src/platform/windows/virtual_display.cpp').read_text()
+driver_create_router = function(router_source[router_source.rindex(create_signature):], create_signature)
+prepare_source = (root / 'src/nvhttp.cpp').read_text()
+repair_policy_start = prepare_source.index('          const bool allow_driver_reinstall = ')
+startup_reinstall_policy = prepare_source[repair_policy_start:prepare_source.index(';', repair_policy_start) + 1]
 peer_open = common + r'''
 enum class DRIVER_STATUS {OK,UNKNOWN,WATCHDOG_FAILED};
 namespace VDISPLAY {enum class DRIVER_SELECTION {SUDOVDA};}
@@ -2256,17 +2263,15 @@ namespace proc {
  void onVDisplayWatchdogFailed(){++foreign_closes;}
  void setVDisplayDriverStatus(DRIVER_STATUS value,VDISPLAY::DRIVER_SELECTION){status=value;}
 }
-bool reinstall=false,recover=false,feeding=false,can_start=true;
+bool reinstall=false,recover=false,feeding=false,can_start=true,missing_device_node=false;
 DRIVER_STATUS open_vdisplay_device_with_status(std::stop_token,bool install,bool recovery){
- reinstall=install;recover=recovery;return DRIVER_STATUS::OK;
+ reinstall=install;recover=recovery;return missing_device_node&&!install?DRIVER_STATUS::UNKNOWN:DRIVER_STATUS::OK;
 }
 bool start_ping_thread_impl(std::function<void()>,std::stop_token){return can_start;}
 int closed=0;
 void closeVDisplayDevice(){++closed;}
 void setWatchdogFeedingEnabled(bool enabled){feeding=enabled;}
-bool open(bool preserve_peer_displays) {
- const bool allow_reinstall=true;
- std::stop_token stop_token;
+bool open(bool preserve_peer_displays, bool allow_reinstall=true, std::stop_token stop_token={}) {
 ''' + function(sudovda, '    const auto open_driver = [&]') + r''';
  return open_driver();
 }
@@ -2293,7 +2298,47 @@ std::optional<int> persistence(bool preserve_peer_displays,bool reused_existing=
  }
  return std::nullopt;
 }
+using GUID=unsigned;
+using VirtualDisplayCreationResult=int;
+namespace display_helper::borrow {
+ struct process_t { bool load(std::memory_order = std::memory_order_seq_cst) const{return false;} };
+ process_t helper_process(){return {};}
+ struct native_mutation_scope_t {
+  template<class Cancel> static bool enter(bool,Cancel cancelled){return !cancelled();}
+ };
+}
+bool release_retained_ensure_display_for_stream(const char *,std::stop_token stop){return !stop.stop_requested();}
+int create_attempts=0;
+std::optional<int> create_virtual_display_with_stop(
+ const char *,const char *,const char *,uint32_t,uint32_t,uint32_t,const GUID &,uint32_t,
+ bool,int,std::optional<bool>,bool,bool,bool preserve,bool install,std::stop_token stop) {
+ ++create_attempts;
+ return open(preserve,install,stop)?std::optional<int>{1}:std::nullopt;
+}
+''' + sudo_create.replace('createVirtualDisplay(', 'create_sudo_display(', 1) + r'''
+namespace VDISPLAY_SUDOVDA {constexpr auto createVirtualDisplay=&create_sudo_display;}
+namespace VDISPLAY_SUNSHINE {template<class... Args> std::optional<int> createVirtualDisplay(Args...){return 2;}}
+bool sunshine_selected=false;
+bool use_sunshine_driver(){return sunshine_selected;}
+''' + driver_create_router + r'''
 int main() {
+ missing_device_node=true;
+ std::stop_source startup;
+ auto attempt=[&](bool fast,bool verified,bool preserve=false) {
+  struct fallback_t {bool fast_fallback,physical_capture_ready;} fallback{fast,verified};
+  const auto *physical_fallback=&fallback;
+''' + startup_reinstall_policy + r'''
+  return createVirtualDisplay("client","client",nullptr,1920,1080,60,GUID{42},0,false,1,
+                             std::nullopt,false,true,preserve,false,startup.get_token(),allow_driver_reinstall);
+ };
+ assert(!attempt(true,true)&&!reinstall); // Verified fast fallback avoids missing-device reinstall.
+ assert(attempt(false,true)&&reinstall&&recover); // Normal recovery keeps repair despite a token.
+ assert(attempt(true,false)&&reinstall); // Unverified physical capture cannot shorten virtual recovery.
+ assert(!attempt(false,true,true)&&!reinstall&&!recover); // Peers prohibit shared-adapter repair.
+ const auto before_cancel=create_attempts;
+ startup.request_stop();
+ assert(!attempt(false,true)&&create_attempts==before_cancel);
+ missing_device_node=false;
  assert(open(true)&&!reinstall&&!recover&&feeding);
  assert(open(false)&&reinstall&&recover&&feeding);
  can_start=false;
