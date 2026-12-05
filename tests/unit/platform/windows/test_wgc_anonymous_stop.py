@@ -165,7 +165,8 @@ struct DrainCheck { bool &done; ~DrainCheck(){check(done,"native timeout dispatc
 PipeResult drain_timed_out_read(bool completed, size_t &bytesRead){
 // RECEIVE_RESET
  auto _pipe=std::make_unique<int>(0), storage=std::make_unique<int>(0);
- struct Context { int *value; int *get(){return value;} int *event(){return value;} } ctx{storage.get()};
+ struct Context { int *value; int event_value=0; int *get(){return value;} int *event(){return &event_value;} } ctx{storage.get()};
+ check(ctx.event()!=ctx.get(),"wait event and overlapped operation are distinct");
  std::atomic_bool _connected{true};
  constexpr int timeout_ms=50;
  auto WaitForSingleObject=[&](int *event,int timeout){check(event==ctx.event()&&timeout==50,"read timeout uses the original wait");return WAIT_TIMEOUT;};
@@ -186,7 +187,8 @@ PipeResult drain_timed_out_read(bool completed, size_t &bytesRead){
 bool finish_timed_out_connection(bool completed) {
  bool _connected = false;
  auto _pipe=std::make_unique<int>(0), storage=std::make_unique<int>(0);
- struct Context { int *value; int *get(){return value;} int *event(){return value;} } ctx{storage.get()};
+ struct Context { int *value; int event_value=0; int *get(){return value;} int *event(){return &event_value;} } ctx{storage.get()};
+ check(ctx.event()!=ctx.get(),"wait event and overlapped operation are distinct");
  constexpr int milliseconds=50;
  auto WaitForSingleObject=[&](int *event,int timeout){check(event==ctx.event()&&timeout==50,"connection timeout uses the original wait");return WAIT_TIMEOUT;};
  bool drained=false;DrainCheck guard{drained};
