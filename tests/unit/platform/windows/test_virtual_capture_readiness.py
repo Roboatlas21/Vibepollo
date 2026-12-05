@@ -102,8 +102,8 @@ namespace display_device {
       output_state_e::active : output_state_e::missing;
   }
   auto active_display_name_for_device_id(const std::string &id) {
-    if (id == "virtual" || id == physical_name || (id == "physical-id-2" && !topology_available))
-      return std::optional<std::string>{};
+    if (id == "physical-id-2") return topology_available ? std::optional<std::string>{"physical-2"} : std::nullopt;
+    if (id == "virtual" || id == physical_name) return std::optional<std::string>{};
     if (id != "vdd-id") throw "unexpected capture target";
     return attached;
   }
@@ -241,13 +241,16 @@ int main() {
   check(!ensure_virtual_display_ready(names, index), "withdrawn VDD cannot authorize the other monitor");
   config::target = "physical-id-2";
   display_device::attached = "virtual";
-  names = {"physical-1", "physical-2", "virtual"};
+  const auto resolved_pin = display_device::active_display_name_for_device_id(*config::target);
+  check(resolved_pin == "physical-2", "capture refresh resolves its physical pin");
+  names = {resolved_pin.value()}; index = 0; // refresh_displays publishes only the resolved pin.
   config::deferred_target.reset(); // Physical publication clears deferred virtual state.
   VDISPLAY::classification_available = display_device::topology_available = false;
-  index = 1;
   check(!ensure_virtual_display_ready(names, index), "unclassified unpinned target waits without topology");
   config::physical_pin = true;
-  check(ensure_virtual_display_ready(names, index) && names.at(index) == "physical-2", "locked physical pin keeps its selected monitor");
+  check(ensure_virtual_display_ready(names, index) && index == 0 && names.at(index) == "physical-2", "locked physical pin keeps its selected monitor");
+  names.clear(); index = -1; // A failed refresh lookup cannot retain a stale selection.
+  check(!ensure_virtual_display_ready(names, index), "unresolved physical pin waits for capture refresh");
   VDISPLAY::classification_available = display_device::topology_available = true;
   config::physical_pin = platf::dxgi::secure = false;
   config::deferred_target.reset();
