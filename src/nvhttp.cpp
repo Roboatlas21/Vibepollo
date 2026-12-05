@@ -2559,20 +2559,20 @@ namespace nvhttp {
         std::optional<capture_deadline_stop_t> stop;
         if (physical_fallback) stop.emplace(deadline);
         std::string verified_output = *output;
-        const auto result = video::probe_capture(virtual_capture_config, std::nullopt,
+        auto result = video::probe_capture(virtual_capture_config, std::nullopt,
           stop ? std::optional {stop->token()} : std::nullopt, session->virtual_display_device_id, &verified_output);
         if (display_device::active_display_name_for_device_id(session->virtual_display_device_id) != verified_output) {
           // Reject a withdrawal or rename after the probe verified its output.
           return video::capture_probe_result_e::display_unavailable;
         }
         if (capture_shutdown_requested()) return no_frame;
+        if (capture_clock::now() >= deadline) result = no_frame;
         probed_virtual_output = verified_output;
         // During a desktop switch, the exact attached VDD can temporarily stop
         // producing frames. Runtime capture already uses DXGI until WGC can resume.
         retry_locked_display = physical_fallback &&
                                (!physical_attempted || !physical_fallback->display_apply_pending) &&
                                (result == capture_failed || result == no_frame) && platf::dxgi::is_secure_desktop_active();
-        if (capture_clock::now() >= deadline) return no_frame;
         return result;
       };
       // Only an attached secure-desktop target can defer a failed RTSP virtual

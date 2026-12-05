@@ -1173,6 +1173,12 @@ int main() {
  selected_output_lookup_delay = std::chrono::seconds(8);
  assert(run({ready, ready}, true, false, false, true, "selected-virtual", true));
  assert(std::count(calls.begin(), calls.end(), "create") == 1);
+ config::video.virtual_display_fast_fallback = false;
+ platf::dxgi::secure = true;
+ assert(run({ready}, true, false, false, true, "selected-virtual", true));
+ assert((calls == std::vector<std::string>{"capture"}) && config::output == "selected-virtual");
+ platf::dxgi::secure = false;
+ config::video.virtual_display_fast_fallback = true;
  selected_output_lookup_delay = std::chrono::milliseconds(0);
  rename_virtual_during_probe = true;
  assert(run_virtual({ready}));
