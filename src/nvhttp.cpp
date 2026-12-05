@@ -2841,7 +2841,7 @@ namespace nvhttp {
       const bool virtual_deadline_expired = virtual_requested && has_verified_physical && capture_clock::now() >= virtual_deadline;
       if (retry_locked_display && virtual_deadline_expired) {
         if (try_physical_fallback()) return true;
-        retry_locked_display = !physical_fallback->display_apply_pending &&
+        retry_locked_display = platf::dxgi::is_secure_desktop_active() && !physical_fallback->display_apply_pending &&
           display_device::active_display_name_for_device_id(session->virtual_display_device_id) == probed_virtual_output;
       }
       if (retry_locked_display) return true;
@@ -2971,7 +2971,7 @@ namespace nvhttp {
             if (try_physical_fallback()) return true;
             // Keep lock-screen retry only while the exact virtual target remains
             // attached and the unsuccessful fallback left no uncertain APPLY.
-            if (physical_fallback->display_apply_pending ||
+            if (!platf::dxgi::is_secure_desktop_active() || physical_fallback->display_apply_pending ||
                 display_device::active_display_name_for_device_id(session->virtual_display_device_id) != probed_virtual_output) {
               return false;
             }

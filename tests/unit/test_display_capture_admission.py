@@ -291,7 +291,8 @@ int main() {
   assert(!g_restore_expected);
   assert((fake::events == std::vector<std::string>{"apply", "hdr-restored", "verify", "retire-session", "applied"}));
   const DisplayApplyRequest restore_request {nullptr, {}, DisplayApplyAction::Revert};
-  for (auto policy : {ApplyRetryPolicy::StreamStart, ApplyRetryPolicy::Full}) for (bool write_attempted : {false, true}) {
+  for (auto policy : {ApplyRetryPolicy::StreamStart, ApplyRetryPolicy::Full})
+    for (bool write_attempted : {false, true}) for (bool write_succeeds : {false, true}) {
     namespace client = display_helper_integration::platf::display_helper_client;
     fake::reset();
     client::full_reverts = client::bounded_reverts = 0;
@@ -299,13 +300,13 @@ int main() {
     fake::write_attempted = write_attempted;
     const auto deadline = std::chrono::steady_clock::now() + 100ms;
     if (write_attempted) {
-      fake::applied = false; // Native write began, then failed with uncertain effects.
+      fake::applied = write_succeeds; // Cancellation can follow a completed or uncertain write.
       client::after_revert_write = [] { fake::cancelled = true; };
     } else {
       client::before_revert_write = [] { fake::cancelled = true; };
     }
-    assert(!apply(restore_request, &ticket, [] { return fake::cancelled; },
-                  policy, deadline));
+    const bool applied = apply(restore_request, &ticket, [] { return fake::cancelled; }, policy, deadline);
+    assert(applied == (policy == ApplyRetryPolicy::Full && write_attempted && write_succeeds));
     assert(client::full_reverts == 0 && client::bounded_reverts == 1 &&
            client::last_revert_deadline == deadline && fake::cancelled &&
            client::revert_observed_stop == !write_attempted);

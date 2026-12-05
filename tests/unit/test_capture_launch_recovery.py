@@ -744,6 +744,7 @@ bool creation_ok = true, apply_ok = true, cache_ok = true, encoder_ok = true;
 bool pending_virtual_guid = false, delay_recovery_device = false;
 bool lose_encoder_cache_during_probe = false;
 bool finish_recovery_probe_at_deadline = false;
+bool unlock_during_physical_probe = false;
 void apply_rtsp_framegen_refresh_policy(rtsp_stream::launch_session_t &, bool, bool) {}
 namespace platf {
 namespace dxgi { bool secure = false; bool is_secure_desktop_active() { return secure; } }
@@ -791,6 +792,7 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<platf
   assert(config.capture_source == capture_source_e::exact_output && config.capture_output);
   assert((adapter == platf::adapter_id_t{1, config.capture_output == "physical-name-2" ? 2u : 1u}));
   assert(stop.has_value());
+  if (unlock_during_physical_probe) platf::dxgi::secure = false;
   if (!physical_probe_times.empty()) {
    capture_clock::time += physical_probe_times.front();
    physical_probe_times.erase(physical_probe_times.begin());
@@ -1189,6 +1191,11 @@ int main() {
  startup_elapsed = std::chrono::milliseconds(4999);
  assert(run_with_desktop({no_frame, ready}) && last_physical_fallback);
  assert(config::physical_pin == "physical-2");
+ unlock_during_physical_probe = true;
+ assert(run_with_desktop({no_frame, capture_failed, capture_failed, ready}) && !last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "create") == 1 && video::results.empty());
+ unlock_during_physical_probe = false;
+ platf::dxgi::secure = true;
  lose_physical_after_sample = true;
  second_physical_active = false;
  physical_active = true;
@@ -1517,6 +1524,11 @@ int main() {
  platf::dxgi::secure = finish_recovery_probe_at_deadline = true;
  assert(run_with_desktop({no_frame, ready}) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "create") == 1 && video::results.empty());
+ unlock_during_physical_probe = true;
+ assert(!run_with_desktop({no_frame, capture_failed, no_frame, capture_failed}) && !last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "create") == 2 && video::results.empty());
+ unlock_during_physical_probe = false;
+ platf::dxgi::secure = true;
  config::video.virtual_display_fast_fallback = false;
  assert(run_with_desktop({no_frame}) && !last_physical_fallback);
  assert(last_recovery_deadline == capture_clock::time_point{8s} && video::results.empty());
