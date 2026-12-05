@@ -738,6 +738,7 @@ void applyHdrProfileToOutput(const char *, const char *profile, const char *id) 
 int creation_failures_remaining = 0;
 bool creation_ok = true, apply_ok = true, cache_ok = true, encoder_ok = true;
 bool pending_virtual_guid = false, delay_recovery_device = false;
+bool lose_encoder_cache_during_probe = false;
 void apply_rtsp_framegen_refresh_policy(rtsp_stream::launch_session_t &, bool, bool) {}
 namespace platf {
 namespace dxgi { bool secure = false; bool is_secure_desktop_active() { return secure; } }
@@ -800,6 +801,7 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<platf
   selected_output_probed = true;
  }
  auto result = results.front(); results.erase(results.begin());
+ if (std::exchange(lose_encoder_cache_during_probe, false)) cache_ok = false;
  if (result == capture_probe_result_e::ready && rename_virtual_during_probe &&
      config.capture_output == "selected-display") selected_display_renamed = true;
  if (result == capture_probe_result_e::ready && verified_output) {
@@ -1077,6 +1079,13 @@ int main() {
  assert((calls == std::vector<std::string>{"capture"}));
  display_helper_integration::helpers::request_available = true;
  initial_display_apply_attempted = true;
+ lose_encoder_cache_during_probe = true;
+ assert(run({ready, ready}, true, false, false, true, "", true) && !last_encoder_failed);
+ assert((calls == std::vector<std::string>{"capture", "encoder", "capture"}));
+ cache_ok = true; encoder_ok = false;
+ lose_encoder_cache_during_probe = true;
+ assert(!run({ready}, true, false, false, true, "", true) && last_encoder_failed);
+ cache_ok = encoder_ok = true;
  assert(run_virtual({ready}, ""));
  assert(video::first_probed_output == "selected-display" && config::output == "selected-virtual" && calls.size() == 1);
  selected_display_active = pending_virtual_guid = false;
@@ -1152,6 +1161,7 @@ int main() {
  assert(!run_with_desktop({ready}, false, true) && last_encoder_failed);
  assert(std::count(calls.begin(), calls.end(), "create") == 0);
  display_helper_integration::desktop = desktop_before_encoder_timeout;
+ cache_ok = true;
  platf::dxgi::secure = true;
  finish_probe_at_deadline = true;
  startup_elapsed = std::chrono::milliseconds(4999);

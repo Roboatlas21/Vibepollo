@@ -2804,8 +2804,8 @@ namespace nvhttp {
       auto initial = virtual_startup_failed ? display_unavailable :
                              (encoder_probe_failed ? encoder_unavailable : probe_session_capture(probe_deadline));
       if (capture_shutdown_requested()) return false;
-      if (startup_encoder_deferred && (initial == ready || allow_runtime_retry(initial)) && !video::has_successful_encoder_probe()) {
-        // Check the existing target first when setup spent the encoder's time.
+      if (physical_fallback && (initial == ready || allow_runtime_retry(initial)) && !video::has_successful_encoder_probe()) {
+        // A late target can invalidate the encoder cache checked before capture.
         // A late probe shares the independent recovery window.
         auto encoder_deadline = late_virtual_probe ?
           probe_started + display_helper_integration::kStreamStartApplyVerificationTimeout : virtual_deadline;
