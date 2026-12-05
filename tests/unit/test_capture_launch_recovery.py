@@ -1056,6 +1056,23 @@ int main() {
  exercise_initial_resume_apply(1, false, true); // An uncertain dispatched APPLY also arms it.
  apply_ok = true;
  using enum video::capture_probe_result_e;
+ using namespace std::chrono_literals;
+ config::video.virtual_display_fast_fallback = true;
+ for (bool succeeds : {false, true}) {
+  rtsp_stream::launch_session_t encoder_session;
+  encoder_session.virtual_display = true;
+  rtsp_physical_fallback_t fallback {capture_clock::time_point{8s}};
+  fallback.sampled = fallback.physical_capture_ready = true;
+  for (auto elapsed : {4999ms, 5000ms, 5001ms}) {
+   capture_clock::time = {}; calls.clear(); encoder_ok = succeeds;
+   next_encoder_elapsed = elapsed;
+   const auto result = probe_rtsp_startup_encoder(encoder_session, fallback);
+   assert(result.has_value() == (elapsed < 5000ms));
+   if (result) assert(*result == !succeeds);
+   assert(calls == std::vector<std::string>{"encoder"});
+  }
+ }
+ encoder_ok = true; capture_clock::time = {}; calls.clear();
  audio::display_change_hold_t audio;
  bool last_preapplied = false, last_physical_fallback = false, last_encoder_failed = false, last_revert_requested = false;
  unsigned last_identity_token = 0;

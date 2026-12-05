@@ -1781,10 +1781,11 @@ namespace nvhttp {
       if (!session.virtual_display && !session.virtual_display_failed) return video::probe_encoders();
       // Recovery will validate the encoder on the display it actually selects.
       if (session.virtual_display_failed && fallback.sampled && !fallback.fast_fallback) return std::nullopt;
-      capture_deadline_stop_t stop(fallback.virtual_deadline());
+      const auto deadline = fallback.virtual_deadline();
+      capture_deadline_stop_t stop(deadline);
       if (stop.token().stop_requested()) return std::nullopt;
       const auto result = video::probe_startup_encoder(stop.token());
-      return stop.token().stop_requested() ? std::nullopt : std::optional {result};
+      return stop.token().stop_requested() || capture_clock::now() >= deadline ? std::nullopt : std::optional {result};
     }
 
     void prepare_virtual_display_for_session(
