@@ -467,7 +467,9 @@ test('Windows offers physical fallback beside both streaming display selectors',
     const fallback = fields[index + 1];
     assert.equal(fallback.key, key);
     assert.equal(fallback.kind, 'boolean');
-    assert.equal(fallback.platform, 'windows');
+    assert.equal(matchesPlatform(fallback, 'windows'), true);
+    assert.equal(matchesPlatform(fallback, 'linux'), false);
+    assert.equal(matchesPlatform(fallback, 'macos'), false);
   }
 });
 
