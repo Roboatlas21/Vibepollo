@@ -57,6 +57,8 @@ production_replace_transport = extract_function(
     "std::shared_ptr<sunshine_driver::WindowsControlTransport> replace_control_transport(",
 )
 production_clear_transport = extract_function(SOURCE, "void clear_control_transport()")
+production_reset_transport = extract_function(SOURCE, "static void reset_control_transport(")
+production_lock_watchdog = extract_function(SOURCE, "static bool lock_watchdog_lifecycle(")
 production_luid_equal = extract_function(SOURCE, "bool luid_equal(const LUID &lhs, const LUID &rhs)")
 production_provenance_match = extract_function(
     SOURCE,
@@ -66,6 +68,13 @@ production_ping_start = extract_function(
     SOURCE,
     "static bool start_ping_thread_impl(\n    std::function<void()> failCb,",
 )
+production_dispatch_watchdog = extract_function(SOURCE, "void dispatch_watchdog_fail_cb(")
+production_start_ping = extract_function(SOURCE, "bool startPingThread(std::function<void()> failCb) {")
+production_open = extract_function(
+    SOURCE,
+    "static DRIVER_STATUS open_vdisplay_device_impl(std::stop_token stop_token, OpenRecoveryBehavior recovery_behavior) {",
+)
+production_open_loop = production_open[production_open.index("    while (true) {"):production_open.index("    sunshine_driver::ControlClient client")]
 production_catalog_preflight = "\n".join(
     extract_function(SOURCE, signature)
     for signature in (
@@ -85,7 +94,9 @@ PROGRAM = r'''
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <iostream>
+#include <latch>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -158,12 +169,13 @@ namespace sunshine_driver {
   struct device_info { std::wstring device_path; bool openable; };
   std::vector<device_info> enumerate_control_devices(std::uint32_t *error);
   open_result open_first_control_device();
-  struct feed_result { bool ok() const { return true; } int status = 0; unsigned long native_error = 0; };
+  int feed_calls = 0, feed_failures = 0;
+  struct feed_result { bool successful; bool ok() const { return successful; } int status = 0; unsigned long native_error = 0; };
   struct LeaseRequest { std::uint64_t lease_id = 0; std::uint32_t requested_timeout_ms = 0; };
   struct ControlClient {
     WindowsControlTransport &transport;
     explicit ControlClient(WindowsControlTransport &value): transport(value) {}
-    feed_result feed_lease(const LeaseRequest &) { return {}; }
+    feed_result feed_lease(const LeaseRequest &) { return {++feed_calls > feed_failures}; }
   };
 }
 
@@ -187,6 +199,9 @@ namespace VDISPLAY_SUNSHINE {
     void setVDisplayDriverStatus(DRIVER_STATUS value, DRIVER_SELECTION selected) {
       status.store(value);
       selection.store(selected);
+    }
+    void markVDisplayDriverReadyIfUnknown(DRIVER_SELECTION selected) {
+      if (status.load() == DRIVER_STATUS::UNKNOWN) setVDisplayDriverStatus(DRIVER_STATUS::OK, selected);
     }
     std::atomic<DRIVER_STATUS> &vDisplayDriverStatus = status;
     std::atomic<DRIVER_SELECTION> &vDisplayDriverSelection = selection;
@@ -214,12 +229,14 @@ namespace VDISPLAY_SUNSHINE {
   std::atomic_bool g_watchdog_stop_requested {false};
   std::atomic<std::int64_t> g_watchdog_grace_deadline_ns {0};
   std::uint64_t g_watchdog_wake_generation = 0;
+  std::atomic_bool g_watchdog_failure_callback_pending {false};
   bool g_watchdog_start_in_progress = false;
   constexpr auto WATCHDOG_INIT_GRACE = 30s;
   constexpr std::uint32_t DRIVER_LEASE_TIMEOUT_MS = 30000;
   int next_transport_id = 1;
   int device_open_count = 0;
   bool open_succeeds = true;
+  std::stop_source *cancel_while_opening_device = nullptr;
   bool opened_transport_responsive = true;
   bool requested_resolution_catalog_supported = true;
   int requested_resolution_catalog_checks = 0;
@@ -230,7 +247,7 @@ namespace VDISPLAY_SUNSHINE {
   int adapter_recoveries = 0;
   bool shared_catalog_allowed = true;
   int device_count = 1;
-  bool lease_owned = false;
+  std::atomic_bool lease_owned {false};
 
   namespace VDISPLAY::catalog_policy {
     enum class inspection { unknown, absent, matches, replace_owned };
@@ -264,7 +281,9 @@ namespace VDISPLAY_SUNSHINE {
   std::shared_ptr<Transport> replace_control_transport(std::unique_ptr<Transport> replacement);
   void clear_control_transport();
 
+  std::stop_source *cancel_while_checking_transport = nullptr;
   bool driver_transport_responsive(Transport *transport) {
+    if (cancel_while_checking_transport) cancel_while_checking_transport->request_stop();
     return transport && transport->valid() && transport->is_responsive;
   }
   void stop_watchdog_thread() {
@@ -290,27 +309,44 @@ namespace VDISPLAY_SUNSHINE {
   }
   std::int64_t steady_ticks_from_time(std::chrono::steady_clock::time_point) { return 1; }
   bool within_grace_period(std::chrono::steady_clock::time_point) { return false; }
-  bool wait_for_watchdog_state_change(std::chrono::milliseconds, std::uint64_t &) { return true; }
+  std::function<bool()> check_watchdog_wait;
+  bool wait_for_watchdog_state_change(std::chrono::milliseconds, std::uint64_t &) {
+    return check_watchdog_wait ? check_watchdog_wait() : true;
+  }
+  std::stop_source *cancel_waiting_watchdog = nullptr;
+  bool wait_for_monitor_stop(std::stop_token token, std::chrono::steady_clock::duration) {
+    if (cancel_waiting_watchdog) cancel_waiting_watchdog->request_stop();
+    return token.stop_requested();
+  }
   void log_control_failure(std::string_view, int, unsigned long) {}
-  void dispatch_watchdog_fail_cb(std::shared_ptr<const std::function<void()>>) {}
+  struct failure_callbacks_t {
+    std::function<void(std::stop_token)> pending;
+    bool start(const char *, std::function<void(std::stop_token)> callback) { pending = std::move(callback); return true; }
+  } failure_callbacks;
+  auto &watchdog_failure_callbacks() { return failure_callbacks; }
+  void closeVDisplayDevice();
+''' + production_dispatch_watchdog + r'''
 
   struct Lease { std::uint64_t lease_id = 1; };
-  struct LeaseTracker { std::vector<Lease> all() const { return lease_owned ? std::vector<Lease>{{}} : std::vector<Lease>{}; } };
+  struct LeaseTracker { std::vector<Lease> all() const { return lease_owned.load() ? std::vector<Lease>{{}} : std::vector<Lease>{}; } };
   LeaseTracker &driver_lease_tracker() { static LeaseTracker tracker; return tracker; }
 
-  DRIVER_STATUS open_vdisplay_device_with_status(std::stop_token, OpenRecoveryBehavior behavior) {
+  std::stop_source *cancel_during_reopen = nullptr;
+  DRIVER_STATUS open_vdisplay_device_with_status(std::stop_token stop, OpenRecoveryBehavior behavior) {
+    if (cancel_during_reopen) cancel_during_reopen->request_stop();
+    if (stop.stop_requested()) return DRIVER_STATUS::FAILED;
     if (behavior == OpenRecoveryBehavior::recover_driver) ++adapter_recoveries;
-    if (!open_succeeds) {
-      proc::setVDisplayDriverStatus(DRIVER_STATUS::FAILED, DRIVER_SELECTION::VIBESHINE);
-      return DRIVER_STATUS::FAILED;
-    }
-    auto opened = sunshine_driver::open_first_control_device();
-    auto transport = replace_control_transport(std::move(opened.transport));
-    proc::setVDisplayDriverStatus(
-      transport ? DRIVER_STATUS::OK : DRIVER_STATUS::FAILED,
-      DRIVER_SELECTION::VIBESHINE
-    );
-    return transport ? DRIVER_STATUS::OK : DRIVER_STATUS::FAILED;
+    const auto status = [&] {
+      const auto stop_token = stop;
+      const auto recovery_behavior = behavior;
+      std::shared_ptr<Transport> transport;
+      std::uint32_t retryInterval = 20;
+      bool attempted_recovery = false;
+''' + production_open_loop + r'''
+      return transport ? DRIVER_STATUS::OK : DRIVER_STATUS::FAILED;
+    }();
+    proc::setVDisplayDriverStatus(status, DRIVER_SELECTION::VIBESHINE);
+    return status;
   }
 
   struct RecoveryParams {
@@ -342,7 +378,7 @@ namespace VDISPLAY_SUNSHINE {
   }
   bool monitor_should_abort(const RecoveryMonitorState &state, std::stop_token token) { return state.abort || token.stop_requested(); }
   void setWatchdogFeedingEnabled(bool) {}
-  bool remove_virtual_display_impl(GUID, bool, std::stop_token) { return true; }
+  bool remove_virtual_display_impl(GUID, bool, std::stop_token, bool = false) { return true; }
 
   struct VirtualDisplayCreationResult {
     std::optional<std::wstring> display_name {L"\\\\.\\DISPLAY9"};
@@ -377,7 +413,7 @@ namespace VDISPLAY_SUNSHINE {
   }
 ''' + production_ensure_declaration + r'''
   static bool start_ping_thread_impl(std::function<void()>, std::stop_token, OpenRecoveryBehavior);
-''' + production_attempt + production_ensure + production_catalog_preflight + production_luid_equal + production_provenance_match + production_ping_start + r'''
+''' + production_attempt + production_reset_transport + production_lock_watchdog + production_ensure + production_catalog_preflight + production_luid_equal + production_provenance_match + production_ping_start + production_start_ping + r'''
 
   void reset_fixture() {
     stop_watchdog_thread();
@@ -451,6 +487,159 @@ namespace VDISPLAY_SUNSHINE {
           "watchdog ping opens its own handle");
     check(control_transport_snapshot() == original,
           "opening the independent ping handle leaves shared transport unchanged");
+  }
+
+  void test_ping_cancels_while_waiting_for_recovery() {
+    reset_fixture();
+    std::unique_lock lock(g_watchdog_lifecycle_mutex);
+    std::stop_source cancellation;
+    cancel_waiting_watchdog = &cancellation;
+    auto startup = std::async(std::launch::async, [&] {
+      return start_ping_thread_impl([] {}, cancellation.get_token(), OpenRecoveryBehavior::transport_only);
+    });
+    const bool finished_while_locked = startup.wait_for(1s) == std::future_status::ready;
+    lock.unlock();
+    const bool started = startup.get();
+    cancel_waiting_watchdog = nullptr;
+    check(finished_while_locked && !started && cancellation.stop_requested() && device_open_count == 0,
+          "cancelled watchdog startup leaves the contended recovery lock and driver untouched");
+  }
+
+  struct live_peer_feeder_t {
+    int previous_feeds = sunshine_driver::feed_calls;
+    int waits = 0;
+    bool same_thread = false;
+    std::thread::id feeder_thread;
+    std::promise<void> first_feed, release_worker, next_feed;
+    std::shared_future<void> started = first_feed.get_future().share();
+    std::shared_future<void> released = release_worker.get_future().share();
+    std::shared_future<void> continued = next_feed.get_future().share();
+    live_peer_feeder_t() {
+      lease_owned = true;
+      check_watchdog_wait = [this] {
+        if (++waits == 1) {
+          feeder_thread = std::this_thread::get_id();
+          first_feed.set_value();
+          while (!g_watchdog_stop_requested.load() && released.wait_for(10ms) != std::future_status::ready) {}
+          return g_watchdog_stop_requested.load();
+        }
+        same_thread = std::this_thread::get_id() == feeder_thread;
+        next_feed.set_value();
+        return true;
+      };
+    }
+    void await_first_feed() { check(started.wait_for(1s) == std::future_status::ready, "peer feeder is alive before cancellation"); }
+    void finish() {
+      release_worker.set_value();
+      const bool fed_again = continued.wait_for(1s) == std::future_status::ready;
+      stop_watchdog_thread();
+      check_watchdog_wait = {};
+      check(fed_again && same_thread && sunshine_driver::feed_calls == previous_feeds + 2,
+            "the same peer watchdog feeds again after cancellation");
+    }
+  };
+
+  void test_cancelled_reopen_preserves_peer_watchdog() {
+    reset_fixture();
+    auto original = replace_control_transport(std::make_unique<Transport>(Transport {1, true, true, 0}));
+    live_peer_feeder_t live;
+    check(start_ping_thread_impl([] {}, {}, OpenRecoveryBehavior::transport_only), "peer watchdog starts");
+    live.await_first_feed();
+    const auto watchdog = g_watchdog_transport;
+    lease_owned = true;
+    g_watchdog_feed_requested.store(true);
+    original->is_responsive = false;
+    std::stop_source cancellation;
+    cancel_during_reopen = &cancellation;
+    const bool reopened = ensure_control_transport_responsive("fixture", cancellation.get_token(), OpenRecoveryBehavior::transport_only);
+    cancel_during_reopen = nullptr;
+    check(!reopened && !control_transport_snapshot(), "cancelled reopen drops the stale control transport");
+    check(g_watchdog_transport == watchdog && g_watchdog_feed_requested.load(), "cancelled reopen preserves the peer watchdog");
+    check(ensure_control_transport_responsive("fixture", {}, OpenRecoveryBehavior::transport_only) &&
+            g_watchdog_transport == watchdog && g_watchdog_feed_requested.load(),
+          "successful reopen retains the independent peer watchdog");
+    live.finish();
+  }
+
+  void test_cancelled_ping_replacement_keeps_existing_feeder() {
+    reset_fixture();
+    replace_control_transport(std::make_unique<Transport>(Transport {1, true, true, 0}));
+    live_peer_feeder_t live;
+    check(start_ping_thread_impl([] {}, {}, OpenRecoveryBehavior::transport_only), "peer feeder starts");
+    live.await_first_feed();
+    const auto watchdog = g_watchdog_transport;
+    lease_owned = true;
+    g_watchdog_feed_requested.store(true);
+    std::stop_source cancellation;
+    cancel_while_opening_device = &cancellation;
+    const bool replaced = start_ping_thread_impl([] {}, cancellation.get_token(), OpenRecoveryBehavior::transport_only);
+    cancel_while_opening_device = nullptr;
+    check(!replaced && g_watchdog_transport == watchdog && g_watchdog_feed_requested.load(),
+          "cancellation during replacement preserves the active feeder");
+    live.finish();
+  }
+
+  void test_replacement_failure_retains_existing_feeder() {
+    reset_fixture();
+    const auto original = replace_control_transport(std::make_unique<Transport>(Transport {1, true, true, 0}));
+    lease_owned = true;
+    const int previous_feeds = sunshine_driver::feed_calls;
+    std::promise<void> first_feed, release_worker, next_feed;
+    auto started_feeding = first_feed.get_future();
+    auto replacement_finished = release_worker.get_future();
+    auto continued_feeding = next_feed.get_future();
+    int feed_waits = 0;
+    check_watchdog_wait = [&] {
+      if (++feed_waits == 1) {
+        first_feed.set_value();
+        while (!g_watchdog_stop_requested.load() && replacement_finished.wait_for(10ms) != std::future_status::ready) {}
+        return g_watchdog_stop_requested.load();
+      }
+      next_feed.set_value();
+      return true;
+    };
+    check(startPingThread([] {}), "feeder starts before replacement");
+    check(started_feeding.wait_for(1s) == std::future_status::ready, "initial feeder reaches the lease feed loop");
+    const auto watchdog = g_watchdog_transport;
+    open_succeeds = false;
+    bool process_callback_installed = false;
+    check(startPingThread([&] { process_callback_installed = true; }) && g_watchdog_transport == watchdog && control_transport_snapshot() == original,
+          "failed replacement can continue with the existing watchdog and control transport");
+    copy_watchdog_fail_cb()();
+    check(process_callback_installed, "failed replacement still registers the new process callback");
+    release_worker.set_value();
+    const bool fed_after_replacement = continued_feeding.wait_for(1s) == std::future_status::ready;
+    stop_watchdog_thread();
+    check(fed_after_replacement && sunshine_driver::feed_calls == previous_feeds + 2, "original watchdog feeds a lease after replacement fails");
+    check_watchdog_wait = {};
+    check(!startPingThread([] {}), "failed startup reports failure without an existing watchdog");
+  }
+
+  void test_cancel_after_control_open_does_not_publish_transport() {
+    reset_fixture();
+    const auto original = replace_control_transport(std::make_unique<Transport>(Transport {1, true, true, 0}));
+    check(startPingThread([] {}), "peer feeder starts before replacing unhealthy control transport");
+    const auto watchdog = g_watchdog_transport;
+    original->is_responsive = false;
+    const int opens = device_open_count;
+    std::stop_source cancellation;
+    cancel_while_opening_device = &cancellation;
+    const bool ready = ensure_control_transport_responsive("fixture", cancellation.get_token(), OpenRecoveryBehavior::transport_only);
+    cancel_while_opening_device = nullptr;
+    check(!ready && cancellation.stop_requested() && device_open_count == opens + 1 && !control_transport_snapshot(),
+          "cancellation after open leaves the new control transport unpublished");
+    check(g_watchdog_transport == watchdog, "cancellation after open keeps the independent feeder");
+  }
+
+  void test_cancelled_health_check_keeps_cached_transport() {
+    reset_fixture();
+    auto cached = replace_control_transport(std::make_unique<Transport>(Transport {1, true, false, 0}));
+    std::stop_source cancellation;
+    cancel_while_checking_transport = &cancellation;
+    const bool reopened = ensure_control_transport_responsive("fixture", cancellation.get_token());
+    cancel_while_checking_transport = nullptr;
+    check(!reopened && control_transport_snapshot() == cached && cached->cancelled == 0,
+          "cancellation during transport health check leaves the cached handle in place");
   }
 
   void test_unhealthy_recovery_reopens_and_recreates_for_stale_provenance() {
@@ -623,6 +812,12 @@ namespace VDISPLAY_SUNSHINE {
     });
     test_healthy_recovery_preserves_transport_provenance();
     test_ping_open_does_not_replace_shared_transport();
+    test_ping_cancels_while_waiting_for_recovery();
+    test_cancelled_reopen_preserves_peer_watchdog();
+    test_cancelled_ping_replacement_keeps_existing_feeder();
+    test_cancelled_health_check_keeps_cached_transport();
+    test_replacement_failure_retains_existing_feeder();
+    test_cancel_after_control_open_does_not_publish_transport();
     test_unhealthy_recovery_reopens_and_recreates_for_stale_provenance();
     test_same_transport_with_changed_luid_still_recreates();
     test_health_gate_preserves_healthy_transport();
@@ -651,6 +846,7 @@ namespace sunshine_driver {
     auto transport = std::make_unique<WindowsControlTransport>();
     transport->id = next_transport_id++;
     transport->is_responsive = opened_transport_responsive;
+    if (cancel_while_opening_device) cancel_while_opening_device->request_stop();
     return {std::move(transport)};
   }
 }

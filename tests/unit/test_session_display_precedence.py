@@ -372,6 +372,17 @@ int main() {
    }
  }
  namespace Policy = display_helper_integration::request_policy;
+ {
+   const auto fallback = Policy::evaluate({
+     .configuration_option = Policy::ConfigurationOption::EnsureActive,
+     .virtual_display_failed = true,
+     .hdr_profile_selected = true,
+   });
+   ++count;
+   if (!fallback.dispatch || !fallback.apply_hdr_profile_to_physical) {
+     std::cerr << "FAIL physical fallback lost its layout or HDR profile\n"; ++failed;
+   }
+ }
  for (const auto layout : {Layout::extended, Layout::extended_primary, Layout::extended_isolated, Layout::extended_primary_isolated}) {
    app = {}; app.virtual_display_layout_override = layout;
    auto session = assemble({}, app, {});

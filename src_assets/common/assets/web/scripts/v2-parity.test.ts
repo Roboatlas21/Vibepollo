@@ -456,6 +456,21 @@ test('server command rows round-trip for the Vibepollo editor', () => {
   ]);
 });
 
+test('Windows offers physical fallback beside both streaming display selectors', () => {
+  const key = 'virtual_display_fast_fallback';
+  assert.equal(settingsDefaults[key], true);
+  const groups = settingsCategories.flatMap((category) => category.groups);
+  for (const id of ['everyday_display', 'display_virtual']) {
+    const fields = groups.find((group) => group.id === id)!.fields;
+    const index = fields.findIndex((field) => field.key === 'virtual_display_mode');
+    assert.ok(index >= 0);
+    const fallback = fields[index + 1];
+    assert.equal(fallback.key, key);
+    assert.equal(fallback.kind, 'boolean');
+    assert.equal(fallback.platform, 'windows');
+  }
+});
+
 test('macOS exposes paused display retention with the backend default', () => {
   const fields = settingsCategories.flatMap((category) => category.groups.flatMap((group) => group.fields));
   const field = fields.find((candidate) => candidate.key === 'virtual_display_keep_while_paused');

@@ -241,21 +241,22 @@ namespace {
     return true;
   }
 
-  void maybe_queue_deferred_resolution_apply(
+  bool maybe_queue_deferred_resolution_apply(
     const display_helper_integration::DisplayApplyRequest &request,
     bool allow_resolution_deferral
   ) {
     if (!allow_resolution_deferral) {
-      return;
+      return false;
     }
     if (!should_defer_resolution_apply(request)) {
-      return;
+      return false;
     }
     bool expected = true;
     if (!cold_start_resolution_deferral_armed().compare_exchange_strong(expected, false)) {
-      return;
+      return false;
     }
     queue_deferred_resolution_apply(request);
+    return true;
   }
 
   bool user_session_ready() {
@@ -2353,11 +2354,10 @@ namespace display_helper_integration {
       if (startup_deadline == std::chrono::steady_clock::time_point {}) {
         startup_deadline = std::chrono::steady_clock::now() + verification_timeout;
       }
-      // Publish the budget before any helper work so the capture thread's own
-      // post-APPLY settling waits share this deadline rather than starting a
-      // fresh window after it has expired. An unbounded APPLY clears it.
+      // Share the deadline with capture for a session-backed APPLY. A physical
+      // replacement topology leaves the new capture its own settling window.
       g_stream_start_deadline_us.store(
-        retry_policy == ApplyRetryPolicy::StreamStart ?
+        retry_policy == ApplyRetryPolicy::StreamStart && request.session ?
           std::chrono::duration_cast<std::chrono::microseconds>(startup_deadline.time_since_epoch()).count() :
           0,
         std::memory_order_release
@@ -2398,14 +2398,22 @@ namespace display_helper_integration {
           return false;
         }
         BOOST_LOG(info) << "Display helper: sending REVERT request (builder).";
-        const bool ok =
-          retry_policy == ApplyRetryPolicy::StreamStart ?
-            platf::display_helper_client::send_revert_within(
-              {},
-              startup_deadline,
-              startup_cancellation_predicate
-            ) :
-            platf::display_helper_client::send_revert();
+        bool ok;
+        bool write_attempted = false;
+        if (retry_policy == ApplyRetryPolicy::StreamStart) {
+          ok = platf::display_helper_client::send_revert_within(
+            {}, startup_deadline, startup_cancellation_predicate, &write_attempted
+          );
+        } else {
+          ok = platf::display_helper_client::send_revert({}, nullptr, &write_attempted);
+        }
+        if (verification_ticket) verification_ticket->mutation_possible = write_attempted;
+        if (ok || write_attempted) {
+          // A possibly dispatched restore needs its own generation even without a status ticket.
+          g_restore_generation.fetch_add(1, std::memory_order_acq_rel);
+          g_last_revert_us.store(now_steady_us(), std::memory_order_relaxed);
+          g_restore_expected.store(true, std::memory_order_relaxed);
+        }
         BOOST_LOG(info) << "Display helper: REVERT dispatch result=" << (ok ? "true" : "false");
         clear_active_session();
         return ok;
@@ -2508,7 +2516,8 @@ namespace display_helper_integration {
           &connection_generation,
           startup_cancellation_predicate,
           static_cast<int>(remaining_apply_budget.count()),
-          shutdown_class_caller);
+          shutdown_class_caller,
+          verification_ticket ? &verification_ticket->mutation_possible : nullptr);
         BOOST_LOG(info) << "Display helper: APPLY dispatch result=" << (ok ? "true" : "false");
         if (ok && startup_cancellation_predicate()) {
           BOOST_LOG(debug) << "Display helper: APPLY completion was cancelled before its session state was published.";
@@ -2550,13 +2559,16 @@ namespace display_helper_integration {
         if (!ok && allow_resolution_deferral && request.session && platf::is_lock_screen_active()) {
           BOOST_LOG(info) << "Display helper: APPLY failed during lock screen; queuing deferred apply for retry after unlock.";
           queue_deferred_resolution_apply(request);
+          if (verification_ticket) verification_ticket->mutation_possible = true;
         }
         return ok;
       }
 
       if (system_no_user_session) {
         BOOST_LOG(warning) << "Display helper: helper unavailable in SYSTEM context without user session; skipping in-process APPLY fallback.";
-        maybe_queue_deferred_resolution_apply(request, allow_resolution_deferral);
+        if (maybe_queue_deferred_resolution_apply(request, allow_resolution_deferral) && verification_ticket) {
+          verification_ticket->mutation_possible = true;
+        }
         return false;
       }
 
@@ -2576,6 +2588,7 @@ namespace display_helper_integration {
         return false;
       }
 
+      if (verification_ticket) verification_ticket->mutation_possible = true;
       const auto apply_result = apply_in_process(request);
       if (apply_result != display_device::SettingsManagerInterface::ApplyResult::Ok) {
         if (apply_result == display_device::SettingsManagerInterface::ApplyResult::ApiTemporarilyUnavailable) {
@@ -2697,6 +2710,7 @@ namespace display_helper_integration {
     ApplyRetryPolicy retry_policy,
     std::chrono::steady_clock::time_point startup_deadline,
     const bool shutdown_class_caller) {
+    if (verification_ticket) verification_ticket->mutation_possible = false;
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(false);
     if (!borrowed_output_mutation) return false;
     const auto verification_timeout =
@@ -2744,6 +2758,9 @@ namespace display_helper_integration {
       startup_deadline,
       shutdown_class_caller
     );
+    if (verification_ticket && retry_policy == ApplyRetryPolicy::StreamStart) {
+      verification_ticket->mutation_possible = capture_ticket.mutation_possible;
+    }
     if (!applied) return false;
     if (retry_policy == ApplyRetryPolicy::StreamStart) {
       // Legacy APPLY success already includes verification. V2 also returns a
@@ -2756,6 +2773,13 @@ namespace display_helper_integration {
       }
       if (startup_cancellation_predicate()) return false;
       if (verification_ticket) *verification_ticket = *ticket;
+      if (!request.session && request.action == DisplayApplyAction::Apply) {
+        // Retire the old virtual descriptor only after the physical replacement
+        // verifies. A later watchdog must not reapply the old target.
+        clear_active_session();
+        g_restore_expected.store(false, std::memory_order_relaxed);
+        note_successful_apply();
+      }
     }
     return true;
   }
@@ -2993,7 +3017,8 @@ namespace display_helper_integration {
 
   bool snapshot_current_display_state(
     std::function<bool()> cancellation_predicate,
-    const std::chrono::steady_clock::time_point operation_deadline) {
+    const std::chrono::steady_clock::time_point operation_deadline,
+    const bool require_completion) {
     std::unique_lock<std::mutex> execution_lock(pending_apply_execution_mutex(), std::defer_lock);
     if (!lock_pending_apply_execution(execution_lock, cancellation_predicate, operation_deadline)) {
       return false;
@@ -3023,7 +3048,7 @@ namespace display_helper_integration {
     // not from a configuration value that may have changed while a helper was
     // being reused. An unknown connection dispatches in pipe order; APPLY has
     // its own pre-apply baseline fallback if that snapshot is not yet saved.
-    const bool bounded =
+    const bool bounded = require_completion ||
       operation_deadline != std::chrono::steady_clock::time_point::max();
     const bool v2_helper =
       !bounded &&
@@ -3033,7 +3058,8 @@ namespace display_helper_integration {
         platf::display_helper_client::send_snapshot_current_within(
           payload,
           operation_deadline,
-          cancellation_predicate
+          cancellation_predicate,
+          require_completion
         ) :
         (v2_helper ?
            platf::display_helper_client::send_snapshot_current_and_wait(payload) :

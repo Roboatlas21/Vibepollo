@@ -76,6 +76,7 @@ extern "C" {
   #include "src/platform/windows/display.h"
   #include "src/platform/windows/display_helper_integration.h"
   #include "src/platform/windows/display_vram.h"
+  #include "src/platform/windows/ipc/misc_utils.h"
   #include "src/platform/windows/misc.h"
   #include "src/platform/windows/rtx_hdr_runtime.h"
   #include "src/platform/windows/virtual_display.h"
@@ -168,6 +169,9 @@ namespace video {
 
 #ifdef _WIN32
     bool should_prefer_virtual_display() {
+      if (config::runtime_physical_capture_output()) {
+        return false;
+      }
       if (platf::is_lock_screen_active() && VDISPLAY::has_active_physical_display()) {
         return false;
       }
@@ -308,6 +312,29 @@ namespace video {
       static thread_local std::chrono::steady_clock::time_point wait_start {};
       static thread_local std::string pending_virtual_name;
 
+      // Duplication enumeration can omit an attached VDD on the secure desktop.
+      // Keep opening the session's exact device through the normal DXGI path.
+      if (allow_process_display_preference && platf::dxgi::is_secure_desktop_active()) {
+        const auto target = config::runtime_output_name_override();
+        if (target && !target->empty() && !config::runtime_physical_capture_output() &&
+            VDISPLAY::is_any_managed_virtual_display_output(*target) == true) {
+          wait_start = {};
+          pending_virtual_name.clear();
+          auto output = display_device::active_display_name_for_device_id(*target);
+          if (!output) {
+            const auto device_id = VDISPLAY::resolveActiveVirtualDisplayDeviceId(*target, {}, false);
+            if (device_id) output = display_device::active_display_name_for_device_id(*device_id);
+            if (!output) return false;
+          }
+          const auto match = std::find_if(display_names.begin(), display_names.end(), [&](const auto &name) {
+            return boost::iequals(name, *output);
+          });
+          display_index = static_cast<int>(std::distance(display_names.begin(), match));
+          if (match == display_names.end()) display_names.push_back(*output);
+          return true;
+        }
+      }
+
       if (display_names.empty()) {
         display_index = 0;
         wait_start = {};
@@ -429,6 +456,7 @@ namespace video {
       std::string display_name;
       std::optional<platf::adapter_id_t> required_adapter;
       probe_adapter_identity_t adapter_identity;
+      bool pinned_physical_output_missing = false;
     };
 
     struct EncoderProbeCacheState {
@@ -482,6 +510,16 @@ namespace video {
     probe_target_t resolve_probe_target(const bool materialize_capture_output = true,
                                         safe::signal_t *shutdown = nullptr) {
 #ifdef _WIN32
+      if (const auto pin = config::runtime_physical_capture_output()) {
+        const auto name = display_device::active_display_name_for_device_id(*pin);
+        if (name) {
+          if (const auto adapter = platf::resolve_output_adapter(*name)) {
+            return {*name, adapter_id_from_luid(*adapter.luid), {luid_cache_identity(*adapter.luid), "physical-capture-pin", true}};
+          }
+        }
+        return {{}, std::nullopt, {"", "physical-capture-pin-unavailable", false}, true};
+      }
+
       std::optional<LUID> pending_virtual_display_adapter_hint;
       bool pending_virtual_display_adapter_hint_ready_for_verification = false;
       {
@@ -2886,7 +2924,11 @@ namespace video {
   }
 #endif
 
-  static std::optional<int> probe_encoders_impl(safe::signal_t *shutdown);
+  static std::optional<int> probe_encoders_impl(
+    safe::signal_t *shutdown,
+    std::optional<platf::adapter_id_t> physical_adapter = std::nullopt,
+    bool wait_for_probe = false
+  );
 
   advertised_encoder_capabilities_t advertised_encoder_capabilities(
     const bool probe_before_negative,
@@ -2952,18 +2994,16 @@ namespace video {
     int max_attempts = 2;
     std::chrono::milliseconds base_delay = 200ms;
 #ifdef _WIN32
-    // The extended ladder only exists for the window right after an APPLY, and a
-    // bounded stream start has to spend that window inside the same budget the
-    // client's first-video deadline uses. Outside the window nothing changes.
+    // Share a live APPLY budget during topology settling. If it expired before
+    // the capture worker reached this point, use the ordinary post-APPLY ladder.
     std::optional<std::chrono::steady_clock::time_point> settle_deadline;
     const auto ms_since_apply = display_helper_integration::ms_since_last_apply();
     if (ms_since_apply < 5000) {
-      const auto stream_start_budget = display_helper_integration::remaining_stream_start_budget();
-      if (!stream_start_budget || *stream_start_budget > 0ms) {
-        max_attempts = 5;
-        base_delay = 300ms;
-      }
-      if (stream_start_budget) {
+      // A verified physical pin gets its normal retries after virtual startup ends.
+      const auto stream_start_budget = required_adapter ? std::nullopt : display_helper_integration::remaining_stream_start_budget();
+      max_attempts = 5;
+      base_delay = 300ms;
+      if (stream_start_budget && *stream_start_budget > 0ms) {
         settle_deadline = std::chrono::steady_clock::now() + *stream_start_budget;
       }
     }
@@ -2990,6 +3030,11 @@ namespace video {
     }
   }
 
+  struct physical_capture_target_t {
+    std::string device_id;
+    std::optional<platf::adapter_id_t> adapter;
+  };
+
   /**
    * @brief Update the list of display names before or during a stream.
    * @details This will attempt to keep `current_display_index` pointing at the same display.
@@ -3004,10 +3049,33 @@ namespace video {
     std::optional<std::string> required_output = std::nullopt,
     const std::size_t consecutive_failures = 0,
     [[maybe_unused]] const config_t *capture_config = nullptr,
-    const bool require_exact_output = false
+    const bool require_exact_output = false,
+    std::optional<physical_capture_target_t> *capture_target = nullptr
   ) {
+    if (capture_target) capture_target->reset();
     const auto runtime_output_override = config::runtime_output_name_override();
     const bool log_failure = policy::should_log_display_retry(consecutive_failures);
+#ifdef _WIN32
+    if (!require_exact_output && !required_output) {
+      if (const auto pin = config::runtime_physical_capture_output()) {
+        display_names.clear();
+        current_display_index = -1;
+        if (capture_target) *capture_target = physical_capture_target_t {*pin, std::nullopt};
+        if (consecutive_failures >= 7) {
+          BOOST_LOG(error) << "Capture could not reopen the pinned physical display.";
+          return false;
+        }
+        if (const auto output = display_device::active_display_name_for_device_id(*pin)) {
+          if (const auto adapter = platf::resolve_output_adapter(*output)) {
+            if (capture_target) (*capture_target)->adapter = adapter_id_from_luid(*adapter.luid);
+            display_names.push_back(*output);
+            current_display_index = 0;
+          }
+        }
+        return true;
+      }
+    }
+#endif
 #ifdef __linux__
     // Normal game/WebRTC clients share a producer but still own a specific
     // private connector. Its reservation survives a transient empty DRM list.
@@ -3156,12 +3224,34 @@ namespace video {
     return true;
   }
 
+  void check_physical_capture_target(
+    [[maybe_unused]] std::shared_ptr<platf::display_t> &display,
+    [[maybe_unused]] const std::optional<physical_capture_target_t> &target,
+    [[maybe_unused]] const std::string &opened_name
+  ) {
+#ifdef _WIN32
+    if (display && target) {
+      const auto name = display_device::active_display_name_for_device_id(target->device_id);
+      if (!name || !boost::iequals(*name, opened_name) || display->capture_adapter_id() != target->adapter) {
+        display.reset();
+      }
+    }
+#endif
+  }
+
   // The normal game keeps its shared capture worker. Only an explicit monitor
   // switch can replace its reserved connector with a different desktop.
   struct private_capture_t {
     private_capture_t(capture_source_e source, std::function<bool()> running):
         output(source == capture_source_e::active_output ? config::exclusive_private_capture_output() : std::nullopt),
         running(std::move(running)) {}
+
+#ifdef _WIN32
+    ~private_capture_t() {
+      (void) config::clear_runtime_output_name_override_if_lease(manual_output_lease);
+    }
+    config::runtime_output_override_lease_t manual_output_lease {};
+#endif
 
     const std::optional<std::string> output;
     std::optional<std::string> manual_output;
@@ -3176,6 +3266,39 @@ namespace video {
       int requested, const std::vector<std::string> &current_names,
       std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + 3s
     ) {
+#ifdef _WIN32
+      if (requested >= 0 && selection == policy::capture_selection_e::process_preferred) {
+        config::runtime_output_override_lease_t pin_lease {};
+        if (const auto pin = config::runtime_physical_capture_output(&pin_lease)) {
+          const auto chosen = policy::select_manual_display_output(selection, requested, platf::display_names(dev_type));
+          if (!chosen) return std::nullopt;
+          const auto devices = display_helper_integration::enumerate_devices(display_device::DeviceEnumerationDetail::Minimal);
+          if (!devices) return std::nullopt;
+          const auto chosen_id = capture_recovery::resolve_device_id_for_output(
+            *chosen, *devices,
+            [](const auto &device) -> const std::string & { return device.m_display_name; },
+            [](const auto &device) -> const std::string & { return device.m_device_id; }
+          );
+          if (!chosen_id || boost::iequals(*chosen_id, *pin) || VDISPLAY::is_any_managed_virtual_display_output(*chosen_id) != false) {
+            return std::nullopt;
+          }
+          const auto adapter = platf::resolve_output_adapter(*chosen);
+          if (!adapter) return std::nullopt;
+          probe_target_t target;
+          target.adapter_identity = {luid_cache_identity(*adapter.luid), "manual monitor switch", true};
+          if (!encoder_probe_status_for_key(build_probe_cache_key(&target)).successful) {
+            BOOST_LOG(debug) << "Manual monitor switch skipped because the encoder was not validated on the target adapter.";
+            return std::nullopt;
+          }
+          bool owned_by_app = false;
+          if (const auto lease = proc::proc.switch_physical_capture_output(*chosen_id, pin_lease, owned_by_app)) {
+            manual_output_lease = owned_by_app ? 0 : lease;
+            return chosen;
+          }
+          return std::nullopt;
+        }
+      }
+#endif
 #ifdef SUNSHINE_BUILD_DRM
       if (output && requested >= 0) {
         // F-keys refer to the normal backend's published order. Only an explicit
@@ -3370,25 +3493,32 @@ namespace video {
       const auto exact_output = capture_config.capture_source == capture_source_e::exact_output;
       const auto required_output = exact_output ? capture_config.capture_output : std::nullopt;
       const bool log_display_retry = policy::should_log_display_retry(display_retry_failures);
-      if (!refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, required_output, display_retry_failures, &capture_config, exact_output)) return;
-
+      std::optional<physical_capture_target_t> capture_target;
+      const bool refreshed = refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, required_output,
+                                             display_retry_failures, &capture_config, exact_output, &capture_target);
       const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
         capture_config.capture_source == capture_source_e::active_output ?
           video::policy::capture_selection_e::process_preferred :
           video::policy::capture_selection_e::exact_output
       );
-      if (!ensure_virtual_display_ready(display_names, display_p, allow_process_display_preference)) {
+      const bool display_ready = refreshed && ensure_virtual_display_ready(display_names, display_p, allow_process_display_preference);
+      if (capture_target || display_ready) {
+        if (auto requested = switch_display_event->view_if_newer(switch_display_generation)) {
+          pending_switch_output = private_capture.select_switch(
+            encoder.platform_formats->dev_type, manual_switch_selection, *requested, display_names
+          );
+          if (capture_target && pending_switch_output) {
+            display_retry_failures = 0;
+            continue;
+          }
+        }
+      }
+      if (!refreshed) return;
+      if (!display_ready) {
         wait_before_display_retry(display_retry_failures);
         continue;
       }
 
-      if (auto requested = switch_display_event->view_if_newer(switch_display_generation)) {
-        pending_switch_output = video::policy::select_manual_display_output(
-          manual_switch_selection,
-          *requested,
-          display_names
-        );
-      }
       if (pending_switch_output) {
         if (auto requested_index = video::policy::resolve_display_output(*pending_switch_output, display_names)) {
           display_p = *requested_index;
@@ -3400,7 +3530,9 @@ namespace video {
         BOOST_LOG(info) << "Capture worker selecting source=" << static_cast<int>(capture_config.capture_source)
                         << " output='" << display_names[display_p] << "'.";
       }
-      disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_config);
+      disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_config,
+        capture_target ? capture_target->adapter : std::nullopt);
+      check_physical_capture_target(disp, capture_target, display_names[display_p]);
       if (disp) {
         disp->recovery_capture_instance = capture_recovery::observations().begin_capture();
         break;
@@ -3744,7 +3876,7 @@ namespace video {
             // Metadata was observed by this exact capture instance. Let it
             // advance that observation only after every old encoder released
             // its display reference, then republish it for encoder selection.
-            if (disp->commit_pending_capture_metadata()) {
+            if (!pending_switch_output && disp->commit_pending_capture_metadata()) {
               display_wp = disp;
               reinit_event.reset();
               continue;
@@ -3781,33 +3913,37 @@ namespace video {
               }
               const auto exact_output = capture_ctxs.front().config.capture_source == capture_source_e::exact_output;
               const auto required_output = exact_output ? capture_ctxs.front().config.capture_output : std::nullopt;
-              if (!refresh_displays(
+              std::optional<physical_capture_target_t> capture_target;
+              const bool refreshed = refresh_displays(
                 encoder.platform_formats->dev_type,
                 display_names,
                 display_p,
                 required_output,
-                display_retry_failures, &producer_config, exact_output
-              )) return;
-
+                display_retry_failures, &producer_config, exact_output, &capture_target
+              );
               const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
                 capture_ctxs.front().config.capture_source == capture_source_e::active_output ?
                   video::policy::capture_selection_e::process_preferred :
                   video::policy::capture_selection_e::exact_output
               );
-              if (!ensure_virtual_display_ready(display_names, display_p, allow_process_display_preference)) {
+              const bool display_ready = refreshed && ensure_virtual_display_ready(display_names, display_p, allow_process_display_preference);
+              if (capture_target || display_ready) {
+                if (auto requested = switch_display_event->view_if_newer(switch_display_generation)) {
+                  pending_switch_output = private_capture.select_switch(
+                    encoder.platform_formats->dev_type, manual_switch_selection, *requested, display_names
+                  );
+                  if (capture_target && pending_switch_output) {
+                    display_retry_failures = 0;
+                    continue;
+                  }
+                }
+              }
+              if (!refreshed) return;
+              if (!display_ready) {
                 wait_before_display_retry(display_retry_failures);
                 continue;
               }
 
-              // Process any pending display switch with the new list of displays.
-              // Negative values mean "reinit only; keep display selection logic intact".
-              if (auto requested = switch_display_event->view_if_newer(switch_display_generation)) {
-                pending_switch_output = video::policy::select_manual_display_output(
-                  manual_switch_selection,
-                  *requested,
-                  display_names
-                );
-              }
               if (pending_switch_output) {
                 if (auto requested_index = video::policy::resolve_display_output(*pending_switch_output, display_names)) {
                   display_p = *requested_index;
@@ -3816,7 +3952,9 @@ namespace video {
               }
 
               // reset_display() will sleep between retries
-              reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], producer_config);
+              reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], producer_config,
+                capture_target ? capture_target->adapter : std::nullopt);
+              check_physical_capture_target(disp, capture_target, display_names[display_p]);
               if (disp) {
                 if (!exact_output) {
                   proc::proc.display_name = display_names[display_p];
@@ -4756,6 +4894,14 @@ namespace video {
 
   using initialization_cancel_t = std::function<bool()>;
 
+  std::chrono::steady_clock::time_point amf_initialization_admission_deadline(
+    std::chrono::steady_clock::time_point deadline, bool startup_probe
+  ) {
+    // A cancelled probe can still own the fence while its worker exits.
+    // Retain a second for vendor initialization after admission.
+    return startup_probe ? deadline - 1s : std::min(deadline, std::chrono::steady_clock::now() + 1s);
+  }
+
   bool acquire_amf_initialization_fence_until(
     std::chrono::steady_clock::time_point deadline,
     const initialization_cancel_t &cancelled) {
@@ -4774,11 +4920,26 @@ namespace video {
     std::shared_ptr<platf::display_t> display_lease,
     std::string_view reason);
 
+  void watch_cancelled_amf_initialization(std::uint64_t generation, std::chrono::steady_clock::time_point deadline) {
+    // Cancellation releases the caller while the worker still owns the fence.
+    // Watch that generation so a later initialization cannot be quarantined by it.
+    try {
+      std::thread([generation, deadline] {
+        if (native_amf_lifecycle_gate.quarantine_initialization_if_stalled(generation, deadline)) {
+          BOOST_LOG(error) << "AMF: cancelled initialization exceeded the vendor deadline"sv;
+        }
+      }).detach();
+    } catch (const std::system_error &err) {
+      BOOST_LOG(warning) << "AMF: could not continue the cancelled initialization watchdog: " << err.what();
+    }
+  }
+
   std::unique_ptr<amf_encode_session_t> make_amf_encode_session(
     const config_t &client_config,
     std::unique_ptr<platf::amf_encode_device_t> encode_device,
     std::chrono::steady_clock::time_point deadline,
     const initialization_cancel_t &cancelled,
+    bool startup_probe,
     bool &operation_cancelled,
     bool &gate_contended,
     amf::lifecycle::initialization_failure_e &failure) {
@@ -4796,7 +4957,7 @@ namespace video {
       return nullptr;
     }
 
-    const auto gate_deadline = std::min(deadline, std::chrono::steady_clock::now() + 1s);
+    const auto gate_deadline = amf_initialization_admission_deadline(deadline, startup_probe);
     if (!acquire_amf_initialization_fence_until(gate_deadline, cancelled)) {
       operation_cancelled = cancelled();
       gate_contended = !operation_cancelled && !native_amf_lifecycle_gate.is_quarantined();
@@ -4841,6 +5002,7 @@ namespace video {
     const auto colorspace = encode_device->colorspace;
     auto worker_failure = std::make_shared<amf::lifecycle::initialization_failure_e>(
       amf::lifecycle::initialization_failure_e::device_or_capture);
+    const auto generation = native_amf_lifecycle_gate.current_initialization_generation();
     std::thread initialization_thread;
     try {
       initialization_thread = std::thread {
@@ -4896,7 +5058,8 @@ namespace video {
         native_amf_lifecycle_gate.quarantine_initialization();
         BOOST_LOG(error) << "AMF: native encoder initialization exceeded the vendor deadline; worker will reap ownership"sv;
       } else {
-        BOOST_LOG(info) << "AMF: native encoder initialization cancelled; worker will reap ownership without quarantining AMD"sv;
+        watch_cancelled_amf_initialization(generation, deadline);
+        BOOST_LOG(info) << "AMF: native encoder initialization cancelled; worker will reap ownership"sv;
       }
       initialization_thread.detach();
       return nullptr;
@@ -4968,7 +5131,7 @@ namespace video {
       amf::lifecycle::initialization_failure_e failure;
       auto session = make_amf_encode_session(
         config, std::move(amf_encode_device), initialization_deadline, cancelled,
-        operation_cancelled, gate_contended, failure);
+        probe_flags.has_value(), operation_cancelled, gate_contended, failure);
       if (failure_out) *failure_out = failure;
       if (operation_cancelled_out) *operation_cancelled_out = operation_cancelled;
       if (gate_contended_out) *gate_contended_out = gate_contended;
@@ -5100,7 +5263,7 @@ namespace video {
       return std::nullopt;
     }
 
-    const auto gate_deadline = std::min(deadline, std::chrono::steady_clock::now() + 1s);
+    const auto gate_deadline = amf_initialization_admission_deadline(deadline, probe_flags.has_value());
     if (!acquire_amf_initialization_fence_until(gate_deadline, cancelled)) {
       operation_cancelled = cancelled();
       gate_contended = !operation_cancelled && !native_amf_lifecycle_gate.is_quarantined();
@@ -5136,6 +5299,7 @@ namespace video {
     prepared_bundle.hdr_metadata = prepared_device->hdr_metadata;
     auto display_lease = prepared_device->release_display_lease_for_initialization();
     auto handoff = std::make_shared<amf::lifecycle::worker_handoff_t<legacy_amf_session_bundle_t>>();
+    const auto generation = native_amf_lifecycle_gate.current_initialization_generation();
     std::thread initialization_thread;
     try {
       initialization_thread = std::thread {
@@ -5178,7 +5342,8 @@ namespace video {
         native_amf_lifecycle_gate.quarantine_initialization();
         BOOST_LOG(error) << "AMF: complete D3D/FFmpeg initialization exceeded the vendor deadline; worker will reap ownership"sv;
       } else {
-        BOOST_LOG(info) << "AMF: FFmpeg initialization cancelled; worker will reap ownership without quarantining AMD"sv;
+        watch_cancelled_amf_initialization(generation, deadline);
+        BOOST_LOG(info) << "AMF: FFmpeg initialization cancelled; worker will reap ownership"sv;
       }
       initialization_thread.detach();
       return std::nullopt;
@@ -6312,33 +6477,37 @@ namespace video {
       }
       const auto exact_output = synced_session_ctxs.front()->config.capture_source == capture_source_e::exact_output;
       const auto required_output = exact_output ? synced_session_ctxs.front()->config.capture_output : std::nullopt;
-      if (!refresh_displays(
+      std::optional<physical_capture_target_t> capture_target;
+      const bool refreshed = refresh_displays(
         encoder.platform_formats->dev_type,
         display_names,
         display_p,
         required_output,
-        display_retry_failures, &synced_session_ctxs.front()->config, exact_output
-      )) return encode_e::error;
-
+        display_retry_failures, &synced_session_ctxs.front()->config, exact_output, &capture_target
+      );
       const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
         synced_session_ctxs.front()->config.capture_source == capture_source_e::active_output ?
           video::policy::capture_selection_e::process_preferred :
           video::policy::capture_selection_e::exact_output
       );
-      if (!ensure_virtual_display_ready(display_names, display_p, allow_process_display_preference)) {
+      const bool display_ready = refreshed && ensure_virtual_display_ready(display_names, display_p, allow_process_display_preference);
+      if (capture_target || display_ready) {
+        if (auto requested = switch_display_event->view_if_newer(switch_display_generation)) {
+          pending_switch_output = private_capture.select_switch(
+            encoder.platform_formats->dev_type, manual_switch_selection, *requested, display_names
+          );
+          if (capture_target && pending_switch_output) {
+            display_retry_failures = 0;
+            continue;
+          }
+        }
+      }
+      if (!refreshed) return encode_e::error;
+      if (!display_ready) {
         wait_before_display_retry(display_retry_failures);
         continue;
       }
 
-      // Process any pending display switch with the new list of displays.
-      // Negative values mean "reinit only; keep display selection logic intact".
-      if (auto requested = switch_display_event->view_if_newer(switch_display_generation)) {
-        pending_switch_output = video::policy::select_manual_display_output(
-          manual_switch_selection,
-          *requested,
-          display_names
-        );
-      }
       if (pending_switch_output) {
         if (auto requested_index = video::policy::resolve_display_output(*pending_switch_output, display_names)) {
           display_p = *requested_index;
@@ -6347,7 +6516,9 @@ namespace video {
       }
 
       // reset_display() will sleep between retries
-      reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], synced_session_ctxs.front()->config);
+      reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], synced_session_ctxs.front()->config,
+        capture_target ? capture_target->adapter : std::nullopt);
+      check_physical_capture_target(disp, capture_target, display_names[display_p]);
       if (disp) {
         break;
       }
@@ -6580,7 +6751,7 @@ namespace video {
         // Synchronous encoders share this thread, so destroying their sessions
         // is the equivalent of the async worker's display-reference barrier.
         synced_sessions.clear();
-        if (disp->commit_pending_capture_metadata()) {
+        if (!pending_switch_output && disp->commit_pending_capture_metadata()) {
           for (auto &ctx : synced_session_ctxs) {
             auto session = make_synced_session(disp, encoder, *img, *ctx);
             if (!session) return encode_e::error;
@@ -7232,6 +7403,7 @@ namespace video {
     const encoder_t::codec_flags_t &probe_flags,
     [[maybe_unused]] bool &amf_retry
   ) {
+    const auto cancelled = [shutdown] { return shutdown && shutdown->peek(); };
     const int max_attempts = config.videoFormat >= 1 ? 3 : 1;  // HEVC/AV1 can fail transiently during probing
     // The tight submission/wall-clock bounds exist for AMF drivers that stall in
     // INPUT_FULL; probing for every other encoder keeps the pre-existing limits
@@ -7270,7 +7442,7 @@ namespace video {
           bool legacy_gate_contended = false;
           auto legacy = make_legacy_amf_session_bounded(
             disp, config, disp->width, disp->height,
-            probe_deadline, []() { return false; },
+            probe_deadline, cancelled,
             legacy_cancelled, legacy_gate_contended, std::nullopt, nullptr, probe_flags);
           if (legacy_cancelled || legacy_gate_contended) {
             return util::false_v<util::optional_t<int>>;
@@ -7284,7 +7456,7 @@ namespace video {
             amf::lifecycle::initialization_failure_e failure = amf::lifecycle::initialization_failure_e::device_or_capture;
             session = make_encode_session(
               disp.get(), encoder, config, disp->width, disp->height,
-              std::move(encode_device), probe_deadline, []() { return false; }, nullptr, nullptr, &failure, probe_flags);
+              std::move(encode_device), probe_deadline, cancelled, nullptr, nullptr, &failure, probe_flags);
 #ifdef _WIN32
             if (&encoder == &amdvce_experimental && config.videoFormat == 0) {
               amf_retry = !session && (failure == amf::lifecycle::initialization_failure_e::encoder_create ||
@@ -7414,42 +7586,104 @@ namespace video {
   }
 
 #ifdef _WIN32
-  capture_probe_result_e probe_capture(const config_t &config) {
-    std::lock_guard<std::mutex> lock(encoder_probe_mutex);
-    if (!chosen_encoder) {
+  capture_probe_result_e probe_capture(
+    const config_t &config,
+    std::optional<platf::adapter_id_t> physical_adapter,
+    std::optional<std::stop_token> readiness_probe,
+    std::optional<std::string> output_device_id,
+    std::string *verified_output
+  ) {
+    const auto stop = readiness_probe.value_or(std::stop_token {});
+    std::unique_lock lock(encoder_probe_mutex, std::defer_lock);
+    if (readiness_probe) {
+      while (!stop.stop_requested() && !lock.try_lock()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      if (stop.stop_requested()) return capture_probe_result_e::no_frame;
+    } else if (physical_adapter) {
+      if (!lock.try_lock()) return capture_probe_result_e::capture_failed;
+    } else {
+      lock.lock();
+    }
+    if (!chosen_encoder && !readiness_probe) {
       return capture_probe_result_e::encoder_unavailable;
     }
     display_device::DisplayRecoveryBehaviorGuard skip_recovery(display_device::DisplayRecoveryBehavior::Skip);
-    const auto type = chosen_encoder->platform_formats->dev_type;
+    const auto type = chosen_encoder ? chosen_encoder->platform_formats->dev_type : platf::mem_type_e::dxgi;
     std::vector<std::string> outputs;
     int selected = -1;
+    std::optional<physical_capture_target_t> capture_target;
     if (config.capture_source == capture_source_e::exact_output) {
-      if (!config.capture_output || config.capture_output->empty()) {
+      if (!output_device_id && (!config.capture_output || config.capture_output->empty())) {
         return capture_probe_result_e::display_unavailable;
       }
       // Enumeration filters Desktop Duplication failures such as access denied.
       // Open the exact recovery target even if that filter cannot see it; the
       // native open reports whether this is a display or secure-desktop error.
-      outputs.push_back(display_device::map_output_name(*config.capture_output));
-      if (outputs.back().empty()) {
+      const auto output = output_device_id ?
+        display_device::active_display_name_for_device_id(*output_device_id) :
+        std::optional<std::string>{display_device::map_output_name(*config.capture_output)};
+      if (stop.stop_requested()) return capture_probe_result_e::no_frame;
+      if (!output || output->empty()) {
         return capture_probe_result_e::display_unavailable;
       }
+      outputs.push_back(*output);
       selected = 0;
     } else {
-      refresh_displays(type, outputs, selected);
+      refresh_displays(type, outputs, selected, std::nullopt, 0, &config, false, &capture_target);
+      if (!physical_adapter && capture_target) physical_adapter = capture_target->adapter;
     }
+    if (stop.stop_requested()) return capture_probe_result_e::no_frame;
     if (outputs.empty() || selected < 0 || selected >= static_cast<int>(outputs.size())) {
       return capture_probe_result_e::display_unavailable;
     }
     // Match normal capture selection and adapter policy. Never publish a probe
     // as a live capture instance or retain its backend across RTSP admission.
-    auto display = platf::display(type, outputs[selected], config);
-    if (display) {
+    auto probe_config = config;
+    probe_config.capture_probe_stop = stop;
+    for (bool can_retry = true;; can_retry = false) {
+      if (output_device_id) {
+        const auto output = display_device::active_display_name_for_device_id(*output_device_id);
+        if (stop.stop_requested()) return capture_probe_result_e::no_frame;
+        if (!output || output->empty()) return capture_probe_result_e::display_unavailable;
+        outputs[selected] = *output;
+      }
+      auto display = platf::display(type, outputs[selected], probe_config, physical_adapter);
+      if (stop.stop_requested()) return capture_probe_result_e::no_frame;
+      const bool opened = static_cast<bool>(display);
+      check_physical_capture_target(display, capture_target, outputs[selected]);
+      if (stop.stop_requested()) return capture_probe_result_e::no_frame;
+      if (opened && !display) return capture_probe_result_e::display_unavailable;
+      if (!display) {
+        return platf::dxgi::capture_initialization_display_unavailable ?
+                 capture_probe_result_e::display_unavailable :
+                 capture_probe_result_e::capture_failed;
+      }
+      if (physical_adapter && display->capture_adapter_id() != physical_adapter) {
+        return capture_probe_result_e::capture_failed;
+      }
+      if (readiness_probe) {
+        const auto status = display->probe_capture_ready(stop);
+        if (stop.stop_requested() || status == platf::capture_e::timeout || status == platf::capture_e::interrupted) {
+          return capture_probe_result_e::no_frame;
+        }
+        if (status == platf::capture_e::reinit && can_retry && !stop.stop_requested()) {
+          // An output can still be settling after a topology change.
+          continue;
+        }
+        if (status != platf::capture_e::ok) return capture_probe_result_e::capture_failed;
+        check_physical_capture_target(display, capture_target, outputs[selected]);
+        if (stop.stop_requested()) return capture_probe_result_e::no_frame;
+        if (!display) return capture_probe_result_e::display_unavailable;
+      }
+      if (output_device_id &&
+          display_device::active_display_name_for_device_id(*output_device_id) != outputs[selected]) {
+        return capture_probe_result_e::display_unavailable;
+      }
+      if (stop.stop_requested()) return capture_probe_result_e::no_frame;
+      if (verified_output) *verified_output = outputs[selected];
       return capture_probe_result_e::ready;
     }
-    return platf::dxgi::capture_initialization_display_unavailable ?
-             capture_probe_result_e::display_unavailable :
-             capture_probe_result_e::capture_failed;
   }
 #endif
 
@@ -7817,10 +8051,19 @@ namespace video {
     return 1;
   }
 
-  static std::optional<int> probe_encoders_impl(safe::signal_t *shutdown) {
+  static std::optional<int> probe_encoders_impl(
+    safe::signal_t *shutdown,
+    [[maybe_unused]] std::optional<platf::adapter_id_t> physical_adapter,
+    bool wait_for_probe
+  ) {
     const auto cancelled = [shutdown]() { return shutdown && shutdown->peek(); };
     std::unique_lock lock(encoder_probe_mutex, std::defer_lock);
-    if (shutdown) {
+    if (wait_for_probe) {
+      while (!cancelled() && !lock.try_lock()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      if (cancelled()) return std::nullopt;
+    } else if (shutdown) {
       // A discovery request can still answer from the cache while another
       // probe owns the encoder. Never queue behind a driver during shutdown.
       if (cancelled() || !lock.try_lock() || cancelled()) {
@@ -7829,8 +8072,12 @@ namespace video {
     } else {
       lock.lock();
     }
-    const auto probe_target = resolve_probe_target(true, shutdown);
-    if (cancelled()) {
+    const auto probe_target =
+#ifdef _WIN32
+      physical_adapter ? probe_target_t {{}, physical_adapter, {adapter_cache_identity(*physical_adapter), "physical-fallback", true}} :
+#endif
+      resolve_probe_target(true, shutdown);
+    if (cancelled() || probe_target.pinned_physical_output_missing) {
       return std::nullopt;
     }
     const auto &required_adapter = probe_target.required_adapter;
@@ -8289,6 +8536,14 @@ namespace video {
   int probe_encoders() {
     return probe_encoders_impl(nullptr).value_or(-1);
   }
+
+#ifdef _WIN32
+  int probe_startup_encoder(std::stop_token stop, std::optional<platf::adapter_id_t> physical_adapter) {
+    safe::signal_t cancelled;
+    const std::stop_callback cancel {stop, [&] { cancelled.raise(true); }};
+    return probe_encoders_impl(&cancelled, physical_adapter, true).value_or(-1);
+  }
+#endif
 
   // Linux only declaration
   typedef int (*vaapi_init_avcodec_hardware_input_buffer_fn)(platf::avcodec_encode_device_t *encode_device, AVBufferRef **hw_device_buf);

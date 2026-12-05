@@ -18,6 +18,9 @@ while depth:
     depth += (source[end] == "{") - (source[end] == "}")
     end += 1
 apply = source[start:end]
+revert_start = source.index("      if (request.action == DisplayApplyAction::Revert)")
+revert_end = source.index("      if (request.action != DisplayApplyAction::Apply)", revert_start)
+builder_revert = source[revert_start:revert_end]
 
 # Compile the real launch/resume/WebRTC decision blocks too: APPLY must retain
 # its honest failure result without turning a display preference into a rejected
@@ -42,6 +45,7 @@ skip_revert = process[skip_start:skip_end]
 program = r'''
 #include <cassert>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <iostream>
 #include <mutex>
@@ -54,6 +58,7 @@ program = r'''
 using namespace std::chrono_literals;
 int trace_id = 0;
 namespace dispatch { bool include_request_identity_log_fields(int) { return true; } }
+namespace VDISPLAY { void cancel_all_virtual_display_recovery_monitors() {} }
 namespace display_helper::borrow {
   inline std::atomic<bool> &helper_process() { static std::atomic<bool> value {false}; return value; }
   class native_mutation_scope_t {
@@ -71,8 +76,10 @@ namespace display_helper::borrow {
 namespace display_helper_integration {
   enum class ApplyRetryPolicy { Full, StreamStart };
   enum class ApplyVerificationStatus { Verified, Unknown, Failed };
+  enum class DisplayApplyAction { Apply, Revert };
   struct ApplyVerificationTicket {
     bool uses_v2_helper = false;
+    bool mutation_possible = false;
     std::chrono::steady_clock::time_point startup_deadline {};
   };
   struct Session {
@@ -82,24 +89,34 @@ namespace display_helper_integration {
     bool display_config_preapply_attempted = false;
   };
   struct Overrides { std::optional<std::string> device_id_override; };
-  struct DisplayApplyRequest { Session *session = nullptr; Overrides session_overrides; };
+  struct DisplayApplyRequest { Session *session = nullptr; Overrides session_overrides; DisplayApplyAction action = DisplayApplyAction::Apply; };
+  std::atomic<bool> g_restore_expected {true};
+  std::atomic<std::uint64_t> g_restore_generation {0};
+  std::atomic<std::int64_t> g_last_revert_us {0};
   constexpr auto kStreamStartApplyVerificationTimeout = 100ms;
   constexpr auto kApplyVerificationTimeout = 100ms;
   namespace fake {
     bool applied = true, v2 = true, hdr = false, cancelled = false, has_request = true;
     bool cancel_on_verify = false;
+    bool write_attempted = true;
     ApplyVerificationStatus verification = ApplyVerificationStatus::Verified;
     std::chrono::milliseconds blank_delay {0};
     std::vector<std::string> events;
     void reset() {
       applied = v2 = true;
       has_request = true;
+      write_attempted = true;
       hdr = cancelled = cancel_on_verify = false;
       verification = ApplyVerificationStatus::Verified;
       blank_delay = 0ms;
       events.clear();
+      g_restore_expected.store(true);
+      g_restore_generation.store(0);
+      g_last_revert_us.store(0);
     }
   }
+  void clear_active_session() { fake::events.emplace_back("retire-session"); }
+  void note_successful_apply() { fake::events.emplace_back("applied"); }
   namespace statefile { void remember_virtual_display_device(const std::string &) {} }
   bool cancellation_requested(const std::function<bool()> &cancelled) {
     return cancelled && cancelled();
@@ -112,14 +129,44 @@ namespace display_helper_integration {
     return true;
   }
   void clear_pending_apply_queue_locked() {}
-  bool apply_internal(const DisplayApplyRequest &, bool, ApplyVerificationTicket *ticket,
-      const std::function<bool()> &, ApplyRetryPolicy, std::chrono::steady_clock::time_point deadline, bool) {
+  bool ensure_helper_started(bool, bool, const std::function<bool()> &, std::chrono::steady_clock::time_point, bool) { return true; }
+  std::int64_t current_time_us = 123;
+  std::int64_t now_steady_us() { return current_time_us; }
+  void invalidate_apply_verification() {}
+  namespace platf::display_helper_client {
+    int full_reverts = 0, bounded_reverts = 0;
+    std::chrono::steady_clock::time_point last_revert_deadline;
+    bool revert_observed_stop = false;
+    std::function<void()> before_revert_wait;
+    bool send_revert(const std::string &, std::uint64_t *, bool *write_attempted) {
+      ++full_reverts;
+      if (write_attempted) *write_attempted = fake::write_attempted;
+      return fake::applied;
+    }
+    bool send_revert_within(const std::string &, std::chrono::steady_clock::time_point deadline,
+        const std::function<bool()> &cancelled, bool *write_attempted) {
+      ++bounded_reverts;
+      last_revert_deadline = deadline;
+      if (before_revert_wait) before_revert_wait();
+      revert_observed_stop = cancelled && cancelled();
+      if (write_attempted) *write_attempted = fake::write_attempted;
+      return fake::applied && !revert_observed_stop;
+    }
+  }
+  bool apply_internal(const DisplayApplyRequest &request, bool, ApplyVerificationTicket *verification_ticket,
+      const std::function<bool()> &startup_cancellation_predicate, ApplyRetryPolicy retry_policy,
+      std::chrono::steady_clock::time_point startup_deadline, bool shutdown_class_caller) {
+''' + builder_revert + r'''
     fake::events.emplace_back("apply");
     fake::hdr = false;
     std::this_thread::sleep_for(fake::blank_delay);
     fake::hdr = true;
     fake::events.emplace_back("hdr-restored");
-    if (ticket) { ticket->uses_v2_helper = fake::v2; ticket->startup_deadline = deadline; }
+    if (verification_ticket) {
+      verification_ticket->uses_v2_helper = fake::v2;
+      verification_ticket->mutation_possible = fake::write_attempted;
+      verification_ticket->startup_deadline = startup_deadline;
+    }
     return fake::applied;
   }
   ApplyVerificationStatus wait_for_apply_verification(const ApplyVerificationTicket &ticket,
@@ -151,10 +198,28 @@ for name, block in (("launch", launch_block), ("resume", resume_block), ("webrtc
     program += f"{result_type} {name}_startup(display_helper_integration::Session *launch_session) {{\n"
     program += r'''
   Tree tree;
+  [[maybe_unused]] bool revert_display_configuration = false;
   const auto display_startup_deadline = std::chrono::steady_clock::now() + 100ms;
   const std::function<bool()> display_startup_cancelled = [] { return display_helper_integration::fake::cancelled; };
 '''
+    if name != "webrtc":
+        program += r'''
+  struct {
+    std::chrono::steady_clock::time_point deadline;
+    bool display_apply_pending = false;
+    bool display_apply_attempted = false;
+    bool virtual_layout_applied = false;
+    auto virtual_deadline() const { return deadline; }
+  } physical_fallback {display_startup_deadline};
+'''
     program += block
+    if name == "resume":
+        program += r'''
+  if (display_helper_integration::fake::has_request && !display_helper_integration::fake::applied) {
+    assert(physical_fallback.display_apply_pending == display_helper_integration::fake::write_attempted);
+    assert(revert_display_configuration == display_helper_integration::fake::write_attempted);
+  }
+'''
     program += '  display_helper_integration::fake::events.emplace_back("capture");\n'
     if name == "webrtc":
         program += "  return std::nullopt;\n"
@@ -164,7 +229,8 @@ program += skip_revert + "\nreturn skip_display_revert;\n}\n"
 program += r'''
 int main() {
   using namespace display_helper_integration;
-  const DisplayApplyRequest request;
+  Session starting_session;
+  const DisplayApplyRequest request {&starting_session};
   auto start_stream = [&](std::chrono::steady_clock::time_point deadline = {}) {
     if (!apply(request, nullptr, [] { return fake::cancelled; }, ApplyRetryPolicy::StreamStart, deadline, false)) return false;
     fake::events.emplace_back("probe");
@@ -208,6 +274,45 @@ int main() {
   fake::reset(); ApplyVerificationTicket ticket;
   assert(apply(request, &ticket, {}, ApplyRetryPolicy::StreamStart, {}, false));
   assert(ticket.uses_v2_helper);
+  fake::reset(); fake::applied = false;
+  assert(!apply(request, &ticket, {}, ApplyRetryPolicy::StreamStart) && ticket.mutation_possible);
+  fake::write_attempted = false;
+  assert(!apply(request, &ticket, {}, ApplyRetryPolicy::StreamStart) && !ticket.mutation_possible);
+  const DisplayApplyRequest physical_request;
+  fake::reset(); fake::verification = ApplyVerificationStatus::Failed;
+  assert(!apply(physical_request, nullptr, {}, ApplyRetryPolicy::StreamStart));
+  assert(g_restore_expected && fake::events.back() == "verify");
+  fake::reset();
+  assert(apply(physical_request, nullptr, {}, ApplyRetryPolicy::StreamStart));
+  assert(!g_restore_expected);
+  assert((fake::events == std::vector<std::string>{"apply", "hdr-restored", "verify", "retire-session", "applied"}));
+  const DisplayApplyRequest restore_request {nullptr, {}, DisplayApplyAction::Revert};
+  {
+    namespace client = display_helper_integration::platf::display_helper_client;
+    fake::reset();
+    client::full_reverts = client::bounded_reverts = 0;
+    const auto deadline = std::chrono::steady_clock::now() + 100ms;
+    client::before_revert_wait = [] { fake::cancelled = true; };
+    assert(!apply(restore_request, &ticket, [] { return fake::cancelled; },
+                  ApplyRetryPolicy::StreamStart, deadline));
+    assert(client::full_reverts == 0 && client::bounded_reverts == 1 &&
+           client::last_revert_deadline == deadline && client::revert_observed_stop);
+    client::before_revert_wait = {};
+  }
+  for (auto policy : {ApplyRetryPolicy::StreamStart, ApplyRetryPolicy::Full}) {
+    fake::reset(); g_restore_expected = false;
+    assert(apply(restore_request, &ticket, {}, policy) && ticket.mutation_possible);
+    assert(g_restore_expected && g_restore_generation == 1 && g_last_revert_us == 123);
+    g_restore_expected = false;
+    current_time_us = 456;
+    fake::applied = fake::write_attempted = false;
+    assert(!apply(restore_request, &ticket, {}, policy) && !ticket.mutation_possible);
+    assert(!g_restore_expected && g_restore_generation == 1 && g_last_revert_us == 123);
+    current_time_us = 123;
+    fake::reset(); g_restore_expected = false; fake::applied = false;
+    assert(!apply(restore_request, &ticket, {}, policy) && ticket.mutation_possible);
+    assert(g_restore_expected && g_restore_generation == 1 && g_last_revert_us == 123);
+  }
   // Reboot/login-screen failures, verification failures/timeouts, and missing
   // requests all reach capture through every real startup decision block.
   for (int scenario = 0; scenario < 6; ++scenario) {
@@ -228,6 +333,13 @@ int main() {
         assert(preserves_startup_setup(&session));
       }
     }
+  }
+  for (bool attempted : {false, true}) {
+    fake::reset();
+    fake::applied = false;
+    fake::write_attempted = attempted;
+    Session session;
+    resume_startup(&session);
   }
   Session idle_session;
   assert(!preserves_startup_setup(&idle_session));

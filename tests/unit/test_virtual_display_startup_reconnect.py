@@ -58,6 +58,18 @@ common = r'''
 #include <vector>
 using namespace std::chrono_literals;
 using Time = std::chrono::steady_clock::time_point;
+struct physical_deadline_t {
+  Time deadline;
+  mutable int samples = 0;
+  std::function<bool()> restore_pending {};
+  std::function<void()> on_sample {};
+  Time limit_virtual_deadline(Time normal) const { return std::min(deadline, normal); }
+  void remember_desktop(const auto &) const {
+    assert(!restore_pending || !restore_pending());
+    ++samples;
+    if (on_sample) on_sample();
+  }
+};
 Time fake_now = Time{} + 100s;
 Time clock_now() { return fake_now; }
 void advance(int ms) { fake_now += std::chrono::milliseconds(ms); }
@@ -82,18 +94,20 @@ def statement(source, signature, start=0):
 def admission(preflight=False):
     integration = (args.integration_source or root / 'src/platform/windows/display_helper_integration.cpp').read_text()
     nvhttp = (args.nvhttp_source or root / 'src/nvhttp.cpp').read_text()
-    start = nvhttp.index('const bool virtual_display_mutation_allowed =')
-    end = nvhttp.index('        if (!virtual_display_mutation_allowed)', start)
+    start = nvhttp.index('const auto restore_blocks_creation =')
+    end = nvhttp.index('        if (!virtual_display_mutation_allowed', start)
     admission_block = nvhttp[start:end].replace('std::chrono::steady_clock::now()', 'clock_now()')
     mutation_gate_start = nvhttp.rfind('if (request_virtual_display) {', 0, start)
     mutation_gate = function(nvhttp[mutation_gate_start:], 'if (request_virtual_display)')
     mutation_call = statement(nvhttp, 'apply_virtual_display_request(', end)
     startup_predicates = re.findall(
-        r'const auto display_startup_cancelled = \[display_startup_deadline\] \{.*?\n[ \t]+\};', nvhttp, re.S)
+        r'const auto display_startup_cancelled = \[&?display_startup_deadline\] \{.*?\n[ \t]+\};', nvhttp, re.S)
     assert len(startup_predicates) == 2, 'expected launch and resume startup predicates'
     startup_predicate_functions = '\n'.join(
         f'std::function<bool()> production_startup_cancelled_{i}(Time display_startup_deadline) {{\n' +
-        body.replace('std::chrono::steady_clock::now()', 'clock_now()') +
+        # The standalone predicate outlives this call. The Resume replay below
+        # exercises the live reference while the original clock is in scope.
+        body.replace('[&display_startup_deadline]', '[display_startup_deadline]').replace('std::chrono::steady_clock::now()', 'clock_now()') +
         '\nreturn display_startup_cancelled;\n}' for i, body in enumerate(startup_predicates))
     # This admission replay starts AFTER capture has confirmed display failure.
     # Ordinary topology observations cannot authorize a VDD anymore; the
@@ -122,7 +136,10 @@ def admission(preflight=False):
         # New comments differ, so find the actual .before boundary relative to
         # the corresponding production cancellation predicate instead.
         predicate_start = nvhttp.index(startup_predicates[index])
-        before = statement(nvhttp, 'request_audio_hold.before(', predicate_start)
+        preflight_start = nvhttp.rfind('const auto disarm_startup_restore =', 0, predicate_start)
+        assert preflight_start >= 0
+        before = statement(nvhttp, 'request_audio_hold.before(', preflight_start)
+        assert nvhttp.index(before, preflight_start) < predicate_start
         apply_start = nvhttp.index('auto request = display_helper_integration::helpers::build_request_from_session', predicate_start)
         preapply_start = nvhttp.rfind('disarm_startup_restore();', predicate_start, apply_start)
         if preapply_start >= 0:
@@ -294,7 +311,10 @@ namespace display_helper_integration::request_policy {
 namespace VDISPLAY { bool monitor_off = true; bool should_auto_enable_virtual_display() { return monitor_off; } }
 namespace config { void set_runtime_output_name_override(std::optional<std::string>) {} }
 bool admit(Time display_startup_deadline, std::function<bool()> display_startup_cancelled,
-           [[maybe_unused]] const std::function<void()> &disarm_startup_restore) {
+           [[maybe_unused]] const std::function<void()> &disarm_startup_restore,
+           [[maybe_unused]] const physical_deadline_t *physical_fallback = nullptr) {
+  [[maybe_unused]] const bool sample_physical_desktop = false, no_active_sessions = true, capture_display_recovery = false;
+  [[maybe_unused]] const int *launch_session = nullptr;
 ''' + admission_block + r'''
   return virtual_display_mutation_allowed;
 }
@@ -303,7 +323,8 @@ bool admit(Time deadline, std::function<bool()> cancelled) {
   return admit(deadline, cancelled, disarm);
 }
 void production_mutation(Time display_startup_deadline, std::function<bool()> display_startup_cancelled,
-                         [[maybe_unused]] const std::function<void()> &disarm_startup_restore, int &mutations) {
+                         [[maybe_unused]] const std::function<void()> &disarm_startup_restore, int &mutations,
+                         [[maybe_unused]] const physical_deadline_t *physical_fallback = nullptr) {
   struct Session {
     bool virtual_display = true, virtual_display_failed = false;
     std::array<uint8_t, 16> virtual_display_guid_bytes {};
@@ -311,6 +332,7 @@ void production_mutation(Time display_startup_deadline, std::function<bool()> di
     std::optional<Time> virtual_display_ready_since;
     std::optional<bool> virtual_display_hdr_enabled;
   } session, *launch_session = &session;
+  [[maybe_unused]] const bool sample_physical_desktop = physical_fallback != nullptr, no_active_sessions = true, capture_display_recovery = false;
   const bool request_virtual_display = true;
   auto apply_framegen_refresh_policy = [](bool) {};
   auto apply_virtual_display_request = [&](bool requested) { if (requested) ++mutations; };
@@ -387,6 +409,11 @@ int main() {
   reset(); helper_live = false; probe_delay = 20;
   require(display_helper_integration::restore_in_progress({}, fake_now + 10ms) && g_restore_expected,
           "interrupted helper liveness erased the restore guard");
+  reset(); interrupt_on_probe = 1; interruption = Interruption::Deadline;
+  const physical_deadline_t physical_fallback {fake_now + 200ms};
+  require(!admit(fake_now + 2s, [] { return false; }, [] {}, &physical_fallback) &&
+            g_restore_expected && fake_now == physical_fallback.deadline,
+          "virtual restore check consumed the time reserved for physical fallback");
   for (int probe : {1, 2}) {
     for (bool live : {false, true}) {
       for (auto event : {Interruption::Shutdown, Interruption::Cancel, Interruption::Deadline}) {
@@ -739,8 +766,15 @@ def resume():
     else:
         tail = nvhttp[refresh:call + len('apply_virtual_display_request(request_virtual_display);')]
     tail = tail.replace('std::chrono::steady_clock::now()', 'clock_now()')
+    disarm_factory = function(nvhttp, 'std::function<void()> make_stream_start_restore_disarm(')
+    resume_start = nvhttp.index('rtsp_physical_fallback_t physical_fallback {capture_clock::now()')
+    preflight = nvhttp[resume_start:nvhttp.index('if (allow_session_display_changes)', resume_start)]
+    clock_start = nvhttp.index('const auto &display_startup_deadline =', resume_start)
+    preflight += nvhttp[clock_start:nvhttp.index('std::optional<video::encoder_probe_adapter_hint_lease_t>', clock_start)]
+    preflight = preflight.replace('capture_clock::now()', 'clock_now()').replace('std::chrono::steady_clock::now()', 'clock_now()')
     return common + r'''
 struct ResumeSession {
+  bool input_only = false;
   bool virtual_display = false, virtual_display_failed = false;
   bool virtual_display_needs_resume_apply = false, virtual_display_recreated_on_demand = false;
   std::string virtual_display_device_id, client_name;
@@ -762,17 +796,33 @@ namespace VDISPLAY {
 }
 template<class... T> void stage_retained_rtsp_virtual_display_recovery(T &&...) {}
 namespace display_helper_integration {
-  bool disarm_pending_restore(const std::function<bool()> &, Time, bool = false) { return true; }
-  bool restore_in_progress(const std::function<bool()> &, Time) { return false; }
+  constexpr auto kStreamStartApplyVerificationTimeout = 8s;
+  bool resume_restore_pending = true;
+  bool disarm_pending_restore(const std::function<bool()> &cancelled, Time deadline, bool = false) {
+    if (cancelled() || fake_now >= deadline) return false;
+    advance(3000); resume_restore_pending = false; return fake_now < deadline;
+  }
+  bool restore_in_progress(const std::function<bool()> &, Time) { return resume_restore_pending; }
   namespace request_policy {
     bool supersede_restore_for_virtual_display(const std::function<void()> &disarm, const std::function<bool()> &restoring) {
       disarm(); return !restoring();
     }
   }
 }
+struct rtsp_physical_fallback_t {
+  Time normal_deadline;
+  static Time restore_deadline(bool) { return fake_now + 4s; }
+};
+namespace mail {
+  constexpr int shutdown = 1;
+  struct Event { bool peek() const { return false; } };
+  struct Manager { template<class T> Event *event(int) { return nullptr; } } *man = nullptr;
+}
+bool capture_shutdown_requested() { return false; }
+''' + disarm_factory + r'''
 int creation_entries = 0;
 bool identity_available = true;
-void prepare_resume(ResumeSession &session, bool request_virtual_display) {
+void prepare_resume(ResumeSession &session, bool request_virtual_display, bool restore_during_sample = false) {
   ResumeSession *launch_session = &session;
   const bool allow_display_changes = false, shared_virtual_display_mode = false;
   bool retained_resume_recovery_rearm = false;
@@ -781,19 +831,52 @@ void prepare_resume(ResumeSession &session, bool request_virtual_display) {
   const bool include_identity_log_fields = true;
   auto reserve_normal_vdd_identity = [] { return identity_available; };
   auto apply_framegen_refresh_policy = [](bool) {};
-  const auto display_startup_deadline = fake_now + 2s;
-  const std::function<bool()> display_startup_cancelled = [] { return false; };
-  [[maybe_unused]] const std::function<void()> disarm_startup_restore = [&] {
-    (void) display_helper_integration::disarm_pending_restore(display_startup_cancelled, display_startup_deadline, true);
+  const bool sample_physical_desktop = true, no_active_sessions = true, capture_display_recovery = false;
+  const bool joining_existing_game_output = false;
+''' + preflight + r'''
+  advance(5000); // Retained output lookup can outlive the initial preflight deadline.
+  const auto started = fake_now;
+  const physical_deadline_t baseline {
+    Time::max(), 0,
+    [] { return display_helper_integration::resume_restore_pending; },
+    [restore_during_sample] { display_helper_integration::resume_restore_pending = restore_during_sample; }
   };
-  auto apply_virtual_display_request = [&](bool requested) { if (requested) { ++creation_entries; session.virtual_display = true; } };
+  display_helper_integration::resume_restore_pending = true;
+  // Use the same deadline reference as the production preparation function.
+  auto prepare = [&](const Time &display_startup_deadline) {
+    const auto *physical_fallback = &baseline;
+    auto apply_virtual_display_request = [&](bool requested) {
+      if (requested) {
+        require(fake_now == started + 3s && display_startup_deadline == fake_now + 8s,
+                "on-demand DISARM consumed Resume setup time");
+        require(baseline.samples == 1, "resume did not sample the physical desktop before creation");
+        ++creation_entries;
+        session.virtual_display = true;
+      }
+    };
 ''' + block + '\n' + tail + r'''
+  };
+  prepare(display_startup_deadline);
+  if (session.virtual_display_needs_resume_apply || session.virtual_display_recreated_on_demand) {
+    disarm_startup_restore();
+    require(fake_now == started + 3s && display_startup_deadline == fake_now + 8s,
+            "Resume did not share one preflight before display setup");
+    advance(5000);
+    require(!display_startup_cancelled(), "Resume cancellation kept the old deadline");
+  } else {
+    require(fake_now == started, "unrelated Resume unnecessarily disarmed restore");
+  }
 }
 int main() {
   ResumeSession missing;
   prepare_resume(missing, true);
   require(missing.virtual_display_recreated_on_demand && creation_entries == 1,
           "missing resume display did not continue to creation with revert-on-disconnect disabled");
+  creation_entries = 0;
+  ResumeSession restoring;
+  prepare_resume(restoring, true, true);
+  require(restoring.virtual_display_failed && creation_entries == 0,
+          "resume attempted virtual display creation after a restore began during the sample");
   creation_entries = 0; VDISPLAY::existing = "DISPLAY10";
   ResumeSession existing; prepare_resume(existing, true);
   require(existing.virtual_display && existing.virtual_display_needs_resume_apply &&
@@ -811,7 +894,7 @@ int main() {
   ResumeSession denied; prepare_resume(denied, true);
   require(!denied.virtual_display_recreated_on_demand && creation_entries == 0,
           "failed identity reservation continued to creation");
-  std::cout << "5 production resume scenarios passed\n";
+  std::cout << "6 production resume scenarios passed\n";
 }
 '''
 
@@ -826,9 +909,11 @@ def target_entry():
     """
     nvhttp = (args.nvhttp_source or root / 'src/nvhttp.cpp').read_text()
     classification = statement(nvhttp, 'bool is_input_only = config::input.enable_input_only_mode')
-    begin = nvhttp.index('const auto display_startup_deadline =', nvhttp.index(classification))
+    begin = nvhttp.index('const auto disarm_startup_restore =', nvhttp.index(classification))
     end = nvhttp.index('request_audio_hold.attach(launch_session->audio_context_guard);', begin)
     entry = nvhttp[begin:end + len('request_audio_hold.attach(launch_session->audio_context_guard);')]
+    clock_start = nvhttp.index('const auto display_startup_deadline =', end)
+    entry += '\n' + nvhttp[clock_start:nvhttp.index('rtsp_physical_fallback_t physical_fallback', clock_start)]
     prepare = statement(nvhttp, 'prepare_virtual_display_for_session(', end)
     input_match = re.search(r'if \([^)]*is_input_only[^)]*\) \{', nvhttp[nvhttp.index('void prepare_virtual_display_for_session('):])
     input_begin = nvhttp.index('void prepare_virtual_display_for_session(') + input_match.start()
@@ -839,7 +924,9 @@ def target_entry():
     preapply = nvhttp[apply_begin:apply_end] + '\n#endif\n}\n'
     body = admission(False).split('int main() {', 1)[0]
     body += r"""
+#ifndef _WIN32
 #define _WIN32
+#endif
 namespace config {
   struct Input { bool enable_input_only_mode = true; } input;
   int video = 0;
@@ -851,10 +938,18 @@ namespace VDISPLAY::policy { using retained_resume_recovery_rearm_t = int; }
 namespace rtsp_stream {
   struct launch_session_t {
     bool input_only = false, display_config_preapply_attempted = false, display_config_preapplied = false;
+    bool virtual_display = false;
     std::shared_ptr<void> audio_context_guard;
   };
 }
-int disabled_requests = 0, creation_mutations = 0, preapply_requests = 0, apply_calls = 0;
+struct rtsp_physical_fallback_t : physical_deadline_t {
+  explicit rtsp_physical_fallback_t(Time value) : physical_deadline_t{value} {}
+  bool display_apply_pending = false, virtual_layout_applied = false, display_apply_attempted = false;
+  static Time restore_deadline(bool) { return fake_now + 2s; }
+  Time virtual_deadline() const { return deadline; }
+};
+bool capture_shutdown_requested() { return shutting_down; }
+int disabled_requests = 0, creation_mutations = 0, preapply_requests = 0, apply_calls = 0, entry_samples = 0;
 Time entry_deadline {}, apply_deadline {};
 bool entry_input_only = false;
 namespace dispatch { bool include_request_identity_log_fields(int) { return true; } }
@@ -869,14 +964,15 @@ std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session_from_snapshot
 namespace display_helper_integration {
   constexpr auto kStreamStartApplyVerificationTimeout = 2s;
   enum class ApplyRetryPolicy { StreamStart };
+  struct ApplyVerificationTicket { bool mutation_possible = false; };
   namespace helpers {
     std::optional<int> build_request_from_session(int, const rtsp_stream::launch_session_t &, bool) {
       ++preapply_requests;
       return 1;
     }
   }
-  bool apply(int, std::nullptr_t, const std::function<bool()> &, ApplyRetryPolicy, Time deadline) {
-    ++apply_calls; apply_deadline = deadline; return true;
+  bool apply(int, ApplyVerificationTicket *ticket, const std::function<bool()> &, ApplyRetryPolicy, Time deadline) {
+    ++apply_calls; apply_deadline = deadline; ticket->mutation_possible = true; return true;
   }
 }
 void prepare_virtual_display_for_session(
@@ -886,12 +982,16 @@ void prepare_virtual_display_for_session(
   std::optional<video::encoder_probe_adapter_hint_lease_t> &,
   VDISPLAY::policy::retained_resume_recovery_rearm_t *,
   const std::function<void()> &disarm_startup_restore,
-  const std::function<bool()> &display_startup_cancelled, Time display_startup_deadline, bool, bool) {
+  const std::function<bool()> &display_startup_cancelled, Time display_startup_deadline, bool, bool,
+  bool, bool, rtsp_physical_fallback_t *physical_fallback) {
+  require(display_startup_deadline == fake_now + display_helper_integration::kStreamStartApplyVerificationTimeout,
+          "the previous session's restore consumed the new session's display setup time");
   entry_deadline = display_startup_deadline;
   auto disable_virtual_display_request = [] { ++disabled_requests; };
 """ + input_guard + r"""
     production_mutation(display_startup_deadline, display_startup_cancelled,
-                        disarm_startup_restore, creation_mutations);
+                        disarm_startup_restore, creation_mutations, physical_fallback);
+    entry_samples = physical_fallback->samples;
   }
 }
 void production_ordinary_launch_entry(int appid, const std::string &appuuid_str) {
@@ -904,6 +1004,7 @@ void production_ordinary_launch_entry(int appid, const std::string &appuuid_str)
   entry_deadline = fake_now + display_helper_integration::kStreamStartApplyVerificationTimeout;
 #ifdef _WIN32
 """ + entry.replace('std::chrono::steady_clock::now()', 'clock_now()') + r"""
+  rtsp_physical_fallback_t physical_fallback {display_startup_deadline};
   std::optional<std::string> pending_output_override;
   std::optional<video::encoder_probe_adapter_hint_lease_t> pending_adapter_hint;
 """ + prepare + preapply + r"""
@@ -913,7 +1014,7 @@ int main() {
     for (bool recent : {true, false}) {
       for (int failure : {0, 1, 2, 3}) {
         reset();
-        disabled_requests = creation_mutations = preapply_requests = apply_calls = 0;
+        disabled_requests = creation_mutations = preapply_requests = apply_calls = entry_samples = 0;
         entry_deadline = apply_deadline = {};
         if (recent) g_last_revert_us = now_steady_us();
         if (failure == 1) reset_ok = false;
@@ -929,6 +1030,8 @@ int main() {
         require(reset_calls == 1 && killed == 0 && g_restore_expected == (failure != 0),
                 "actual entry preflight skipped recovery or killed/lost a known live restore guard");
         require(disabled_requests == (input_only ? 1 : 0), "actual preparation input-only guard changed");
+        if (input_only) require(entry_samples == 0, "input-only Launch sampled the desktop");
+        else if (failure == 0) require(entry_samples == 1, "Launch did not carry physical fallback sampling into mutation");
         require(creation_mutations == (!input_only && failure == 0 ? 1 : 0),
                 "entry VDD route admitted failed recovery or input-only mutation");
         require(preapply_requests == (input_only ? 0 : 1) && apply_calls == (input_only ? 0 : 1),

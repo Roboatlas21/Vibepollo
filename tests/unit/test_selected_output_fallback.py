@@ -191,6 +191,7 @@ namespace config {
     } dd;
     virtual_display_mode_e virtual_display_mode = virtual_display_mode_e::disabled;
     virtual_display_layout_e virtual_display_layout = virtual_display_layout_e::exclusive;
+    bool virtual_display_fast_fallback = true;
     std::string output_name;
   };
   video_t video;
@@ -206,6 +207,7 @@ namespace rtsp_stream {
     std::optional<config::video_t::virtual_display_layout_e> virtual_display_layout_override;
     std::optional<std::string> output_name_override;
     bool virtual_display = false, virtual_display_failed = false;
+    bool virtual_display_request_resolved = false, capture_display_recovery = false;
     bool virtual_display_recreated_on_demand = false, virtual_display_needs_resume_apply = false;
     bool client_requests_virtual_display = false;
     std::optional<bool> client_virtual_display_override;
@@ -275,6 +277,18 @@ int main() {
   };
   for (bool sunshine : {true, false}) {
     use_sunshine = sunshine;
+    reset({physical}, "{physical}");
+    config::video.dd.configuration_option = config::video_t::dd_t::config_option_e::ensure_active;
+    launch_settings.virtual_display_failed = true;
+    for (bool resolved : {false, true}) for (bool fast : {false, true}) {
+      launch_settings.virtual_display_request_resolved = resolved;
+      config::video.virtual_display_fast_fallback = fast;
+      const auto request = display_helper_integration::helpers::request_preparation(config::video, launch_settings);
+      check("defer physical layout during virtual recovery", request.has_value(), !resolved);
+      launch_settings.capture_display_recovery = true;
+      check("allow confirmed fallback layout", display_helper_integration::helpers::request_preparation(config::video, launch_settings) == display_device::SingleDisplayConfiguration::DevicePreparation::EnsureActive, true);
+      launch_settings.capture_display_recovery = false;
+    }
     for (bool owned_override : {false, true}) {
       for (auto name : {"{vdd}", R"(\\.\display7)", "existing vdd"}) {
         reset({vdd}, name);

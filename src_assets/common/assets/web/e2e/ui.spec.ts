@@ -71,6 +71,22 @@ async function host(
   return patches;
 }
 
+test('Windows launch and resume share one physical fallback setting across display pages', async ({ page }) => {
+  const patches = await host(page, 'windows');
+  const toggle = page.locator('#setting-virtual_display_fast_fallback');
+  await page.goto('/v2/settings');
+  await expect(toggle).toBeChecked();
+  await expect(page.getByText('Fall back sooner to a physical monitor', { exact: true })).toBeVisible();
+  await toggle.uncheck();
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await expect.poll(() => patches).toEqual([{ virtual_display_fast_fallback: false }]);
+  await page.goto('/v2/settings?category=display');
+  await expect(toggle).not.toBeChecked();
+  await toggle.check();
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await expect.poll(() => patches[1]).toEqual({ virtual_display_fast_fallback: true });
+});
+
 test('Linux Everyday presents essentials and preserves unrelated values when saving', async ({
   page,
 }) => {

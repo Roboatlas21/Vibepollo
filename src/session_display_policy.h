@@ -28,9 +28,7 @@ namespace proc::display_policy {
     }
   }
 
-  // Launch/resume never fail because this screen is missing: the stream starts
-  // on the existing display, and the client receives this warning code together
-  // with the fallback text below as its message.
+  // Successful physical fallback includes this warning in the launch or resume response.
   inline constexpr std::string_view virtual_display_unavailable_warning = "virtual_display_unavailable";
 
   /**

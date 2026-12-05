@@ -26,8 +26,10 @@ def fixture(root):
     video = (root / 'src/video.cpp').read_text()
     capture = block(video, '  void captureThread(')
     callback = block(capture, 'auto push_captured_image_callback = ')
-    create = next(line.strip() for line in capture.splitlines() if 'disp = platf::display(' in line)
-    reset = next(line.strip() for line in capture.splitlines() if 'reset_display(disp,' in line)
+    create_at = capture.index('disp = platf::display(')
+    create = capture[create_at:capture.index(';', create_at) + 1]
+    reset_at = capture.index('reset_display(disp,')
+    reset = capture[reset_at:capture.index(';', reset_at) + 1]
     initial_loop = capture.index('while (capture_ctx_queue->running()) {')
     initial = capture[capture.index('{', initial_loop) + 1:capture.index('if (capture_config.capture_source', initial_loop)]
     reinit = capture.index('case platf::capture_e::reinit:')
@@ -95,10 +97,12 @@ struct config_t {
 };
 namespace platf {
 struct img_t { int capture_id; };
+using adapter_id_t = int;
 int active = 0, peak_active = 0, generations = 0;
 DXGI_RATIONAL desktop_refresh {0, 1};
 int desktop_refresh_rounded = 0;
 struct display_t {
+  std::uint64_t recovery_capture_instance = 0;
   int client_frame_rate = 0;
   DXGI_RATIONAL client_frame_rate_strict {0, 0};
   DXGI_RATIONAL display_refresh_rate {0, 1};
@@ -117,13 +121,15 @@ struct display_t {
   }
 };
 namespace dxgi { using display_base_t = display_t; }
-std::shared_ptr<display_t> display(int, const std::string &, const config_t &config) {
+std::shared_ptr<display_t> display(int, const std::string &, const config_t &config, std::optional<adapter_id_t> = std::nullopt) {
   return std::make_shared<display_t>(config);
 }
 }
-void reset_display(std::shared_ptr<platf::display_t> &disp, int type, const std::string &name, const config_t &config) {
-  disp = platf::display(type, name, config);
+void reset_display(std::shared_ptr<platf::display_t> &disp, int type, const std::string &name, const config_t &config,
+                   std::optional<platf::adapter_id_t> adapter = std::nullopt) {
+  disp = platf::display(type, name, config, adapter);
 }
+void observe_recovery_capture_frame(const std::string &, std::uint64_t) {}
 using image_event_t = safe::event_t<std::shared_ptr<platf::img_t>>;
 struct capture_ctx_t { std::shared_ptr<image_event_t> images; config_t config; };
 using video::capture_config_for_consumers;
@@ -138,6 +144,8 @@ struct run_t {
   std::vector<capture_ctx_t> capture_ctxs;
   std::shared_ptr<safe::queue_t<capture_ctx_t>> capture_ctx_queue = std::make_shared<safe::queue_t<capture_ctx_t>>(30);
   std::shared_ptr<platf::display_t> disp;
+  struct capture_target_t { std::optional<platf::adapter_id_t> adapter; };
+  std::optional<capture_target_t> capture_target;
   config_t producer_config {};
   struct formats_t { int dev_type = 0; } formats;
   struct encoder_t { formats_t *platform_formats; } encoder {&formats};

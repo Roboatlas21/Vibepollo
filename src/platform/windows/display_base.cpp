@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cwchar>
 #include <limits>
@@ -165,11 +166,24 @@ namespace platf::dxgi {
     return is_windows_23h2_or_later();
   }
 
+  static bool wait_for_capture_retry(std::stop_token stop, std::chrono::milliseconds delay) {
+    if (stop.stop_possible()) {
+      std::mutex mutex;
+      std::unique_lock lock(mutex);
+      std::condition_variable_any wake;
+      wake.wait_for(lock, stop, delay, [] { return false; });
+    } else {
+      std::this_thread::sleep_for(delay);
+    }
+    return !stop.stop_requested();
+  }
+
   /**
    * DDAPI-specific initialization goes here.
    */
   int duplication_t::init(display_base_t *display, const ::video::config_t &config) {
     HRESULT status;
+    const auto &probe_stop = config.capture_probe_stop;
 
     // Capture format will be determined from the first call to AcquireNextFrame()
     display->capture_format = DXGI_FORMAT_UNKNOWN;
@@ -189,6 +203,7 @@ namespace platf::dxgi {
 
         // We try this twice, in case we still get an error on reinitialization
         for (int x = 0; x < 2; ++x) {
+          if (probe_stop.stop_requested()) return -1;
           // Ensure we can duplicate the current display
           syncThreadDesktop();
 
@@ -196,7 +211,7 @@ namespace platf::dxgi {
           if (SUCCEEDED(status)) {
             break;
           }
-          std::this_thread::sleep_for(200ms);
+          if (!wait_for_capture_retry(probe_stop, 200ms)) return -1;
         }
 
         // We don't retry with DuplicateOutput() because we can hit this codepath when we're racing
@@ -217,6 +232,7 @@ namespace platf::dxgi {
         }
 
         for (int x = 0; x < 2; ++x) {
+          if (probe_stop.stop_requested()) return -1;
           // Ensure we can duplicate the current display
           syncThreadDesktop();
 
@@ -224,7 +240,7 @@ namespace platf::dxgi {
           if (SUCCEEDED(status)) {
             break;
           }
-          std::this_thread::sleep_for(200ms);
+          if (!wait_for_capture_retry(probe_stop, 200ms)) return -1;
         }
 
         if (FAILED(status)) {
@@ -363,6 +379,25 @@ namespace platf::dxgi {
         BOOST_LOG(error) << "Couldn't acquire next frame [0x"sv << util::hex(status).to_string_view();
         return capture_e::error;
     }
+  }
+
+  capture_e duplication_t::probe_capture_ready(std::stop_token stop) {
+    while (!stop.stop_requested()) {
+      DXGI_OUTDUPL_FRAME_INFO info {};
+      resource_t::pointer frame_pointer {};
+      const auto status = next_frame(info, std::chrono::milliseconds(50), &frame_pointer);
+      resource_t frame {frame_pointer};
+      if (status == capture_e::ok) {
+        // A cursor-only update cannot seed the capture loop's desktop image.
+        const bool desktop_frame = frame && (info.AccumulatedFrames != 0 || info.LastPresentTime.QuadPart != 0);
+        if (const auto release_status = release_frame(); release_status != capture_e::ok) return release_status;
+        if (desktop_frame) return stop.stop_requested() ? capture_e::interrupted : capture_e::ok;
+      } else if (status != capture_e::timeout) {
+        return status;
+      }
+      if (!stop.stop_possible()) break;
+    }
+    return stop.stop_requested() ? capture_e::interrupted : capture_e::timeout;
   }
 
   capture_e duplication_t::reset(dup_t::pointer dup_p) {
@@ -685,9 +720,11 @@ namespace platf::dxgi {
    * @param adapter The DXGI adapter to use for capture.
    * @param output The DXGI output to capture.
    * @param enumeration_only Specifies whether this test is occurring for display enumeration.
+   * @param probe_stop Cancels retries during a deadline-bound startup probe.
    */
-  bool test_dxgi_duplication(adapter_t &adapter, output_t &output, bool enumeration_only) {
+  bool test_dxgi_duplication(adapter_t &adapter, output_t &output, bool enumeration_only, std::stop_token probe_stop) {
     capture_initialization_display_unavailable = false;
+    if (probe_stop.stop_requested()) return false;
     D3D_FEATURE_LEVEL featureLevels[] {
       D3D_FEATURE_LEVEL_11_1,
       D3D_FEATURE_LEVEL_11_0,
@@ -725,6 +762,7 @@ namespace platf::dxgi {
 
     // Check if we can use the Desktop Duplication API on this output
     for (int x = 0; x < 2; ++x) {
+      if (probe_stop.stop_requested()) return false;
       dup_t dup;
 
       // Only resynchronize the thread desktop when not enumerating displays.
@@ -743,9 +781,8 @@ namespace platf::dxgi {
       // capture the current desktop, just bail immediately. Retrying won't help.
       if (enumeration_only && status == E_ACCESSDENIED) {
         break;
-      } else {
-        std::this_thread::sleep_for(200ms);
       }
+      if (!wait_for_capture_retry(probe_stop, 200ms)) return false;
     }
 
     BOOST_LOG(error) << "DuplicateOutput() test failed [0x"sv << util::hex(status).to_string_view() << ']';
@@ -778,6 +815,8 @@ namespace platf::dxgi {
     const std::optional<LUID> &required_adapter_luid,
     const bool preserve_capture_for_input_geometry
   ) {
+    const auto &probe_stop = config.capture_probe_stop;
+    if (probe_stop.stop_requested()) return -1;
     static std::once_flag windows_cpp_once_flag;
 
     std::call_once(windows_cpp_once_flag, []() {
@@ -883,6 +922,7 @@ namespace platf::dxgi {
     bool enumeration_failed = false;
     adapter_t::pointer adapter_p;
     for (int tries = 0; tries < 2; ++tries) {
+      if (probe_stop.stop_requested()) return -1;
       for (int x = 0;; ++x) {
         adapter_p = nullptr;
         const auto enumerate_adapter_status = factory->EnumAdapters1(x, &adapter_p);
@@ -914,6 +954,7 @@ namespace platf::dxgi {
 
         dxgi::output_t::pointer output_p;
         for (int y = 0;; ++y) {
+          if (probe_stop.stop_requested()) return -1;
           output_p = nullptr;
           const auto enumerate_output_status = adapter_tmp->EnumOutputs(y, &output_p);
           if (enumerate_output_status == DXGI_ERROR_NOT_FOUND) {
@@ -944,7 +985,7 @@ namespace platf::dxgi {
           if (desc.AttachedToDesktop) {
             matched_attached_output = true;
           }
-          if (desc.AttachedToDesktop && (skip_dd_test || test_dxgi_duplication(adapter_tmp, output_tmp, false))) {
+          if (desc.AttachedToDesktop && (skip_dd_test || test_dxgi_duplication(adapter_tmp, output_tmp, false, probe_stop))) {
             output = std::move(output_tmp);
             captured_output_desc = desc;
 
@@ -984,8 +1025,9 @@ namespace platf::dxgi {
 
       // If we made it here without finding an output, try to power on the display and retry.
       if (tries == 0) {
+        if (probe_stop.stop_requested()) return -1;
         SetThreadExecutionState(ES_DISPLAY_REQUIRED);
-        Sleep(500);
+        if (!wait_for_capture_retry(probe_stop, 500ms)) return -1;
       }
     }
 
@@ -1575,7 +1617,7 @@ namespace platf {
           }
 
           // Don't include the display in the list if we can't actually capture it.
-          if (desc.AttachedToDesktop && dxgi::test_dxgi_duplication(adapter, output, true)) {
+          if (desc.AttachedToDesktop && dxgi::test_dxgi_duplication(adapter, output, true, {})) {
             outputs.emplace_back(dxgi::capture_output_identity_t {
               .output_name = std::move(device_name),
               .adapter_id = adapter_id,
@@ -1675,6 +1717,7 @@ namespace platf {
           BOOST_LOG(info) << "capture=idd-push initialized the live frame-push session.";
           return frame_push_display;
         }
+        if (config.capture_probe_stop.stop_requested()) return {};
       }
 #else
       frame_push_selection = frame_push::policy::select(true, false, false, false, false);

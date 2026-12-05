@@ -60,7 +60,8 @@ namespace platf::display_helper_client {
     // Shutdown-class callers (owned recovery/teardown workers) collapse the
     // connect and send caps to kShutdownIpcTimeoutMs. Ordinary applies always
     // carry a cancellation predicate now, so it cannot imply this by itself.
-    bool shutdown_class_caller = false);
+    bool shutdown_class_caller = false,
+    bool *write_attempted_out = nullptr);
 
   // Wait for helper verification result after APPLY (v2 engine only).
   // Returns nullopt on timeout/unavailable.
@@ -92,14 +93,18 @@ namespace platf::display_helper_client {
   bool send_refresh_rate(const std::string &device_id, std::uint32_t numerator, std::uint32_t denominator);
 
   // Send REVERT with optional JSON payload.
-  bool send_revert(const std::string &json_payload = {}, std::uint64_t *connection_generation_out = nullptr);
+  bool send_revert(
+    const std::string &json_payload = {},
+    std::uint64_t *connection_generation_out = nullptr,
+    bool *write_attempted_out = nullptr);
 
   // Bounded stream-start REVERT. Control ownership, connection setup, and
   // frame dispatch all share operation_deadline.
   bool send_revert_within(
     const std::string &json_payload,
     std::chrono::steady_clock::time_point operation_deadline,
-    std::function<bool()> cancellation_predicate = {});
+    std::function<bool()> cancellation_predicate = {},
+    bool *write_attempted_out = nullptr);
 
   // Ask the already-connected helper for the outcome of one exact restore
   // ticket. With park=true, a Failed reply also confirms the helper has parked
@@ -145,7 +150,8 @@ namespace platf::display_helper_client {
   bool send_snapshot_current_within(
     const std::string &json_payload,
     std::chrono::steady_clock::time_point operation_deadline,
-    std::function<bool()> cancellation_predicate = {});
+    std::function<bool()> cancellation_predicate = {},
+    bool require_completion = false);
 
   // Reset helper-side persistence/state (best-effort)
   bool send_reset();

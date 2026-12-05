@@ -1019,6 +1019,14 @@ namespace proc {
     vDisplayDriverStatus.store(status, std::memory_order_release);
   }
 
+  void markVDisplayDriverReadyIfUnknown(const VDISPLAY::DRIVER_SELECTION selection) {
+    std::lock_guard<std::mutex> lock(vdisplay_driver_status_mutex);
+    if (vDisplayDriverStatus.load(std::memory_order_acquire) == VDISPLAY::DRIVER_STATUS::UNKNOWN) {
+      vDisplayDriverSelection.store(selection, std::memory_order_release);
+      vDisplayDriverStatus.store(VDISPLAY::DRIVER_STATUS::OK, std::memory_order_release);
+    }
+  }
+
   void onVDisplayWatchdogFailed() {
     setVDisplayDriverStatus(VDISPLAY::DRIVER_STATUS::WATCHDOG_FAILED);
     VDISPLAY::closeVDisplayDevice();
@@ -3083,6 +3091,30 @@ namespace proc {
   int proc_t::current_app_id() const {
     return _app_id.load(std::memory_order_acquire);
   }
+
+#ifdef _WIN32
+  config::runtime_output_override_lease_t proc_t::switch_physical_capture_output(
+    std::string device_id, config::runtime_output_override_lease_t expected_lease, bool &owned_by_app
+  ) {
+    // App teardown may be waiting on the capture worker under this lock.
+    std::unique_lock lifecycle_lock(nvhttp::stream_lifecycle_mutex(), std::defer_lock);
+    owned_by_app = false;
+    const auto lock_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+    while (!lifecycle_lock.try_lock()) {
+      if (std::chrono::steady_clock::now() >= lock_deadline) {
+        BOOST_LOG(debug) << "Manual display switch skipped because the stream lifecycle is busy.";
+        return 0;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto lease = config::replace_runtime_physical_capture_output_if_lease(std::move(device_id), expected_lease);
+    if (lease && current_app_id() > 0) {
+      _runtime_output_override_lease = lease;
+      owned_by_app = true;
+    }
+    return lease;
+  }
+#endif
 
   void proc_t::resume() {
     BOOST_LOG(info) << "Session resuming for app [" << _app_name << "].";

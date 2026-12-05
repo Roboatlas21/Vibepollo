@@ -58,7 +58,29 @@ bool prefer_virtual = true;
 std::optional<std::string> virtual_output = "virtual";
 bool should_prefer_virtual_display() { return prefer_virtual; }
 auto active_virtual_display_dxgi_name() { return virtual_output; }
-namespace config { std::string get_active_output_name() { return "virtual"; } }
+namespace config {
+  std::optional<std::string> target;
+  bool physical_pin = false;
+  auto runtime_output_name_override() { return target; }
+  auto runtime_physical_capture_output() { return physical_pin ? target : std::nullopt; }
+  std::string get_active_output_name() { return "virtual"; }
+}
+namespace platf::dxgi { bool secure = false; bool is_secure_desktop_active() { return secure; } }
+namespace VDISPLAY {
+  std::optional<std::string> resolveActiveVirtualDisplayDeviceId(const std::string &name, const std::string &, bool allow_any) {
+    if (allow_any) throw "exact output resolution required";
+    return name == "virtual" ? std::optional<std::string>{"vdd-id"} : std::nullopt;
+  }
+  std::optional<bool> is_any_managed_virtual_display_output(const std::string &id) { return id == "vdd-id" || id == "virtual"; }
+}
+namespace display_device {
+  std::optional<std::string> attached;
+  auto active_display_name_for_device_id(const std::string &id) {
+    if (id == "virtual") return std::optional<std::string>{};
+    if (id != "vdd-id") throw "unexpected capture target";
+    return attached;
+  }
+}
 namespace boost {
   bool iequals(const std::string &a, const std::string &b) {
     return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
@@ -121,7 +143,43 @@ int main() {
   advance(4);
   check(!ensure_virtual_display_ready(names, index), "unresolved timeout cannot approve physical capture");
 
-  // Preference changes (including lock-screen policy) release a pending wait.
+  // Winlogon normally prefers an available physical monitor. An attached
+  // session VDD still owns capture even when duplication enumeration omits it.
+  prefer_virtual = false;
+  config::target = "vdd-id";
+  platf::dxgi::secure = true;
+  display_device::attached = "virtual";
+  check(ensure_virtual_display_ready(names, index) && names.at(index) == "virtual", "locked VDD opens by device ID");
+  index = 0;
+  check(ensure_virtual_display_ready(names, index) && names.at(index) == "virtual" &&
+        std::count(names.begin(), names.end(), "virtual") == 1, "retry selects the existing virtual entry");
+  index = 0;
+  check(ensure_virtual_display_ready(names, index, false) && index == 0, "locked exact-output session is unchanged");
+  config::target = "virtual"; index = 0;
+  check(ensure_virtual_display_ready(names, index) && index == 1, "named managed output uses its verified capture-list entry");
+  names = {"physical"}; index = 0;
+  check(ensure_virtual_display_ready(names, index) && names.at(index) == "virtual", "named VDD resolves independently of duplication enumeration");
+  display_device::attached.reset();
+  names = {"physical", "virtual"}; index = 0;
+  check(!ensure_virtual_display_ready(names, index), "withdrawn named VDD rejects a stale capture-list entry");
+  display_device::attached = "virtual";
+  check(ensure_virtual_display_ready(names, index) && names.at(index) == "virtual", "returning named VDD is verified again");
+  config::target = "vdd-id";
+  display_device::attached.reset();
+  check(!ensure_virtual_display_ready(names, index), "withdrawn VDD cannot authorize the other monitor");
+  config::target = "vdd-id";
+  display_device::attached = "virtual";
+  config::physical_pin = true;
+  index = 0;
+  check(ensure_virtual_display_ready(names, index) && index == 0, "locked physical pin remains physical");
+  config::physical_pin = platf::dxgi::secure = false;
+  display_device::attached.reset();
+  config::target.reset();
+  names = {"physical"};
+
+  // Preference changes release a pending wait.
+  prefer_virtual = true;
+  check(!ensure_virtual_display_ready(names, index), "virtual preference starts a pending wait");
   prefer_virtual = false;
   check(ensure_virtual_display_ready(names, index) && index == 0, "physical preference ends wait");
   prefer_virtual = true;

@@ -143,6 +143,7 @@ const defaultGroups = [
       adapter_pnp_id: '',
       output_name: '',
       virtual_display_mode: 'per_client',
+      virtual_display_fast_fallback: true,
       virtual_display_layout: 'exclusive',
       virtual_display_keep_while_paused: true,
       virtual_display_max_clients: 4,

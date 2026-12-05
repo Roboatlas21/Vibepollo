@@ -722,7 +722,8 @@ namespace platf::display_helper_client {
     platf::dxgi::INamedPipe &pipe,
     MsgType type,
     const std::vector<uint8_t> &payload,
-    std::optional<int> send_timeout_override_ms = std::nullopt
+    std::optional<int> send_timeout_override_ms = std::nullopt,
+    bool *write_attempted_out = nullptr
   ) {
     display_helper::borrow::gate_t::scope_t borrow_mutation;
     const bool borrow_observer = type == MsgType::BorrowAcquire || type == MsgType::BorrowRelease ||
@@ -741,6 +742,7 @@ namespace platf::display_helper_client {
     out.push_back(static_cast<uint8_t>(type));
     out.insert(out.end(), payload.begin(), payload.end());
     const int timeout_ms = send_timeout_override_ms.value_or(effective_send_timeout());
+    if (write_attempted_out) *write_attempted_out = true;
     const bool ok = pipe.send(out, timeout_ms);
     if (!is_ping) {
       BOOST_LOG(info) << "Display helper IPC: send result=" << (ok ? "true" : "false");
@@ -1153,7 +1155,8 @@ namespace platf::display_helper_client {
     std::optional<std::uint64_t> expected_apply_generation = std::nullopt,
     std::uint64_t *connection_generation_out = nullptr,
     bool begins_untagged_response = false,
-    const std::function<bool()> &cancelled = {}
+    const std::function<bool()> &cancelled = {},
+    bool *write_attempted_out = nullptr
   ) {
     if (!session || !session->pipe) {
       return false;
@@ -1193,7 +1196,7 @@ namespace platf::display_helper_client {
       // held; a successor cannot slip between the frame and this marker.
       session->untagged_response_pending.store(true, std::memory_order_release);
     }
-    const bool sent = send_message(*session->pipe, type, payload, send_timeout_override_ms);
+    const bool sent = send_message(*session->pipe, type, payload, send_timeout_override_ms, write_attempted_out);
     if (!sent && reserve_untagged) {
       session->untagged_response_pending.store(false, std::memory_order_release);
     }
@@ -1266,10 +1269,9 @@ namespace platf::display_helper_client {
     if (send_timeout_cap_ms) {
       send_timeout_ms = std::min(send_timeout_ms, *send_timeout_cap_ms);
     }
-    if (write_attempted_out && send_timeout_ms > 0) *write_attempted_out = true;
     const bool sent =
       send_timeout_ms > 0 &&
-      send_message(*session->pipe, type, payload, send_timeout_ms);
+      send_message(*session->pipe, type, payload, send_timeout_ms, write_attempted_out);
     if (!sent && reserve_untagged) {
       session->untagged_response_pending.store(false, std::memory_order_release);
     }
@@ -1524,8 +1526,10 @@ namespace platf::display_helper_client {
     std::uint64_t *connection_generation_out,
     std::function<bool()> cancellation_predicate,
     int operation_timeout_ms,
-    bool shutdown_class_caller) {
+    bool shutdown_class_caller,
+    bool *write_attempted_out) {
     BOOST_LOG(debug) << "Display helper IPC: APPLY request queued (json_len=" << json.size() << ")";
+    if (write_attempted_out) *write_attempted_out = false;
     const bool operation_is_bounded = operation_timeout_ms > 0;
     const auto operation_deadline =
       operation_is_bounded ?
@@ -1655,7 +1659,8 @@ namespace platf::display_helper_client {
           send_cap,
           &sent_connection_generation,
           true,
-          response_cancelled)) {
+          response_cancelled,
+          write_attempted_out)) {
       return false;
     }
     remember_issued_apply_request_id(request_id);
@@ -1776,8 +1781,9 @@ namespace platf::display_helper_client {
     return false;
   }
 
-  bool send_revert(const std::string &json_payload, std::uint64_t *connection_generation_out) {
+  bool send_revert(const std::string &json_payload, std::uint64_t *connection_generation_out, bool *write_attempted_out) {
     BOOST_LOG(debug) << "Display helper IPC: REVERT request queued";
+    if (write_attempted_out) *write_attempted_out = false;
     const auto wait_generation = cancel_or_begin_apply_wait();
     const auto session = connected_session();
     if (!session) {
@@ -1791,14 +1797,19 @@ namespace platf::display_helper_client {
       payload,
       std::nullopt,
       wait_generation,
-      connection_generation_out);
+      connection_generation_out,
+      false,
+      {},
+      write_attempted_out);
   }
 
   bool send_revert_within(
     const std::string &json_payload,
     const std::chrono::steady_clock::time_point operation_deadline,
-    std::function<bool()> cancellation_predicate) {
+    std::function<bool()> cancellation_predicate,
+    bool *write_attempted_out) {
     BOOST_LOG(debug) << "Display helper IPC: bounded REVERT request queued";
+    if (write_attempted_out) *write_attempted_out = false;
     const auto operation_cancelled = [&] {
       return (cancellation_predicate && cancellation_predicate()) ||
              std::chrono::steady_clock::now() >= operation_deadline;
@@ -1834,7 +1845,8 @@ namespace platf::display_helper_client {
       kSendTimeoutMs,
       nullptr,
       false,
-      operation_cancelled
+      operation_cancelled,
+      write_attempted_out
     );
   }
 
@@ -2089,7 +2101,8 @@ namespace platf::display_helper_client {
   bool send_snapshot_current_within(
     const std::string &json_payload,
     const std::chrono::steady_clock::time_point operation_deadline,
-    std::function<bool()> cancellation_predicate) {
+    std::function<bool()> cancellation_predicate,
+    const bool require_completion) {
     BOOST_LOG(debug) << "Display helper IPC: bounded SNAPSHOT_CURRENT request queued";
     // The snapshot shares the caller's stream-start budget while holding the
     // single response reader, so it keeps the same per-stage cap the unbounded
@@ -2125,7 +2138,7 @@ namespace platf::display_helper_client {
 
     std::vector<uint8_t> payload;
     std::optional<std::uint64_t> request_id;
-    if (protocol == ApplyResponseProtocol::V2) {
+    if (protocol == ApplyResponseProtocol::V2 || (require_completion && protocol == ApplyResponseProtocol::Unknown)) {
       request_id = next_auxiliary_request_id().fetch_add(1, std::memory_order_relaxed);
       try {
         auto snapshot_json = nlohmann::json::parse(
@@ -2175,7 +2188,7 @@ namespace platf::display_helper_client {
       return false;
     }
     if (!request_id) {
-      return true;
+      return !require_completion;
     }
 
     const int remaining = remaining_timeout_ms(stage_deadline);
@@ -2186,6 +2199,7 @@ namespace platf::display_helper_client {
             *request_id,
             cancelled
           )) {
+        remember_apply_response_protocol(session, ApplyResponseProtocol::V2);
         return *result;
       }
     }
@@ -2194,7 +2208,7 @@ namespace platf::display_helper_client {
     const bool superseded = (cancellation_predicate && cancellation_predicate()) ||
                             !session_is_current(session) ||
                             apply_wait_generation().load(std::memory_order_acquire) != wait_generation;
-    if (!superseded) {
+    if (!superseded && protocol == ApplyResponseProtocol::V2) {
       drop_connection_if_current_within(
         session,
         "missing bounded SNAPSHOT_CURRENT result",

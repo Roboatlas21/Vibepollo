@@ -18,6 +18,7 @@
 #include <atomic>
 #include <optional>
 #include <functional>
+#include <stop_token>
 #include <string>
 
 extern "C" {
@@ -102,6 +103,10 @@ namespace video {
     int pyrowave_link_bitrate_limit_kbps = 0;
     // Permission for this negotiated encoder to qualify the pending display transaction.
     std::shared_ptr<platf::capture_qualification_t> capture_qualification;
+#ifdef _WIN32
+    // A readiness probe can cancel its native capture open during retry waits.
+    std::stop_token capture_probe_stop {};
+#endif
   };
 
   platf::mem_type_e map_base_dev_type(AVHWDeviceType type);
@@ -522,12 +527,21 @@ namespace video {
     ready,
     display_unavailable,
     capture_failed,
+    no_frame,
     encoder_unavailable,
   };
 
   // Opens the real capture backend without encoding. Only a display-specific
   // initialization failure authorizes session-owned display recovery.
-  capture_probe_result_e probe_capture(const config_t &config);
+  // On ready, verified_output receives the name verified by this probe.
+  capture_probe_result_e probe_capture(
+    const config_t &config,
+    std::optional<platf::adapter_id_t> physical_adapter = std::nullopt,
+    std::optional<std::stop_token> readiness_probe = std::nullopt,
+    std::optional<std::string> output_device_id = std::nullopt,
+    std::string *verified_output = nullptr
+  );
+  int probe_startup_encoder(std::stop_token stop, std::optional<platf::adapter_id_t> physical_adapter = std::nullopt);
 #endif
 
   bool validate_encoder(

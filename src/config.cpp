@@ -933,6 +933,7 @@ namespace config {
 
     video_t::virtual_display_mode_e::per_client,  // virtual_display_mode
     video_t::virtual_display_layout_e::exclusive,  // virtual_display_layout
+    true,  // virtual_display_fast_fallback
     true,  // virtual_display_keep_while_paused
 
     4,  // virtual_display_max_clients
@@ -1968,6 +1969,11 @@ namespace config {
     }
 #endif
     generic_f(vars, "virtual_display_layout", video.virtual_display_layout, virtual_display_layout_from_view);
+    if (auto value = vars.find("virtual_display_fast_fallback"); value != vars.end()) {
+      auto &text = value->second;
+      text.erase(std::find_if_not(text.rbegin(), text.rend(), whitespace).base(), text.end());
+    }
+    bool_f(vars, "virtual_display_fast_fallback", video.virtual_display_fast_fallback);
     bool_f(vars, "virtual_display_keep_while_paused", video.virtual_display_keep_while_paused);
     int_between_f(vars, "virtual_display_max_clients", video.virtual_display_max_clients, {1, 8});
     bool_f(vars, "remote_monitor_mute_audio", video.remote_monitor_mute_audio);
@@ -2647,6 +2653,7 @@ namespace config {
     std::uint64_t g_next_runtime_output_override_lease {0};
     std::uint64_t g_runtime_output_override_lease {0};
 #ifdef _WIN32
+    bool g_runtime_output_is_pinned_physical = false;
     std::optional<std::string> g_deferred_virtual_output_name_override;
     std::uint64_t g_deferred_virtual_output_override_lease {0};
 #endif
@@ -3089,7 +3096,14 @@ namespace config {
     }
 #endif
 
-    std::uint64_t set_runtime_output_name_override_impl(std::optional<std::string> output_name, std::optional<std::string> exclusive_private_capture = std::nullopt, bool replace_private_only = false) {
+    std::uint64_t set_runtime_output_name_override_impl(
+      std::optional<std::string> output_name,
+      std::optional<std::string> exclusive_private_capture = std::nullopt,
+      bool replace_private_only = false,
+      [[maybe_unused]] bool pin_physical_capture = false,
+      [[maybe_unused]] runtime_output_override_lease_t expected_physical_lease = 0,
+      [[maybe_unused]] bool preserve_physical_pin = false
+    ) {
 #ifdef _WIN32
       bool should_schedule_deferred_reapply = false;
 #endif
@@ -3097,6 +3111,11 @@ namespace config {
 
       std::unique_lock<std::shared_mutex> lock(g_output_override_mutex);
       if (replace_private_only && !g_exclusive_private_capture) return 0;
+#ifdef _WIN32
+      if (preserve_physical_pin && g_runtime_output_is_pinned_physical) return 0;
+      if (expected_physical_lease != 0 &&
+          (!g_runtime_output_is_pinned_physical || g_runtime_output_override_lease != expected_physical_lease)) return 0;
+#endif
       // Increment for every publication or clear. A recovery rollback can
       // therefore clear only the exact override it published, even if a
       // newer session selects the same device id.
@@ -3106,6 +3125,7 @@ namespace config {
         g_runtime_output_name_override.reset();
         g_runtime_output_override_lease = 0;
 #ifdef _WIN32
+        g_runtime_output_is_pinned_physical = false;
         g_deferred_virtual_output_name_override.reset();
         g_deferred_virtual_output_override_lease = 0;
 #endif
@@ -3115,7 +3135,10 @@ namespace config {
 #ifdef _WIN32
       // Lock screen can black out external outputs. Defer virtual override only when we
       // have a usable physical fallback; otherwise keep virtual to avoid capture loss.
-      if (is_virtual_output_override(output_name) &&
+      g_runtime_output_is_pinned_physical = pin_physical_capture ||
+        (g_runtime_output_is_pinned_physical && g_runtime_output_name_override &&
+         boost::iequals(*g_runtime_output_name_override, *output_name));
+      if (!g_runtime_output_is_pinned_physical && is_virtual_output_override(output_name) &&
           platf::is_lock_screen_active() &&
           VDISPLAY::has_active_physical_display()) {
         if (!g_deferred_virtual_output_name_override || *g_deferred_virtual_output_name_override != *output_name) {
@@ -3265,6 +3288,10 @@ namespace config {
     return set_runtime_output_name_override_impl(std::move(output_name), std::move(exclusive_private_capture));
   }
 
+  runtime_output_override_lease_t set_runtime_virtual_output_if_unpinned(std::string device_id) {
+    return set_runtime_output_name_override_impl(std::move(device_id), std::nullopt, false, false, 0, true);
+  }
+
   bool clear_runtime_output_name_override_if_lease(runtime_output_override_lease_t lease) {
     if (lease == 0) {
       return false;
@@ -3273,6 +3300,9 @@ namespace config {
     std::unique_lock<std::shared_mutex> lock(g_output_override_mutex);
     bool cleared = false;
     if (g_runtime_output_override_lease == lease) {
+#ifdef _WIN32
+      g_runtime_output_is_pinned_physical = false;
+#endif
       g_exclusive_private_capture.reset();
       g_runtime_output_name_override.reset();
       g_runtime_output_override_lease = 0;
@@ -3289,6 +3319,21 @@ namespace config {
   }
 
 #ifdef _WIN32
+  void set_runtime_physical_capture_output(std::string device_id) {
+    (void) set_runtime_output_name_override_impl(std::move(device_id), std::nullopt, false, true);
+  }
+
+  std::optional<std::string> runtime_physical_capture_output(runtime_output_override_lease_t *lease) {
+    std::shared_lock<std::shared_mutex> lock(g_output_override_mutex);
+    if (lease) *lease = g_runtime_output_is_pinned_physical ? g_runtime_output_override_lease : 0;
+    return g_runtime_output_is_pinned_physical ? g_runtime_output_name_override : std::nullopt;
+  }
+
+  runtime_output_override_lease_t replace_runtime_physical_capture_output_if_lease(std::string device_id, runtime_output_override_lease_t lease) {
+    if (lease == 0) return 0;
+    return set_runtime_output_name_override_impl(std::move(device_id), std::nullopt, false, true, lease);
+  }
+
   void request_deferred_virtual_output_reapply_shutdown() {
     auto &worker = deferred_virtual_output_reapply_worker();
     {

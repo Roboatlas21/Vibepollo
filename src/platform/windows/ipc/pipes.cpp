@@ -691,18 +691,10 @@ namespace platf::dxgi {
     }
 
     void wait_for_client_connection(int milliseconds) override {
-      if (stop_requested()) {
-        return;
+      if (auto *pipe = active_pipe(); pipe && !stop_requested()) {
+        wait_for_connection(*pipe, milliseconds);
+        maybe_handshake();
       }
-      if (data_) {
-        data_->wait_for_client_connection(milliseconds);
-        return;
-      }
-      if (!control_) {
-        return;
-      }
-      control_->wait_for_client_connection(milliseconds);
-      maybe_handshake();
     }
 
     void disconnect() override {
@@ -724,6 +716,26 @@ namespace platf::dxgi {
     std::optional<DWORD> peer_process_id() override { auto *pipe = active_pipe(); return pipe ? pipe->peer_process_id() : std::nullopt; }
 
   private:
+    void wait_for_connection(INamedPipe &pipe, int milliseconds) {
+      if (!stop_requested_) {
+        pipe.wait_for_client_connection(milliseconds);
+        return;
+      }
+      const auto timeout = std::chrono::milliseconds(milliseconds > 0 ? milliseconds : 5000);
+      const auto deadline = std::chrono::steady_clock::now() + timeout;
+      while (!stop_requested() && !pipe.is_connected()) {
+        const auto started = std::chrono::steady_clock::now();
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - started);
+        if (remaining.count() <= 0) break;
+        const auto slice = std::min(remaining, std::chrono::milliseconds(50));
+        pipe.wait_for_client_connection(static_cast<int>(slice.count()));
+        if (!stop_requested() && !pipe.is_connected()) {
+          const auto idle = started + slice - std::chrono::steady_clock::now();
+          if (idle > std::chrono::steady_clock::duration::zero()) std::this_thread::sleep_for(idle);
+        }
+      }
+    }
+
     bool stop_requested() const {
       return stop_requested_ && stop_requested_();
     }
@@ -764,7 +776,9 @@ namespace platf::dxgi {
 
       while (!stop_requested() && std::chrono::steady_clock::now() < deadline) {
         size_t bytes_read = 0;
-        const PipeResult result = control_->receive(chunk, bytes_read, 1000);
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        const auto wait = std::clamp(remaining, std::chrono::milliseconds(1), std::chrono::milliseconds(stop_requested_ ? 50 : 1000));
+        const PipeResult result = control_->receive(chunk, bytes_read, static_cast<int>(wait.count()));
         if (stop_requested()) {
           return AnonymousPipeFactory::HandshakeAckResult::Failed;
         }
@@ -863,7 +877,7 @@ namespace platf::dxgi {
       if (stop_requested()) {
         return;
       }
-      data_pipe->wait_for_client_connection(0);
+      wait_for_connection(*data_pipe, 0);
       if (stop_requested()) {
         return;
       }
@@ -1369,7 +1383,10 @@ namespace platf::dxgi {
     } else if (waitResult == WAIT_TIMEOUT) {
       CancelIoEx(_pipe.get(), ctx.get());
       DWORD transferred = 0;
-      GetOverlappedResult(_pipe.get(), ctx.get(), &transferred, TRUE);
+      if (GetOverlappedResult(_pipe.get(), ctx.get(), &transferred, TRUE) && transferred > 0) {
+        bytesRead = static_cast<size_t>(transferred);
+        return Success;
+      }
       return Timeout;
     } else {
       BOOST_LOG(error) << "WinPipe::receive() wait failed, result=" << waitResult << ", error=" << GetLastError();
@@ -1454,7 +1471,9 @@ namespace platf::dxgi {
       CancelIoEx(_pipe.get(), ctx.get());
       // Wait for cancellation to complete to ensure OVERLAPPED structure safety
       DWORD transferred = 0;
-      GetOverlappedResult(_pipe.get(), ctx.get(), &transferred, TRUE);
+      if (GetOverlappedResult(_pipe.get(), ctx.get(), &transferred, TRUE)) {
+        _connected = true;
+      }
     } else {
       BOOST_LOG(error) << "ConnectNamedPipe wait failed, waitResult=" << waitResult << ", error=" << GetLastError();
     }

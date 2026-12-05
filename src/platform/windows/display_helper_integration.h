@@ -30,6 +30,8 @@ namespace display_helper_integration {
     std::uint64_t client_wait_generation {0};
     std::uint64_t connection_generation {0};
     bool uses_v2_helper {false};
+    // Even on failure, a write or a deferred apply may still change the display.
+    bool mutation_possible {false};
     std::chrono::steady_clock::time_point startup_deadline {};
   };
 
@@ -158,10 +160,12 @@ namespace display_helper_integration {
   bool reset_persistence();
 
   // Ask the helper to capture the current display snapshot without applying changes.
+  // Require completion when the caller needs proof the helper was idle.
   bool snapshot_current_display_state(
     std::function<bool()> cancellation_predicate = {},
     std::chrono::steady_clock::time_point operation_deadline =
-      std::chrono::steady_clock::time_point::max());
+      std::chrono::steady_clock::time_point::max(),
+    bool require_completion = false);
 
   // Enumerate display devices via helper (or return nullopt on failure).
   std::optional<display_device::EnumeratedDeviceList> enumerate_devices(

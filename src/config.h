@@ -163,6 +163,7 @@ namespace config {
 
     virtual_display_mode_e virtual_display_mode;
     virtual_display_layout_e virtual_display_layout;
+    bool virtual_display_fast_fallback = true;  ///< Limit virtual setup to five seconds after restore preflight when physical capture is verified, otherwise try full virtual recovery first.
     bool virtual_display_keep_while_paused;  ///< macOS: keep the virtual display, so the other displays stay off, while a game is paused.
 
     int virtual_display_max_clients;  ///< Shared normal-game/Remote Monitor client identity limit (1..8).
@@ -617,9 +618,14 @@ namespace config {
   runtime_output_override_lease_t set_runtime_output_name_override_with_lease(std::string output_name, std::optional<std::string> exclusive_private_capture = std::nullopt);
   // Only a retained private selection can be replaced on physical resume.
   runtime_output_override_lease_t replace_retained_private_capture(std::optional<std::string> physical_output);
+  runtime_output_override_lease_t set_runtime_virtual_output_if_unpinned(std::string device_id);
   bool clear_runtime_output_name_override_if_lease(runtime_output_override_lease_t lease);
 
 #ifdef _WIN32
+  void set_runtime_physical_capture_output(std::string device_id);
+  std::optional<std::string> runtime_physical_capture_output(runtime_output_override_lease_t *lease = nullptr);
+  runtime_output_override_lease_t replace_runtime_physical_capture_output_if_lease(std::string device_id, runtime_output_override_lease_t lease);
+
   // The lock-screen virtual-output retry worker is owned work.  Main stops
   // and joins it before configuration, display-helper, and mail teardown.
   void request_deferred_virtual_output_reapply_shutdown();
