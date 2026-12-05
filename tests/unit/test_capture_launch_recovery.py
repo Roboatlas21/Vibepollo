@@ -746,6 +746,8 @@ bool pending_virtual_guid = false, delay_recovery_device = false;
 bool lose_encoder_cache_during_probe = false;
 bool finish_recovery_probe_at_deadline = false;
 bool unlock_during_physical_probe = false;
+bool physical_probe_invalidates_virtual_cache = false;
+bool virtual_encoder_after_physical_ok = true;
 void apply_rtsp_framegen_refresh_policy(rtsp_stream::launch_session_t &, bool, bool) {}
 namespace platf {
 namespace dxgi { bool secure = false; bool is_secure_desktop_active() { return secure; } }
@@ -825,6 +827,10 @@ int probe_encoders() {
  calls.push_back("encoder");
  capture_clock::time += std::exchange(next_encoder_elapsed, std::chrono::milliseconds(0));
  if (std::exchange(lose_display_during_encoder, false)) selected_display_active = false;
+ if (physical_probe_invalidates_virtual_cache && !cache_ok) {
+  cache_ok = encoder_ok && virtual_encoder_after_physical_ok;
+  return !cache_ok;
+ }
  return !encoder_ok;
 }
 int probe_startup_encoder(std::stop_token stop, std::optional<platf::adapter_id_t> adapter = std::nullopt) {
@@ -832,6 +838,7 @@ int probe_startup_encoder(std::stop_token stop, std::optional<platf::adapter_id_
  if (sampling_desktop) { ++sampled_encoder_calls; assert(adapter); return !desktop_encoder_ok; }
  if (!adapter) return probe_encoders();
  calls.push_back("physical_encoder");
+ if (physical_probe_invalidates_virtual_cache) cache_ok = false;
  return !encoder_ok;
 }
 }
@@ -1198,6 +1205,13 @@ int main() {
  assert(std::count(calls.begin(), calls.end(), "create") == 1 && video::results.empty());
  unlock_during_physical_probe = false;
  platf::dxgi::secure = true;
+ physical_probe_invalidates_virtual_cache = true;
+ assert(run_with_desktop({no_frame, capture_failed, capture_failed, no_frame}) && !last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "encoder") == 1 && video::results.empty() && cache_ok);
+ virtual_encoder_after_physical_ok = false;
+ assert(!run_with_desktop({no_frame, capture_failed, capture_failed, capture_failed, capture_failed}) && last_encoder_failed);
+ virtual_encoder_after_physical_ok = cache_ok = true;
+ physical_probe_invalidates_virtual_cache = false;
  lose_physical_after_sample = true;
  second_physical_active = false;
  physical_active = true;
@@ -1534,6 +1548,10 @@ int main() {
  }
  selected_display_active = false;
  platf::dxgi::secure = finish_recovery_probe_at_deadline = true;
+ physical_probe_invalidates_virtual_cache = true;
+ assert(run_with_desktop({no_frame, capture_failed, no_frame}) && !last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "encoder") == 1 && video::results.empty() && cache_ok);
+ physical_probe_invalidates_virtual_cache = false;
  assert(run_with_desktop({no_frame, ready}) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "create") == 1 && video::results.empty());
  unlock_during_physical_probe = true;

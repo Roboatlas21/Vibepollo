@@ -546,7 +546,7 @@ namespace video {
         }
         return platf::dxgi::resolve_automatic_capture_output(platf::mem_type_e::dxgi, required_adapter);
       };
-      const auto active_output = config::get_active_output_name();
+      const auto active_output = config::runtime_output_name_override(true).value_or(config::get_active_output_name());
       const auto mapped_output = needs_output_identity ?
                                    display_device::map_output_name(active_output) :
                                    std::string {};

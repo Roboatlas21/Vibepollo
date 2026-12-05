@@ -2785,6 +2785,26 @@ namespace nvhttp {
         if (startup_encoder_failed) *startup_encoder_failed = false;
         return true;
       };
+      const auto retain_locked_virtual_capture = [&] {
+        if (capture_shutdown_requested() || !platf::dxgi::is_secure_desktop_active() ||
+            physical_fallback->display_apply_pending ||
+            display_device::active_display_name_for_device_id(session->virtual_display_device_id) != probed_virtual_output) {
+          return false;
+        }
+        if (video::has_successful_encoder_probe()) return true;
+        // A failed physical probe can have selected an encoder on another GPU.
+        // Restore validation for the virtual target before keeping runtime retry.
+        const auto deadline = std::max(physical_fallback->normal_deadline, capture_clock::now() + std::chrono::seconds(1));
+        capture_deadline_stop_t stop(deadline);
+        const bool failed = video::probe_startup_encoder(stop.token()) != 0;
+        if (failed || stop.token().stop_requested() || capture_shutdown_requested() || capture_clock::now() >= deadline) {
+          if (startup_encoder_failed) *startup_encoder_failed = true;
+          return false;
+        }
+        if (startup_encoder_failed) *startup_encoder_failed = false;
+        const auto retry = probe_session_capture(deadline);
+        return retry == ready || allow_runtime_retry(retry);
+      };
       const auto virtual_deadline = physical_fallback ? physical_fallback->virtual_deadline() : capture_clock::time_point::max();
       const bool encoder_probe_failed = startup_encoder_failed && *startup_encoder_failed;
       const bool virtual_requested = session->virtual_display || session->virtual_display_failed;
@@ -2842,8 +2862,7 @@ namespace nvhttp {
       const bool virtual_deadline_expired = virtual_requested && has_verified_physical && capture_clock::now() >= virtual_deadline;
       if (retry_locked_display && virtual_deadline_expired) {
         if (try_physical_fallback()) return true;
-        retry_locked_display = platf::dxgi::is_secure_desktop_active() && !physical_fallback->display_apply_pending &&
-          display_device::active_display_name_for_device_id(session->virtual_display_device_id) == probed_virtual_output;
+        retry_locked_display = retain_locked_virtual_capture();
       }
       if (retry_locked_display) return true;
       if (virtual_deadline_expired) {
@@ -2972,10 +2991,7 @@ namespace nvhttp {
             if (try_physical_fallback()) return true;
             // Keep lock-screen retry only while the exact virtual target remains
             // attached and the unsuccessful fallback left no uncertain APPLY.
-            if (!platf::dxgi::is_secure_desktop_active() || physical_fallback->display_apply_pending ||
-                display_device::active_display_name_for_device_id(session->virtual_display_device_id) != probed_virtual_output) {
-              return false;
-            }
+            if (!retain_locked_virtual_capture()) return false;
           }
           if (startup_encoder_failed) *startup_encoder_failed = false;
           return true;

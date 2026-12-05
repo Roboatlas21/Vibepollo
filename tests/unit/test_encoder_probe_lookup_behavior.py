@@ -79,8 +79,12 @@ inline std::optional<capture_output_identity_t> resolve_automatic_capture_output
 namespace boost { inline bool iequals(const std::string &a, const std::string &b) { return a == b; } }
 namespace config {
 static std::string active_output;
-static std::optional<std::string> physical_pin;
+static std::optional<std::string> physical_pin, deferred_output;
 inline std::string get_active_output_name() { return active_output; }
+inline std::optional<std::string> runtime_output_name_override(bool include_deferred = false) {
+  if (include_deferred && deferred_output) return deferred_output;
+  return active_output.empty() ? std::nullopt : std::optional{active_output};
+}
 inline auto runtime_physical_capture_output() { return physical_pin; }
 struct config_t {
   std::string encoder, adapter_name, adapter_pnp_id;
@@ -260,6 +264,22 @@ int main() {
   assert(display_device::recovery_queries == recovery_queries);
   assert(platf::dxgi::capture_tests == 2);
 
+  // After a failed physical B probe clears the hint, locked virtual A remains
+  // the encoder/cache target even though publication is deferred until unlock.
+  reset();
+  config::active_output.clear();
+  config::deferred_output = "A";
+  display_device::active = true;
+  platf::mapped.luid = a;
+  platf::preferred.luid = b;
+  platf::exact_mapped_output = "A";
+  platf::dxgi::automatic = platf::dxgi::capture_output_identity_t {"B", {0, 2}};
+  const auto deferred_key = build_probe_cache_key();
+  assert(deferred_key.adapter_identity == "luid=0:1" && deferred_key.adapter_identity_resolved);
+  assert(resolve_probe_target().display_name == "A");
+  assert(platf::dxgi::capture_tests == 0);
+  config::deferred_output.reset();
+
   // A physical pin uses the exact monitor and never inherits the virtual GPU hint.
   reset();
   config::physical_pin = "pinned-physical-id";
@@ -282,6 +302,9 @@ int main() {
 with tempfile.TemporaryDirectory(prefix='encoder-probe-lookup-') as temp:
     for name, code, expect_success in [
         ('production', production, True),
+        ('old-deferred-target', production.replace(
+            'config::runtime_output_name_override(true).value_or(config::get_active_output_name())',
+            'config::get_active_output_name()'), False),
         ('old-eager-key', production.replace('resolve_probe_target(false, shutdown).adapter_identity',
                                              'resolve_probe_target(true, shutdown).adapter_identity'), False),
         ('old-automatic-key', production.replace('resolve_probe_target(false, shutdown).adapter_identity',
@@ -299,6 +322,7 @@ with tempfile.TemporaryDirectory(prefix='encoder-probe-lookup-') as temp:
         if expect_success != (result.returncode == 0):
             raise AssertionError(f'{name}: unexpected exit {result.returncode}\n{result.stderr}')
         expected_failure = ('!unresolved.adapter_identity_resolved' if name == 'old-automatic-key'
+                            else 'deferred_key.adapter_identity' if name == 'old-deferred-target'
                             else 'capture_tests == 0')
         if not expect_success and expected_failure not in result.stderr:
             raise AssertionError(f'negative control failed for an unrelated reason:\n{result.stderr}')
