@@ -2390,6 +2390,9 @@ int main() {
 persistence_start = sudovda.index('      const auto name_utf8 = result->display_name')
 persistence_end = sudovda.index('      if (!open_driver()) {', persistence_start)
 persistence_failure = sudovda[persistence_start:persistence_end]
+sunshine_persistence_start = sunshine.index('      const auto name_utf8 = result->display_name')
+sunshine_persistence_end = sunshine.index('      closeVDisplayDevice();', sunshine_persistence_start)
+sunshine_persistence_failure = sunshine[sunshine_persistence_start:sunshine_persistence_end]
 reuse_wait_start = sudovda.index('        const auto exact_identity =')
 reuse_wait_end = sudovda.index('        if (!render_adapter_request_provenance_matches(', reuse_wait_start)
 reuse_identity_wait = sudovda[reuse_wait_start:reuse_wait_end]
@@ -2481,6 +2484,23 @@ std::optional<int> reuse_identity(bool preserve_peer_displays,std::stop_token st
 ''' + reuse_identity_wait + r'''
  return exact_identity;
 }
+int sunshine_removals=0;
+bool sunshine_remove_ok=true;
+bool remove_virtual_display_impl(const GUID &guid,bool cancel_monitor,std::stop_token,bool preserve) {
+ assert(guid==42&&!cancel_monitor&&preserve);++sunshine_removals;return sunshine_remove_ok;
+}
+std::optional<int> sunshine_persistence(bool preserve_peer_displays,bool reused_existing=false) {
+ struct Result {std::optional<std::wstring> display_name;bool reused_existing;};
+ const auto result=std::make_unique<Result>(Result{{},reused_existing});
+ const unsigned guid=42;
+ const std::stop_token stop_token;
+ constexpr int kMaxInitializationAttempts=3;
+ for(int attempt=1;attempt<=kMaxInitializationAttempts;++attempt) {
+''' + sunshine_persistence_failure + r'''
+  return 1; // Reaching this boundary would close the shared transport and recover the driver.
+ }
+ return std::nullopt;
+}
 using VirtualDisplayCreationResult=int;
 namespace display_helper::borrow {
  struct process_t { bool load(std::memory_order = std::memory_order_seq_cst) const{return false;} };
@@ -2565,6 +2585,11 @@ int main() {
  assert(closed==0&&repairs==0&&removed==2&&untracked==1&&profile_stops==2);
  assert(!persistence(false));
  assert(closed==1&&repairs==1&&removed==2);
+ assert(!sunshine_persistence(true)&&sunshine_removals==1);
+ assert(!sunshine_persistence(true,true)&&sunshine_removals==1);
+ sunshine_remove_ok=false;
+ assert(!sunshine_persistence(true)&&sunshine_removals==2);
+ assert(sunshine_persistence(false)==1&&sunshine_removals==2);
 }
 '''
 

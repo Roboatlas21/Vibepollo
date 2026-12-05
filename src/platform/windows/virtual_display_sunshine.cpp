@@ -8156,6 +8156,13 @@ namespace VDISPLAY_SUNSHINE {
       }
 
       const auto name_utf8 = result->display_name ? platf::to_utf8(*result->display_name) : std::string("(pending)");
+      if (preserve_peer_displays) {
+        if (!result->reused_existing) {
+          (void) remove_virtual_display_impl(guid, false, stop_token, true);
+        }
+        BOOST_LOG(warning) << "Virtual display did not persist; preserving peer displays without driver recovery.";
+        return std::nullopt;
+      }
       BOOST_LOG(warning) << "Virtual display '" << name_utf8 << "' vanished after creation attempt "
                          << attempt << '/' << kMaxInitializationAttempts << "; recovering driver.";
 
