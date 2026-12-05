@@ -576,9 +576,11 @@ namespace VDISPLAY_SUNSHINE {
     g_watchdog_feed_requested.store(true);
     std::stop_source cancellation;
     cancel_while_opening_device = &cancellation;
+    const int opens_before_replacement = device_open_count;
     const bool replaced = start_ping_thread_impl([] {}, cancellation.get_token(), OpenRecoveryBehavior::transport_only);
     cancel_while_opening_device = nullptr;
-    check(!replaced && g_watchdog_transport == watchdog && g_watchdog_feed_requested.load(),
+    check(!replaced && cancellation.stop_requested() && device_open_count == opens_before_replacement + 1 &&
+            g_watchdog_transport == watchdog && g_watchdog_feed_requested.load(),
           "cancellation during replacement preserves the active feeder");
     live.finish();
   }
@@ -623,9 +625,12 @@ namespace VDISPLAY_SUNSHINE {
     const auto watchdog = g_watchdog_transport;
     open_succeeds = false;
     bool process_callback_installed = false;
+    const int opens_before_replacement = device_open_count;
     check(startPingThread([&] { process_callback_installed = true; }) && g_watchdog_transport == watchdog && control_transport_snapshot() == original,
           "failed replacement can continue with the existing watchdog and control transport");
-    copy_watchdog_fail_cb()();
+    check(device_open_count > opens_before_replacement, "failed replacement attempts a new device open");
+    const auto failure_callback = copy_watchdog_fail_cb();
+    if (failure_callback) failure_callback();
     check(process_callback_installed, "failed replacement still registers the new process callback");
     release_worker.set_value();
     const bool fed_after_replacement = continued_feeding.wait_for(1s) == std::future_status::ready;

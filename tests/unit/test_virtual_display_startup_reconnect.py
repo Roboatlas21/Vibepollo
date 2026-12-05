@@ -38,6 +38,11 @@ def function(source, signature):
     return source[start:end].replace('std::chrono::steady_clock::now()', 'clock_now()')
 
 
+physical_limit = function(
+    (args.nvhttp_source or root / 'src/nvhttp.cpp').read_text(),
+    'capture_clock::time_point limit_virtual_deadline(',
+).replace('capture_clock::time_point', 'Time')
+
 common = r'''
 #include <algorithm>
 #include <array>
@@ -64,7 +69,9 @@ struct physical_deadline_t {
   std::function<bool()> restore_pending {};
   std::function<void()> on_sample {};
   mutable std::vector<std::vector<std::string>> topology {};
-  Time limit_virtual_deadline(Time normal) const { return std::min(deadline, normal); }
+  bool physical_capture_ready = false;
+  Time physical_host_deadline() const { return deadline; }
+''' + physical_limit + r'''
   void remember_desktop(const auto &, bool = false) const {
     if (!topology.empty() || (restore_pending && restore_pending())) return;
     ++samples;
@@ -429,11 +436,16 @@ int main() {
   reset(); helper_live = false; probe_delay = 20;
   require(display_helper_integration::restore_in_progress({}, fake_now + 10ms) && g_restore_expected,
           "interrupted helper liveness erased the restore guard");
-  reset(); interrupt_on_probe = 1; interruption = Interruption::Deadline;
-  const physical_deadline_t physical_fallback {fake_now + 200ms};
-  require(!admit(fake_now + 2s, [] { return false; }, [] {}, &physical_fallback) &&
-            g_restore_expected && fake_now == physical_fallback.deadline,
-          "virtual restore check consumed the time reserved for physical fallback");
+  for (bool verified : {false, true}) {
+    reset(); interrupt_on_probe = 1; interruption = Interruption::Deadline;
+    const auto normal_deadline = fake_now + 2s;
+    physical_deadline_t physical_fallback {fake_now + 200ms};
+    physical_fallback.physical_capture_ready = verified;
+    const auto expected_deadline = verified ? physical_fallback.deadline : normal_deadline;
+    require(!admit(normal_deadline, [] { return false; }, [] {}, &physical_fallback) &&
+              g_restore_expected && fake_now == expected_deadline,
+            "virtual restore check used the wrong verified-physical deadline");
+  }
   for (int probe : {1, 2}) {
     for (bool live : {false, true}) {
       for (auto event : {Interruption::Shutdown, Interruption::Cancel, Interruption::Deadline}) {

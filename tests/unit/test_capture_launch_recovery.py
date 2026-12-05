@@ -542,7 +542,7 @@ constexpr int DXGI_ERROR_UNSUPPORTED = -10, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE =
 bool FAILED(int value) { return value < 0; }
 bool SUCCEEDED(int value) { return value >= 0; }
 namespace util { struct hex_t { auto to_string_view() const { return "error"; } }; hex_t hex(int) { return {}; } }
-namespace std::this_thread { void sleep_for(std::chrono::milliseconds) {} }
+void test_sleep_for(std::chrono::milliseconds) {}
 void syncThreadDesktop() {}
 int device_result = 0, query_result = 0, duplication_result = 0, duplicate_attempts = 0;
 std::stop_source *cancel_duplication = nullptr;
@@ -561,7 +561,7 @@ struct output_t { auto operator->() { return &native_output; } };
 using output1_t = output_t;
 template<class... Args> int D3D11CreateDevice(Args...) { return device_result; }
 namespace platf::dxgi {
-''' + function((root / 'src/platform/windows/display_base.cpp').read_text(), '  static bool wait_for_capture_retry(') + '\n' + function((root / 'src/platform/windows/display_base.cpp').read_text(), '  bool test_dxgi_duplication(') + r'''
+''' + (function((root / 'src/platform/windows/display_base.cpp').read_text(), '  static bool wait_for_capture_retry(') + '\n' + function((root / 'src/platform/windows/display_base.cpp').read_text(), '  bool test_dxgi_duplication(')).replace('std::this_thread::sleep_for', 'test_sleep_for') + r'''
 }
 int main() {
  adapter_t adapter; output_t output;
