@@ -169,10 +169,11 @@ PipeResult drain_timed_out_read(bool completed, size_t &bytesRead){
  check(ctx.event()!=ctx.get(),"wait event and overlapped operation are distinct");
  std::atomic_bool _connected{true};
  constexpr int timeout_ms=50;
- auto WaitForSingleObject=[&](int *event,int timeout){check(event==ctx.event()&&timeout==50,"read timeout uses the original wait");return WAIT_TIMEOUT;};
+ int waits=0;
+ auto WaitForSingleObject=[&](int *event,int timeout){++waits;check(event==ctx.event()&&timeout==50,"read timeout uses the original wait");return WAIT_TIMEOUT;};
  bool drained=false;DrainCheck guard{drained};
  int *cancelled_pipe=nullptr,*cancelled_context=nullptr;
- auto CancelIoEx=[&](int *pipe,int *context) {check(pipe==_pipe.get() && context==ctx.get(),"cancellation targets the original native operation");cancelled_pipe=pipe;cancelled_context=context;};
+ auto CancelIoEx=[&](int *pipe,int *context) {check(waits==1,"exactly one native wait precedes cancellation");check(pipe==_pipe.get() && context==ctx.get(),"cancellation targets the original native operation");cancelled_pipe=pipe;cancelled_context=context;};
  constexpr int wait_for_completion = 1;
  auto GetOverlappedResult=[&](int *pipe,int *context,DWORD *transferred,int wait){
   drained=wait==wait_for_completion;
@@ -190,10 +191,11 @@ bool finish_timed_out_connection(bool completed) {
  struct Context { int *value; int event_value=0; int *get(){return value;} int *event(){return &event_value;} } ctx{storage.get()};
  check(ctx.event()!=ctx.get(),"wait event and overlapped operation are distinct");
  constexpr int milliseconds=50;
- auto WaitForSingleObject=[&](int *event,int timeout){check(event==ctx.event()&&timeout==50,"connection timeout uses the original wait");return WAIT_TIMEOUT;};
+ int waits=0;
+ auto WaitForSingleObject=[&](int *event,int timeout){++waits;check(event==ctx.event()&&timeout==50,"connection timeout uses the original wait");return WAIT_TIMEOUT;};
  bool drained=false;DrainCheck guard{drained};
  int *cancelled_pipe=nullptr,*cancelled_context=nullptr;
- auto CancelIoEx=[&](int *pipe,int *context) {check(pipe==_pipe.get() && context==ctx.get(),"cancellation targets the original native operation");cancelled_pipe=pipe;cancelled_context=context;};
+ auto CancelIoEx=[&](int *pipe,int *context) {check(waits==1,"exactly one native wait precedes cancellation");check(pipe==_pipe.get() && context==ctx.get(),"cancellation targets the original native operation");cancelled_pipe=pipe;cancelled_context=context;};
  constexpr int wait_for_completion=1;
  auto GetOverlappedResult=[&](int *pipe,int *context,DWORD*,int wait) {
   drained=wait==wait_for_completion;

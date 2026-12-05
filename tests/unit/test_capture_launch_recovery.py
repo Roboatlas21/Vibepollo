@@ -2133,22 +2133,61 @@ int main() {
 '''
 
 
+timer_source = function((root / 'src/nvhttp.cpp').read_text(), '    class capture_deadline_stop_t {')
+# Replace only the clock/wait boundaries; preserve the production timer logic.
+timer_source = timer_source.replace('std::condition_variable_any wake;', 'ControlledWake wake;')
 timer = common + r'''
 #include <condition_variable>
+#include <future>
 namespace mail {
 constexpr int shutdown=0;
 struct Event { bool peek() const { return false; } };
 struct Manager { template<class T> Event *event(int) { return nullptr; } } *man=nullptr;
 }
-using capture_clock=std::chrono::steady_clock;
-''' + function((root / 'src/nvhttp.cpp').read_text(), '    class capture_deadline_stop_t {') + r''';
+struct capture_clock {
+ using time_point=std::chrono::steady_clock::time_point;
+ static inline std::mutex mutex;
+ static inline std::condition_variable changed;
+ static inline time_point current{};
+ static inline std::promise<void> entered, before_expiry;
+ static inline bool entered_seen=false, before_seen=false;
+ static time_point now(){std::lock_guard lock(mutex);return current;}
+ static void advance(std::chrono::milliseconds time){
+  {std::lock_guard lock(mutex);current=time_point{time};}
+  changed.notify_all();
+ }
+};
+struct ControlledWake {
+ template<class Lock,class Predicate>
+ bool wait_until(Lock &,std::stop_token stop,capture_clock::time_point deadline,Predicate predicate){
+  const std::stop_callback interrupt{stop,[]{capture_clock::changed.notify_all();}};
+  std::unique_lock lock(capture_clock::mutex);
+  if(!capture_clock::entered_seen){capture_clock::entered_seen=true;capture_clock::entered.set_value();}
+  capture_clock::changed.wait(lock,[&]{
+   if(capture_clock::current==capture_clock::time_point{std::chrono::milliseconds(99)}&&!capture_clock::before_seen){
+    capture_clock::before_seen=true;capture_clock::before_expiry.set_value();
+   }
+   return stop.stop_requested()||predicate()||capture_clock::current>=deadline;
+  });
+  return predicate();
+ }
+};
+''' + timer_source + r''';
 int main() {
- const auto deadline=capture_clock::now()+std::chrono::milliseconds(10);
+ const auto deadline=capture_clock::time_point{std::chrono::milliseconds(100)};
  capture_deadline_stop_t stop{deadline};
  const auto token=stop.token();
- const auto timeout=deadline+std::chrono::seconds(1);
- while(!token.stop_requested() && capture_clock::now()<timeout) std::this_thread::sleep_for(std::chrono::milliseconds(1));
- assert(token.stop_requested() && capture_clock::now()>=deadline);
+ assert(!token.stop_requested());
+ std::promise<capture_clock::time_point> stopped;
+ const std::stop_callback record{token,[&]{stopped.set_value(capture_clock::now());}};
+ capture_clock::entered.get_future().wait();
+ capture_clock::advance(std::chrono::milliseconds(99));
+ capture_clock::before_expiry.get_future().wait();
+ assert(!token.stop_requested());
+ capture_clock::advance(std::chrono::milliseconds(100));
+ assert(stopped.get_future().get()==deadline&&token.stop_requested());
+ capture_deadline_stop_t expired{deadline-std::chrono::milliseconds(1)};
+ assert(expired.token().stop_requested());
 }
 '''
 
