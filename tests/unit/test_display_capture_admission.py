@@ -154,8 +154,9 @@ namespace display_helper_integration {
     }
   }
   bool apply_internal(const DisplayApplyRequest &request, bool, ApplyVerificationTicket *verification_ticket,
-      const std::function<bool()> &startup_cancellation_predicate, ApplyRetryPolicy retry_policy,
+      const std::function<bool()> &cancellation_predicate, ApplyRetryPolicy retry_policy,
       std::chrono::steady_clock::time_point startup_deadline, bool shutdown_class_caller) {
+    const auto &startup_cancellation_predicate = cancellation_predicate;
 ''' + builder_revert + r'''
     fake::events.emplace_back("apply");
     fake::hdr = false;
@@ -287,17 +288,24 @@ int main() {
   assert(!g_restore_expected);
   assert((fake::events == std::vector<std::string>{"apply", "hdr-restored", "verify", "retire-session", "applied"}));
   const DisplayApplyRequest restore_request {nullptr, {}, DisplayApplyAction::Revert};
-  {
+  for (auto policy : {ApplyRetryPolicy::StreamStart, ApplyRetryPolicy::Full}) {
     namespace client = display_helper_integration::platf::display_helper_client;
     fake::reset();
     client::full_reverts = client::bounded_reverts = 0;
     const auto deadline = std::chrono::steady_clock::now() + 100ms;
     client::before_revert_wait = [] { fake::cancelled = true; };
     assert(!apply(restore_request, &ticket, [] { return fake::cancelled; },
-                  ApplyRetryPolicy::StreamStart, deadline));
+                  policy, deadline));
     assert(client::full_reverts == 0 && client::bounded_reverts == 1 &&
            client::last_revert_deadline == deadline && client::revert_observed_stop);
     client::before_revert_wait = {};
+  }
+  {
+    namespace client = display_helper_integration::platf::display_helper_client;
+    fake::reset();
+    client::full_reverts = client::bounded_reverts = 0;
+    assert(apply(restore_request, &ticket, {}, ApplyRetryPolicy::Full));
+    assert(client::full_reverts == 1 && client::bounded_reverts == 0);
   }
   for (auto policy : {ApplyRetryPolicy::StreamStart, ApplyRetryPolicy::Full}) {
     fake::reset(); g_restore_expected = false;

@@ -164,6 +164,10 @@ int main() {
   check(!ensure_virtual_display_ready(names, index), "withdrawn named VDD rejects a stale capture-list entry");
   display_device::attached = "virtual";
   check(ensure_virtual_display_ready(names, index) && names.at(index) == "virtual", "returning named VDD is verified again");
+  display_device::attached = "virtual-new";
+  names = {"physical", "virtual"}; index = 1;
+  check(ensure_virtual_display_ready(names, index) && names.at(index) == "virtual-new",
+        "renamed VDD selects its verified attachment instead of the stale capture-list name");
   config::target = "vdd-id";
   display_device::attached.reset();
   check(!ensure_virtual_display_ready(names, index), "withdrawn VDD cannot authorize the other monitor");

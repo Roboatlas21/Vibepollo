@@ -2400,7 +2400,7 @@ namespace display_helper_integration {
         BOOST_LOG(info) << "Display helper: sending REVERT request (builder).";
         bool ok;
         bool write_attempted = false;
-        if (retry_policy == ApplyRetryPolicy::StreamStart) {
+        if (retry_policy == ApplyRetryPolicy::StreamStart || cancellation_predicate) {
           ok = platf::display_helper_client::send_revert_within(
             {}, startup_deadline, startup_cancellation_predicate, &write_attempted
           );
