@@ -724,6 +724,7 @@ public:
 private:
  std::stop_source source;
 };
+namespace display_helper_integration { bool active_in_topology(const std::string &id); }
 namespace display_device {
 struct SingleDisplayConfiguration {
  enum class DevicePreparation { EnsureActive };
@@ -741,6 +742,7 @@ std::optional<std::string> active_display_name_for_device_id(const std::string &
  }
  if (device_id == "virtual" && recovery_display_active) return "virtual";
  if (device_id == "physical-2" && physical_active) return "physical-name-2";
+ if (device_id == "physical-3" && display_helper_integration::active_in_topology(device_id)) return "physical-name-3";
  if (device_id == "physical-1" && second_physical_active) return "physical-name-1";
  return std::nullopt;
 }
@@ -783,8 +785,8 @@ fake_adapter resolve_preferred_render_adapter(const std::string &name, const std
  return {fake_luid{1,2}};
 }
 fake_adapter resolve_output_adapter(const std::string &name) {
- assert(name == "physical-name-2" || name == "physical-name-1");
- return {fake_luid{1, name == "physical-name-2" ? 2u : 1u}};
+ assert(name == "physical-name-2" || name == "physical-name-1" || name == "physical-name-3");
+ return {fake_luid{1, static_cast<unsigned>(name.back() - '0')}};
 }
 }
 namespace video {
@@ -795,7 +797,7 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<platf
                                     std::optional<std::string> device_id = std::nullopt,
                                     std::string *verified_output = nullptr) {
  if (adapter) {
-  const auto expected = config.capture_output == "physical-name-2" ? "physical-2" : "physical-1";
+  const auto expected = "physical-" + config.capture_output->substr(config.capture_output->size() - 1);
   assert(device_id == expected);
  }
  assert(config.framerate == 60 && config.framerateX100 == 6000);
@@ -813,7 +815,7 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<platf
  calls.push_back("capture"); assert(!results.empty());
  if (adapter) {
   assert(config.capture_source == capture_source_e::exact_output && config.capture_output);
-  assert((adapter == platf::adapter_id_t{1, config.capture_output == "physical-name-2" ? 2u : 1u}));
+  assert((adapter == platf::adapter_id_t{1, static_cast<unsigned>(config.capture_output->back() - '0')}));
   assert(stop.has_value());
   if (unlock_during_physical_probe) platf::dxgi::secure = false;
   if (!physical_probe_times.empty()) {
@@ -884,6 +886,11 @@ enum class DisplayApplyAction { Apply };
 using topology_t = std::vector<std::vector<std::string>>;
 std::optional<topology_t> desktop = topology_t{{"physical-1", "selected-virtual"}, {"other-vdd"}, {"physical-2"}};
 topology_t applied_physical_topology;
+bool active_in_topology(const std::string &id) {
+ return desktop && std::any_of(desktop->begin(), desktop->end(), [&](const auto &group) {
+  return std::find(group.begin(), group.end(), id) != group.end();
+ });
+}
 auto capture_current_topology() {
  if (sampling_desktop && restore_starts_during_sample) restoring = true;
  return desktop;
@@ -905,11 +912,6 @@ std::optional<std::vector<device_t>> enumerate_devices() {
  if (unplug_saved_physical_after_sample && !sampling_desktop) {
   return std::vector<device_t>{{"physical-1", second_physical_active ? "physical-name-1" : ""}};
  }
- const auto active_in_topology = [&](const auto &id) {
-  return desktop && std::any_of(desktop->begin(), desktop->end(), [&](const auto &group) {
-   return std::find(group.begin(), group.end(), id) != group.end();
-  });
- };
  std::vector<device_t> outputs{{"selected-virtual", "selected-display"}, {"unknown", active_in_topology("unknown") ? "unclassified" : ""}};
  // The native QueryType::All catalog includes connected inactive targets.
  outputs.push_back({"physical-1", second_physical_active ? "physical-name-1" : ""});
@@ -937,7 +939,8 @@ bool disarm_pending_restore(const std::function<bool()> &cancelled, std::chrono:
  return true;
 }
 bool apply(const DisplayApplyRequest &request, ApplyVerificationTicket *ticket, const std::function<bool()> &, ApplyRetryPolicy, std::chrono::steady_clock::time_point deadline) {
- assert(request.configuration->m_device_id == "physical-2" || request.configuration->m_device_id == "physical-1");
+ assert(request.configuration->m_device_id == "physical-2" || request.configuration->m_device_id == "physical-1" ||
+        request.configuration->m_device_id == "physical-3");
  assert(request.configuration->m_device_prep == display_device::SingleDisplayConfiguration::DevicePreparation::EnsureActive);
  last_physical_apply_deadline = deadline;
  applied_physical_topology = request.topology.topology;
@@ -966,7 +969,7 @@ bool apply(const DisplayApplyRequest &request, ApplyVerificationTicket *ticket, 
  }
  if (request.configuration->m_device_id == "physical-1") {
   second_physical_active = topology_applied;
- } else {
+ } else if (request.configuration->m_device_id == "physical-2") {
   physical_active = topology_applied;
  }
  if (topology_applied) desktop = request.topology.topology;
@@ -1401,6 +1404,9 @@ int main() {
  activate_monitor_after_sample = true;
  assert(run_with_desktop({ready}, true) && last_physical_fallback);
  assert((display_helper_integration::applied_physical_topology == topology_t{{"physical-1"}, {"physical-2", "physical-3"}}));
+ display_helper_integration::desktop = topology_t{{"physical-1"}, {"physical-2"}};
+ assert(run_with_desktop({capture_failed, ready}, true) && config::physical_pin == "physical-3");
+ assert(video::results.empty());
  display_apply_may_mutate = false;
  display_helper_integration::desktop = topology_t{{"physical-1"}, {"physical-2"}};
  assert(run_with_desktop({ready}, true) && last_physical_fallback);
