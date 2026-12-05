@@ -1177,10 +1177,10 @@ int main() {
  assert(run({ready}, true, false, false, true, "", true) && last_preapplied && last_revert_requested);
  assert((calls == std::vector<std::string>{"request", "apply", "capture"}));
  apply_ok = false;
- assert(run({ready}, true, false, false, true, "", true) && !last_preapplied);
+ assert(run({ready}, true, false, false, true, "", true) && !last_preapplied && last_revert_requested);
  apply_ok = true;
  display_helper_integration::helpers::request_available = false;
- assert(run({ready}, true, false, false, true, "", true) && !last_preapplied);
+ assert(run({ready}, true, false, false, true, "", true) && !last_preapplied && !last_revert_requested);
  assert((calls == std::vector<std::string>{"capture"}));
  display_helper_integration::helpers::request_available = true;
  initial_display_apply_attempted = true;
