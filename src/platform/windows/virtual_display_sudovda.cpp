@@ -253,6 +253,8 @@ namespace VDISPLAY_SUDOVDA {
     };
 
     std::uint64_t g_driver_handle_generation = 0;
+    std::uint64_t g_watchdog_generation = 0;
+    std::atomic<std::uint64_t> g_watchdog_feed_recovery_epoch {0};
     std::optional<render_adapter_request_t> g_current_render_adapter_request;
     std::unordered_map<std::string, render_adapter_request_t> g_render_adapter_request_provenance;
     std::unordered_map<std::string, owned_display_identity_t> g_owned_display_identities;
@@ -397,20 +399,21 @@ namespace VDISPLAY_SUDOVDA {
       g_watchdog_fail_cb = fail_cb;
     }
 
-    void dispatch_watchdog_fail_cb(std::shared_ptr<const std::function<void()>> fail_cb) {
+    bool dispatch_watchdog_fail_cb(std::shared_ptr<const std::function<void()>> fail_cb, std::uint64_t watchdog_generation) {
       if (!fail_cb || !*fail_cb) {
-        return;
+        return false;
       }
       bool expected = false;
       if (!g_watchdog_failure_callback_pending.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         // A callback is already closing this driver. Replacing it would make
         // the watchdog wait on a callback that may itself be joining it.
-        return;
+        return false;
       }
 
+      const auto recovery_epoch = g_watchdog_feed_recovery_epoch.load(std::memory_order_acquire);
       if (!watchdog_failure_callbacks().start(
             "watchdog-failure",
-            [fail_cb = std::move(fail_cb)](std::stop_token stop_token) {
+            [fail_cb = std::move(fail_cb), watchdog_generation, recovery_epoch](std::stop_token stop_token) {
               const auto clear_pending = [] {
                 g_watchdog_failure_callback_pending.store(false, std::memory_order_release);
               };
@@ -420,7 +423,20 @@ namespace VDISPLAY_SUDOVDA {
               }
               auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(true, [&] { return stop_token.stop_requested(); });
               if (!borrowed_output_mutation) { clear_pending(); return; }
+              std::lock_guard operation_lock(g_virtual_display_operation_mutex);
+              if (stop_token.stop_requested() || g_watchdog_stop_requested.load(std::memory_order_acquire) ||
+                  watchdog_generation != g_watchdog_generation) {
+                clear_pending();
+                return;
+              }
+              auto expected_epoch = recovery_epoch;
+              if (!g_watchdog_feed_recovery_epoch.compare_exchange_strong(
+                    expected_epoch, recovery_epoch + 1, std::memory_order_acq_rel)) {
+                clear_pending();
+                return;
+              }
               try {
+                closeVDisplayDevice();
                 if (*fail_cb) {
                   (*fail_cb)();
                 }
@@ -434,7 +450,9 @@ namespace VDISPLAY_SUDOVDA {
           )) {
         g_watchdog_failure_callback_pending.store(false, std::memory_order_release);
         BOOST_LOG(error) << "SudoVDA watchdog: failed to queue failure callback.";
+        return false;
       }
+      return true;
     }
 
     bool should_skip_restart_attempt(std::chrono::steady_clock::time_point now, std::chrono::milliseconds &cooldown_remaining) {
@@ -3499,6 +3517,7 @@ namespace VDISPLAY_SUDOVDA {
       return false;
     }
     stop_watchdog_thread();
+    const auto watchdog_generation = ++g_watchdog_generation;
     if (stop_token.stop_requested()) {
       return false;
     }
@@ -3562,7 +3581,7 @@ namespace VDISPLAY_SUDOVDA {
     // The startup token bounds setup. The open driver owns the running watchdog.
     g_watchdog_running.store(true, std::memory_order_release);
     auto clear_running_on_failure = util::fail_guard([] { g_watchdog_running.store(false, std::memory_order_release); });
-    std::thread ping_thread([sleep_duration, failure_cb = std::move(failure_cb), ping_handle] {
+    std::thread ping_thread([sleep_duration, failure_cb = std::move(failure_cb), ping_handle, watchdog_generation] {
       auto mark_stopped = util::fail_guard([] { g_watchdog_running.store(false, std::memory_order_release); });
       auto close_ping_handle = [ping_handle]() {
         if (ping_handle != INVALID_HANDLE_VALUE) {
@@ -3607,14 +3626,13 @@ namespace VDISPLAY_SUDOVDA {
         }
 
         if (!PingDriver(ping_handle)) {
-          fail_count += 1;
-          if (fail_count > 3) {
-            close_ping_handle();
+          if (fail_count < 4) ++fail_count;
+          if (fail_count == 4 && dispatch_watchdog_fail_cb(failure_cb, watchdog_generation)) {
+            // Mutation access can be denied, so let the watchdog retry.
             BOOST_LOG(error) << "SudoVDA watchdog ping failed repeatedly; dispatching failure recovery.";
-            dispatch_watchdog_fail_cb(failure_cb);
-            return;
           }
         } else {
+          if (fail_count == 4) g_watchdog_feed_recovery_epoch.fetch_add(1, std::memory_order_acq_rel);
           fail_count = 0;
         }
 

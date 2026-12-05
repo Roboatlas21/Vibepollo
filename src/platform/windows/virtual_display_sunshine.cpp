@@ -239,6 +239,8 @@ namespace VDISPLAY_SUNSHINE {
     std::mutex g_watchdog_wake_mutex;
     std::condition_variable g_watchdog_wake_cv;
     std::uint64_t g_watchdog_wake_generation = 0;
+    std::uint64_t g_watchdog_instance_generation = 0;
+    std::atomic<std::uint64_t> g_watchdog_feed_recovery_epoch {0};
     std::thread g_watchdog_thread;
     std::atomic_bool g_watchdog_running {false};
     std::shared_ptr<sunshine_driver::WindowsControlTransport> g_watchdog_transport;
@@ -412,8 +414,7 @@ namespace VDISPLAY_SUNSHINE {
 
     std::function<void()> default_watchdog_fail_cb() {
       return []() {
-        BOOST_LOG(error) << "Sunshine virtual display lease-feed failed without a registered process callback; closing driver transport.";
-        closeVDisplayDevice();
+        BOOST_LOG(error) << "Sunshine virtual display lease-feed failed without a registered process callback.";
       };
     }
 
@@ -448,20 +449,21 @@ namespace VDISPLAY_SUNSHINE {
       return true;
     }
 
-    void dispatch_watchdog_fail_cb(std::shared_ptr<const std::function<void()>> fail_cb) {
+    bool dispatch_watchdog_fail_cb(std::shared_ptr<const std::function<void()>> fail_cb, std::uint64_t generation) {
       if (!fail_cb || !*fail_cb) {
-        return;
+        return false;
       }
       bool expected = false;
       if (!g_watchdog_failure_callback_pending.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         // The pending callback is already closing the same failed driver.
         // Never synchronously replace/join it from a watchdog worker.
-        return;
+        return false;
       }
 
+      const auto recovery_epoch = g_watchdog_feed_recovery_epoch.load(std::memory_order_acquire);
       if (!watchdog_failure_callbacks().start(
             "watchdog-failure",
-            [fail_cb = std::move(fail_cb)](std::stop_token stop_token) {
+            [fail_cb = std::move(fail_cb), generation, recovery_epoch](std::stop_token stop_token) {
               const auto clear_pending = [] {
                 g_watchdog_failure_callback_pending.store(false, std::memory_order_release);
               };
@@ -471,7 +473,20 @@ namespace VDISPLAY_SUNSHINE {
               }
               auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(true, [&] { return stop_token.stop_requested(); });
               if (!borrowed_output_mutation) { clear_pending(); return; }
+              std::lock_guard lifecycle_lock(g_watchdog_lifecycle_mutex);
+              if (stop_token.stop_requested() || g_watchdog_stop_requested.load(std::memory_order_acquire) ||
+                  generation != g_watchdog_instance_generation) {
+                clear_pending();
+                return;
+              }
+              auto expected_epoch = recovery_epoch;
+              if (!g_watchdog_feed_recovery_epoch.compare_exchange_strong(
+                    expected_epoch, recovery_epoch + 1, std::memory_order_acq_rel)) {
+                clear_pending();
+                return;
+              }
               try {
+                closeVDisplayDevice();
                 if (*fail_cb) {
                   (*fail_cb)();
                 }
@@ -485,7 +500,9 @@ namespace VDISPLAY_SUNSHINE {
           )) {
         g_watchdog_failure_callback_pending.store(false, std::memory_order_release);
         BOOST_LOG(error) << "Sunshine virtual display lease-feed: failed to queue failure callback.";
+        return false;
       }
+      return true;
     }
 
     bool should_skip_restart_attempt(std::chrono::steady_clock::time_point now, std::chrono::milliseconds &cooldown_remaining) {
@@ -6064,7 +6081,8 @@ namespace VDISPLAY_SUNSHINE {
 
     const auto sleep_duration = std::chrono::milliseconds(DRIVER_LEASE_TIMEOUT_MS / 3);
     auto start_feeding = std::make_shared<std::latch>(1);
-    auto run_watchdog = [sleep_duration, ping_transport, start_feeding]() mutable {
+    const auto generation = g_watchdog_instance_generation + 1;
+    auto run_watchdog = [sleep_duration, ping_transport, start_feeding, generation]() mutable {
       start_feeding->wait();
       auto mark_stopped = util::fail_guard([] { g_watchdog_running.store(false, std::memory_order_release); });
       sunshine_driver::ControlClient client {*ping_transport};
@@ -6107,13 +6125,13 @@ namespace VDISPLAY_SUNSHINE {
         }
 
         if (!feed_ok) {
-          fail_count += 1;
-          if (fail_count > 3) {
+          if (fail_count < 4) ++fail_count;
+          if (fail_count == 4 && dispatch_watchdog_fail_cb(std::make_shared<const std::function<void()>>(copy_watchdog_fail_cb()), generation)) {
+            // Mutation access can be denied, so let the watchdog retry.
             BOOST_LOG(error) << "Sunshine virtual display lease feed failed repeatedly; dispatching failure recovery.";
-            dispatch_watchdog_fail_cb(std::make_shared<const std::function<void()>>(copy_watchdog_fail_cb()));
-            return;
           }
         } else {
+          if (fail_count == 4) g_watchdog_feed_recovery_epoch.fetch_add(1, std::memory_order_acq_rel);
           fail_count = 0;
         }
 
@@ -6132,6 +6150,7 @@ namespace VDISPLAY_SUNSHINE {
 
     // The old watchdog continues feeding until its validated replacement exists.
     stop_watchdog_thread();
+    g_watchdog_instance_generation = generation;
     const auto deadline = std::chrono::steady_clock::now() + WATCHDOG_INIT_GRACE;
     {
       std::lock_guard<std::mutex> wake_lock(g_watchdog_wake_mutex);
