@@ -102,7 +102,8 @@ namespace display_device {
       output_state_e::active : output_state_e::missing;
   }
   auto active_display_name_for_device_id(const std::string &id) {
-    if (id == "virtual" || id == physical_name) return std::optional<std::string>{};
+    if (id == "virtual" || id == physical_name || (id == "physical-id-2" && !topology_available))
+      return std::optional<std::string>{};
     if (id != "vdd-id") throw "unexpected capture target";
     return attached;
   }
@@ -241,10 +242,13 @@ int main() {
   config::target = "physical-id-2";
   display_device::attached = "virtual";
   names = {"physical-1", "physical-2", "virtual"};
-  config::physical_pin = true;
-  config::deferred_target = "vdd-id"; // A verified physical pin still wins.
+  config::deferred_target.reset(); // Physical publication clears deferred virtual state.
+  VDISPLAY::classification_available = display_device::topology_available = false;
   index = 1;
+  check(!ensure_virtual_display_ready(names, index), "unclassified unpinned target waits without topology");
+  config::physical_pin = true;
   check(ensure_virtual_display_ready(names, index) && names.at(index) == "physical-2", "locked physical pin keeps its selected monitor");
+  VDISPLAY::classification_available = display_device::topology_available = true;
   config::physical_pin = platf::dxgi::secure = false;
   config::deferred_target.reset();
   display_device::attached.reset();

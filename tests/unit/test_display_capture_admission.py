@@ -287,7 +287,8 @@ int main() {
   assert(!apply(physical_request, nullptr, {}, ApplyRetryPolicy::StreamStart));
   assert(g_restore_expected && fake::events.back() == "verify");
   fake::reset();
-  assert(apply(physical_request, nullptr, {}, ApplyRetryPolicy::StreamStart));
+  const auto retirement_deadline = std::chrono::steady_clock::time_point::max() - std::chrono::hours(1);
+  assert(apply(physical_request, nullptr, {}, ApplyRetryPolicy::StreamStart, retirement_deadline));
   assert(!g_restore_expected);
   assert((fake::events == std::vector<std::string>{"apply", "hdr-restored", "verify", "retire-session", "applied"}));
   const DisplayApplyRequest restore_request {nullptr, {}, DisplayApplyAction::Revert};
