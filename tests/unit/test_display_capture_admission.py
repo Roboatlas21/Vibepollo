@@ -34,7 +34,8 @@ session_fields_start = source.index("  struct session_dd_fields_t {")
 session_fields_end = source.index("\n  // Tracks whether", session_fields_start)
 session_state = source[session_fields_start:session_fields_end]
 session_functions = "\n".join(integration_function(signature) for signature in (
-    "  bool dd_feature_enabled()", "  static void set_active_physical_replacement()",
+    "  static void adopt_watchdog_session_generation(", "  bool dd_feature_enabled()",
+    "  static void set_active_physical_replacement()",
     "  static void clear_active_session()"))
 revert_start = source.index("      if (request.action == DisplayApplyAction::Revert)")
 revert_end = source.index("      if (request.action != DisplayApplyAction::Apply)", revert_start)
@@ -124,7 +125,13 @@ namespace display_helper_integration {
   std::atomic<std::int64_t> g_last_revert_us {0};
   constexpr auto kStreamStartApplyVerificationTimeout = 100ms;
   constexpr auto kApplyVerificationTimeout = 100ms;
-''' + session_state + '\n' + session_functions + r'''
+''' + session_state + r'''
+  enum class watchdog_state_e { stopped, running };
+  std::mutex g_watchdog_mutex;
+  watchdog_state_e g_watchdog_state = watchdog_state_e::running;
+  bool g_watchdog_reaping = false, g_watchdog_teardown_completed = true;
+  std::optional<std::uint64_t> g_watchdog_session_generation;
+''' + session_functions + r'''
   namespace fake {
     bool applied = true, v2 = true, hdr = false, cancelled = false, has_request = true;
     bool cancel_on_verify = false;
@@ -147,6 +154,10 @@ namespace display_helper_integration {
       g_active_session_dd->generation = ++g_next_active_session_generation;
       g_active_session_dd->virtual_display = true;
       g_active_session_dd->virtual_display_device_id = "virtual-id";
+      g_watchdog_state = watchdog_state_e::running;
+      g_watchdog_reaping = false;
+      g_watchdog_teardown_completed = true;
+      g_watchdog_session_generation = g_active_session_dd->generation;
     }
   }
   void note_successful_apply() { fake::events.emplace_back("applied"); }
@@ -329,6 +340,7 @@ int main() {
   assert(dd_feature_enabled() && g_active_session_dd->physical_replacement);
   assert(!g_active_session_dd->virtual_display && g_active_session_dd->virtual_display_device_id.empty() &&
          g_active_session_dd->generation > virtual_generation);
+  assert(g_watchdog_session_generation == g_active_session_dd->generation && !g_watchdog_teardown_completed);
   clear_active_session();
   assert(!dd_feature_enabled()); // REVERT/watchdog teardown releases physical ownership too.
   const DisplayApplyRequest restore_request {nullptr, {}, DisplayApplyAction::Revert};

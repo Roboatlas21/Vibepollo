@@ -2125,10 +2125,14 @@ namespace {
   }
 
   static void set_active_physical_replacement() {
-    std::lock_guard<std::mutex> lg(g_session_mutex);
-    g_active_session_dd.emplace();
-    g_active_session_dd->generation = ++g_next_active_session_generation;
-    g_active_session_dd->physical_replacement = true;
+    std::uint64_t generation;
+    {
+      std::lock_guard<std::mutex> lg(g_session_mutex);
+      g_active_session_dd.emplace();
+      generation = g_active_session_dd->generation = ++g_next_active_session_generation;
+      g_active_session_dd->physical_replacement = true;
+    }
+    adopt_watchdog_session_generation(generation);
   }
 
   static void clear_active_session() {
