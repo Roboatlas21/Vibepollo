@@ -879,6 +879,7 @@ namespace {
     bool enable_hdr = false;
     bool enable_sops = false;
     bool virtual_display = false;
+    bool physical_replacement = false;
     std::string virtual_display_device_id;
     std::optional<int> framegen_refresh_rate;
     std::optional<std::uint32_t> framegen_refresh_millihz;
@@ -1431,7 +1432,7 @@ namespace {
     }
 
     std::lock_guard<std::mutex> lg(g_session_mutex);
-    return g_active_session_dd && g_active_session_dd->virtual_display;
+    return g_active_session_dd && (g_active_session_dd->virtual_display || g_active_session_dd->physical_replacement);
   }
 
   bool shutdown_requested() {
@@ -2123,6 +2124,13 @@ namespace {
     return g_active_session_dd->generation;
   }
 
+  static void set_active_physical_replacement() {
+    std::lock_guard<std::mutex> lg(g_session_mutex);
+    g_active_session_dd.emplace();
+    g_active_session_dd->generation = ++g_next_active_session_generation;
+    g_active_session_dd->physical_replacement = true;
+  }
+
   static void clear_active_session() {
     std::lock_guard<std::mutex> lg(g_session_mutex);
     g_active_session_dd.reset();
@@ -2774,9 +2782,9 @@ namespace display_helper_integration {
       if (startup_cancellation_predicate()) return false;
       if (verification_ticket) *verification_ticket = *ticket;
       if (!request.session && request.action == DisplayApplyAction::Apply) {
-        // Retire the old virtual descriptor only after the physical replacement
-        // verifies. A later watchdog must not reapply the old target.
-        clear_active_session();
+        // Keep helper heartbeats for this physical layout, including app-only
+        // display automation, while retiring the old virtual descriptor.
+        set_active_physical_replacement();
         g_restore_expected.store(false, std::memory_order_relaxed);
         note_successful_apply();
       }

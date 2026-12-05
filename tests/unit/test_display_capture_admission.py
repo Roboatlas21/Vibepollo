@@ -18,6 +18,24 @@ while depth:
     depth += (source[end] == "{") - (source[end] == "}")
     end += 1
 apply = source[start:end]
+
+
+def integration_function(signature):
+    start = source.index(signature)
+    brace = source.index("{", start)
+    depth, end = 1, brace + 1
+    while depth:
+        depth += (source[end] == "{") - (source[end] == "}")
+        end += 1
+    return source[start:end]
+
+
+session_fields_start = source.index("  struct session_dd_fields_t {")
+session_fields_end = source.index("\n  // Tracks whether", session_fields_start)
+session_state = source[session_fields_start:session_fields_end]
+session_functions = "\n".join(integration_function(signature) for signature in (
+    "  bool dd_feature_enabled()", "  static void set_active_physical_replacement()",
+    "  static void clear_active_session()"))
 revert_start = source.index("      if (request.action == DisplayApplyAction::Revert)")
 revert_end = source.index("      if (request.action != DisplayApplyAction::Apply)", revert_start)
 builder_revert = source[revert_start:revert_end]
@@ -59,6 +77,17 @@ using namespace std::chrono_literals;
 int trace_id = 0;
 namespace dispatch { bool include_request_identity_log_fields(int) { return true; } }
 namespace VDISPLAY { void cancel_all_virtual_display_recovery_monitors() {} }
+namespace config {
+  struct video_t {
+    struct dd_t { enum class config_option_e { disabled, enabled }; };
+    enum class virtual_display_mode_e { disabled, per_client, shared };
+  };
+  struct video_fixture_t {
+    struct { video_t::dd_t::config_option_e configuration_option = video_t::dd_t::config_option_e::disabled; } dd;
+    video_t::virtual_display_mode_e virtual_display_mode = video_t::virtual_display_mode_e::disabled;
+    operator int() const { return 0; }
+  } video;
+}
 namespace display_helper::borrow {
   inline std::atomic<bool> &helper_process() { static std::atomic<bool> value {false}; return value; }
   class native_mutation_scope_t {
@@ -95,6 +124,7 @@ namespace display_helper_integration {
   std::atomic<std::int64_t> g_last_revert_us {0};
   constexpr auto kStreamStartApplyVerificationTimeout = 100ms;
   constexpr auto kApplyVerificationTimeout = 100ms;
+''' + session_state + '\n' + session_functions + r'''
   namespace fake {
     bool applied = true, v2 = true, hdr = false, cancelled = false, has_request = true;
     bool cancel_on_verify = false;
@@ -113,9 +143,12 @@ namespace display_helper_integration {
       g_restore_expected.store(true);
       g_restore_generation.store(0);
       g_last_revert_us.store(0);
+      g_active_session_dd.emplace();
+      g_active_session_dd->generation = ++g_next_active_session_generation;
+      g_active_session_dd->virtual_display = true;
+      g_active_session_dd->virtual_display_device_id = "virtual-id";
     }
   }
-  void clear_active_session() { fake::events.emplace_back("retire-session"); }
   void note_successful_apply() { fake::events.emplace_back("applied"); }
   namespace statefile { void remember_virtual_display_device(const std::string &) {} }
   bool cancellation_requested(const std::function<bool()> &cancelled) {
@@ -192,7 +225,6 @@ namespace display_helper_integration {
 '''
 program += apply + r'''
 }
-namespace config { int video = 0; }
 struct Tree {
   template<class T> void put(const char *, const T &) { assert(false && "display setup rejected the stream"); }
 };
@@ -286,11 +318,19 @@ int main() {
   fake::reset(); fake::verification = ApplyVerificationStatus::Failed;
   assert(!apply(physical_request, nullptr, {}, ApplyRetryPolicy::StreamStart));
   assert(g_restore_expected && fake::events.back() == "verify");
+  assert(g_active_session_dd->virtual_display && !g_active_session_dd->physical_replacement);
   fake::reset();
+  const auto virtual_generation = g_active_session_dd->generation;
+  assert(dd_feature_enabled()); // App-only virtual automation owns the helper.
   const auto retirement_deadline = std::chrono::steady_clock::time_point::max() - std::chrono::hours(1);
   assert(apply(physical_request, nullptr, {}, ApplyRetryPolicy::StreamStart, retirement_deadline));
   assert(!g_restore_expected);
-  assert((fake::events == std::vector<std::string>{"apply", "hdr-restored", "verify", "retire-session", "applied"}));
+  assert((fake::events == std::vector<std::string>{"apply", "hdr-restored", "verify", "applied"}));
+  assert(dd_feature_enabled() && g_active_session_dd->physical_replacement);
+  assert(!g_active_session_dd->virtual_display && g_active_session_dd->virtual_display_device_id.empty() &&
+         g_active_session_dd->generation > virtual_generation);
+  clear_active_session();
+  assert(!dd_feature_enabled()); // REVERT/watchdog teardown releases physical ownership too.
   const DisplayApplyRequest restore_request {nullptr, {}, DisplayApplyAction::Revert};
   for (auto policy : {ApplyRetryPolicy::StreamStart, ApplyRetryPolicy::Full})
     for (bool write_attempted : {false, true}) for (bool write_succeeds : {false, true}) {
