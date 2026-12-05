@@ -165,6 +165,7 @@ int main() {
   display_device::attached = "virtual";
   check(ensure_virtual_display_ready(names, index) && names.at(index) == "virtual", "returning named VDD is verified again");
   display_device::attached = "virtual-new";
+  config::target = "vdd-id";
   names = {"physical", "virtual"}; index = 1;
   check(ensure_virtual_display_ready(names, index) && names.at(index) == "virtual-new",
         "renamed VDD selects its verified attachment instead of the stale capture-list name");

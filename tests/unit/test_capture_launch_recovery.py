@@ -743,6 +743,7 @@ int creation_failures_remaining = 0;
 bool creation_ok = true, apply_ok = true, cache_ok = true, encoder_ok = true;
 bool pending_virtual_guid = false, delay_recovery_device = false;
 bool lose_encoder_cache_during_probe = false;
+bool finish_recovery_probe_at_deadline = false;
 void apply_rtsp_framegen_refresh_policy(rtsp_stream::launch_session_t &, bool, bool) {}
 namespace platf {
 namespace dxgi { bool secure = false; bool is_secure_desktop_active() { return secure; } }
@@ -804,6 +805,7 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<platf
  if (config.capture_output == "selected-display" && (selected_output_lookup_delay.count() > 0 || finish_probe_at_deadline)) {
   selected_output_probed = true;
  }
+ if (config.capture_output == "virtual" && finish_recovery_probe_at_deadline) capture_clock::time = readiness_deadline;
  auto result = results.front(); results.erase(results.begin());
  if (std::exchange(lose_encoder_cache_during_probe, false)) cache_ok = false;
  if (result == capture_probe_result_e::ready && rename_virtual_during_probe &&
@@ -1512,6 +1514,17 @@ int main() {
   lose_display_during_open = platf::dxgi::secure = false;
  }
  selected_display_active = false;
+ platf::dxgi::secure = finish_recovery_probe_at_deadline = true;
+ assert(run_with_desktop({no_frame, ready}) && last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "create") == 1 && video::results.empty());
+ config::video.virtual_display_fast_fallback = false;
+ assert(run_with_desktop({no_frame}) && !last_physical_fallback);
+ assert(last_recovery_deadline == capture_clock::time_point{8s} && video::results.empty());
+ config::video.virtual_display_fast_fallback = true;
+ desktop_can_capture = false;
+ assert(run_with_desktop({no_frame}) && !last_physical_fallback);
+ desktop_can_capture = true;
+ platf::dxgi::secure = finish_recovery_probe_at_deadline = false;
  creation_time = 4500ms;
  assert(run_with_desktop({ready}) && !last_physical_fallback);
  assert(last_recovery_deadline == capture_clock::time_point{5s});
@@ -1966,6 +1979,10 @@ int main() {
 
 sudovda_ping = function(sudovda, '  static bool start_ping_thread_impl(std::function<void()> failCb, std::stop_token stop_token) {')
 sudovda_worker = sudovda_ping[sudovda_ping.index('    // The startup token bounds setup.'):]
+# Observe the actual worker-exit guard while publication remains blocked.
+sudovda_worker = sudovda_worker.replace(
+    'auto mark_stopped = util::fail_guard([] { g_watchdog_running.store(false, std::memory_order_release); });',
+    'auto mark_stopped = util::fail_guard([] { g_watchdog_running.store(false, std::memory_order_release); worker_exited.set_value(); });')
 watchdog_worker = common + r'''
 #include <atomic>
 #include <cstdint>
@@ -1983,6 +2000,7 @@ std::mutex g_watchdog_thread_mutex;
 std::atomic_bool g_watchdog_running{false},g_watchdog_stop_requested{false},g_watchdog_feed_requested{true};
 std::atomic<std::uint64_t> g_watchdog_feed_recovery_epoch{0};
 std::atomic_int closed{0},pings{0};
+std::promise<void> worker_exited;
 constexpr int INVALID_HANDLE_VALUE=-1;
 bool within_grace_period(std::chrono::steady_clock::time_point){return true;}
 void CloseHandle(int handle){assert(handle==7);++closed;}
@@ -1997,12 +2015,10 @@ bool start_feeder(){
 int main(){
  std::unique_lock publication_lock(g_watchdog_thread_mutex);
  auto start=std::async(std::launch::async,[]{return start_feeder();});
- const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(1);
- while((closed.load()!=1||g_watchdog_running.load())&&std::chrono::steady_clock::now()<deadline)
-  std::this_thread::sleep_for(std::chrono::milliseconds(1));
- const bool completed=closed.load()==1&&!g_watchdog_running.load();
+ worker_exited.get_future().wait();
+ assert(closed.load()==1&&!g_watchdog_running.load());
  publication_lock.unlock();
- assert(!start.get()&&completed&&g_watchdog_thread.joinable());
+ assert(!start.get()&&g_watchdog_thread.joinable());
  g_watchdog_thread.join();
  assert(pings==1&&closed==1&&!g_watchdog_running.load());
 }
@@ -2202,5 +2218,5 @@ with tempfile.TemporaryDirectory(prefix='capture-launch-recovery-') as directory
         binary = directory / name
         source.write_text(program)
         subprocess.run([args.compiler, '-std=c++23', '-Wall', '-Wextra', '-Werror', '-I', str(root), str(source), '-o', str(binary)], check=True)
-        subprocess.run([str(binary)], check=True)
+        subprocess.run([str(binary)], check=True, timeout=10)
         print(f'{name}: production behavior passed')

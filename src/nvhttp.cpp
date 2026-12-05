@@ -2967,6 +2967,15 @@ namespace nvhttp {
         // A delayed or deferred APPLY still needs a capture check on the recovered output.
         const auto retry = probe_session_capture(deadline);
         if (!capture_shutdown_requested() && (retry == ready || allow_runtime_retry(retry))) {
+          if (retry_locked_display && has_verified_physical && capture_clock::now() >= virtual_deadline) {
+            if (try_physical_fallback()) return true;
+            // Keep lock-screen retry only while the exact virtual target remains
+            // attached and the unsuccessful fallback left no uncertain APPLY.
+            if (physical_fallback->display_apply_pending ||
+                display_device::active_display_name_for_device_id(session->virtual_display_device_id) != probed_virtual_output) {
+              return false;
+            }
+          }
           if (startup_encoder_failed) *startup_encoder_failed = false;
           return true;
         }

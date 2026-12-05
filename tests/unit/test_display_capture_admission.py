@@ -137,7 +137,7 @@ namespace display_helper_integration {
     int full_reverts = 0, bounded_reverts = 0;
     std::chrono::steady_clock::time_point last_revert_deadline;
     bool revert_observed_stop = false;
-    std::function<void()> before_revert_wait;
+    std::function<void()> before_revert_write, after_revert_write;
     bool send_revert(const std::string &, std::uint64_t *, bool *write_attempted) {
       ++full_reverts;
       if (write_attempted) *write_attempted = fake::write_attempted;
@@ -147,10 +147,13 @@ namespace display_helper_integration {
         const std::function<bool()> &cancelled, bool *write_attempted) {
       ++bounded_reverts;
       last_revert_deadline = deadline;
-      if (before_revert_wait) before_revert_wait();
+      if (write_attempted) *write_attempted = false;
+      if (before_revert_write) before_revert_write();
       revert_observed_stop = cancelled && cancelled();
+      if (revert_observed_stop) return false;
       if (write_attempted) *write_attempted = fake::write_attempted;
-      return fake::applied && !revert_observed_stop;
+      if (after_revert_write) after_revert_write();
+      return fake::applied;
     }
   }
   bool apply_internal(const DisplayApplyRequest &request, bool, ApplyVerificationTicket *verification_ticket,
@@ -295,14 +298,20 @@ int main() {
     g_restore_expected = false;
     fake::write_attempted = write_attempted;
     const auto deadline = std::chrono::steady_clock::now() + 100ms;
-    client::before_revert_wait = [] { fake::cancelled = true; };
+    if (write_attempted) {
+      fake::applied = false; // Native write began, then failed with uncertain effects.
+      client::after_revert_write = [] { fake::cancelled = true; };
+    } else {
+      client::before_revert_write = [] { fake::cancelled = true; };
+    }
     assert(!apply(restore_request, &ticket, [] { return fake::cancelled; },
                   policy, deadline));
     assert(client::full_reverts == 0 && client::bounded_reverts == 1 &&
-           client::last_revert_deadline == deadline && client::revert_observed_stop);
+           client::last_revert_deadline == deadline && fake::cancelled &&
+           client::revert_observed_stop == !write_attempted);
     assert(ticket.mutation_possible == write_attempted && g_restore_expected == write_attempted);
     assert(g_restore_generation == (write_attempted ? 1u : 0u) && g_last_revert_us == (write_attempted ? 123 : 0));
-    client::before_revert_wait = {};
+    client::before_revert_write = client::after_revert_write = {};
   }
   {
     namespace client = display_helper_integration::platf::display_helper_client;
