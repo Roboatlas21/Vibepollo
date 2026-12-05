@@ -2646,7 +2646,8 @@ namespace nvhttp {
                   const auto managed = VDISPLAY::is_any_managed_virtual_display_output(id);
                   if (!managed) unclassified_output = true;
                   if (managed != false) continue;
-                  candidates.push_back(id);
+                  rtsp_physical_fallback_t::add_candidate(candidates, id,
+                    display_device::active_display_name_for_device_id(id).value_or(std::string {}));
                   has_new_output = true;
                 }
                 live_clone.push_back(id);

@@ -667,6 +667,7 @@ bool restore_physical_during_recovery = false;
 bool prior_virtual_layout_applied = false, clear_guid_on_failed_recovery = false;
 bool initial_display_apply_attempted = true;
 bool activate_monitor_after_sample = false;
+bool attach_second_after_sample = false;
 bool merge_live_clones_after_sample = false;
 bool split_saved_clones_after_sample = false;
 bool disable_monitor_after_sample = false;
@@ -1004,6 +1005,7 @@ int main() {
    if (restore_starts_after_sample) restoring = true;
   }
   if (activate_monitor_after_sample) display_helper_integration::desktop->back().push_back("physical-3");
+  if (attach_second_after_sample) display_helper_integration::desktop->push_back({"physical-1"});
   if (merge_live_clones_after_sample) {
    auto &topology = *display_helper_integration::desktop;
    topology.front().insert(topology.front().end(), topology.back().begin(), topology.back().end());
@@ -1240,6 +1242,16 @@ int main() {
  assert(second_physical_active && !physical_active);
  physical_active = true;
  second_physical_active = false;
+ const auto desktop_before_late_preference = display_helper_integration::desktop;
+ display_helper_integration::desktop = display_helper_integration::topology_t{{"physical-2"}};
+ second_physical_active = attach_second_after_sample = true;
+ for (const auto &preferred : {"physical-name-1", "physical-1", "missing"}) {
+  config::video.output_name = preferred;
+  assert(run_with_desktop({ready}, true) && last_physical_fallback);
+  assert(config::physical_pin == (std::string(preferred) == "missing" ? "physical-2" : "physical-1"));
+ }
+ second_physical_active = attach_second_after_sample = false;
+ display_helper_integration::desktop = desktop_before_late_preference;
  config::video.output_name = "physical-name-2";
  activate_monitor_after_sample = true;
  assert(run_with_desktop({ready}, true) && last_physical_fallback);
@@ -2206,18 +2218,19 @@ using namespace std::literals;
     '  bool endline(', '  bool space_tab(', '  bool whitespace(',
     '  std::string to_string(const char *',)) + r'''
 ''' + config_source[config_source.index('  template<class It>\n  It skip_list('):config_source.index('  std::unordered_map<std::string, std::string> parse_config(')] + '\n' + function(config_source, '  void string_f(') + '\n' + function(config_source, '  bool to_bool(') + '\n' + function(config_source, '  void bool_f(') + r'''
-bool preference(std::string_view text) {
+bool preference(std::string_view text, std::optional<bool> initial = std::nullopt) {
  auto parsed = parse_option(text.begin(), text.end()).second;
  std::unordered_map<std::string,std::string> vars;
  if(parsed) vars.emplace(*parsed);
  struct { bool virtual_display_fast_fallback = ''' + host_fallback_default + r'''; } video;
+ if(initial) video.virtual_display_fast_fallback = *initial;
 ''' + config_source[config_start:config_end] + r'''
  return video.virtual_display_fast_fallback;
 }
 int main() {
- assert(preference("virtual_display_fast_fallback = true # use fast startup\n"));
+ assert(preference("virtual_display_fast_fallback = true # use fast startup\n", false));
  assert(!preference("virtual_display_fast_fallback = false # use recovery\n"));
- assert(preference("virtual_display_fast_fallback = true\t  \r\n"));
+ assert(preference("virtual_display_fast_fallback = true\t  \r\n", false));
  assert(!preference("virtual_display_fast_fallback = false\n"));
  assert(preference("# preference absent\n"));
 }
