@@ -1289,6 +1289,14 @@ int main() {
   assert(run_with_desktop({no_frame, ready}) && !last_physical_fallback);
   assert(std::count(calls.begin(), calls.end(), "create") == 1 && video::results.empty());
  }
+ platf::dxgi::secure = selected_display_active = true;
+ change_locked_target_during_cache_check = 2;
+ assert(run_with_desktop({ready, ready}) && !last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "create") == 1 && video::results.empty());
+ platf::dxgi::secure = selected_display_active = true;
+ change_locked_target_during_cache_check = 1;
+ assert(run_with_desktop({ready}) && !last_physical_fallback);
+ assert(!platf::dxgi::secure && std::count(calls.begin(), calls.end(), "create") == 0 && video::results.empty());
  selected_display_active = true;
  platf::dxgi::secure = true;
  finish_probe_at_deadline = true;

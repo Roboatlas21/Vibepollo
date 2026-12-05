@@ -2898,6 +2898,12 @@ namespace nvhttp {
           initial = probe_session_capture(encoder_deadline);
         }
       }
+      // The encoder-cache lookup can outlast the attachment verified by capture.
+      if (initial == ready && probed_virtual_output &&
+          display_device::active_display_name_for_device_id(session->virtual_display_device_id) != probed_virtual_output) {
+        initial = display_unavailable;
+        retry_locked_display = false;
+      }
       if (initial == ready) return true;
       const bool virtual_deadline_expired = virtual_requested && has_verified_physical && capture_clock::now() >= virtual_deadline;
       if (retry_locked_display && virtual_deadline_expired) {
