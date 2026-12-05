@@ -242,11 +242,12 @@ struct Tree {
 '''
 for name, block in (("launch", launch_block), ("resume", resume_block), ("webrtc", webrtc_block)):
     result_type = "std::optional<std::string>" if name == "webrtc" else "void"
-    program += f"{result_type} {name}_startup(display_helper_integration::Session *launch_session) {{\n"
+    program += f"{result_type} {name}_startup(display_helper_integration::Session *launch_session,\n"
+    program += "  std::chrono::steady_clock::time_point supplied_deadline = std::chrono::steady_clock::now() + 100ms) {\n"
     program += r'''
   Tree tree;
   [[maybe_unused]] bool revert_display_configuration = false;
-  const auto display_startup_deadline = std::chrono::steady_clock::now() + 100ms;
+  const auto display_startup_deadline = supplied_deadline;
   const std::function<bool()> display_startup_cancelled = [] { return display_helper_integration::fake::cancelled; };
 '''
     if name != "webrtc":
@@ -416,7 +417,8 @@ int main() {
     fake::applied = false;
     fake::write_attempted = attempted;
     Session session;
-    resume_startup(&session);
+    const auto deadline = std::chrono::steady_clock::time_point::max() - std::chrono::hours(1);
+    resume_startup(&session, deadline);
   }
   Session idle_session;
   assert(!preserves_startup_setup(&idle_session));
