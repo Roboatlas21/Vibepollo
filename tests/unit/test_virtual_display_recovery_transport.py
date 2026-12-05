@@ -250,6 +250,7 @@ namespace VDISPLAY_SUNSHINE {
   int device_open_count = 0;
   bool open_succeeds = true;
   std::stop_source *cancel_while_opening_device = nullptr;
+  std::function<void()> before_control_open;
   bool opened_transport_responsive = true;
   bool requested_resolution_catalog_supported = true;
   int requested_resolution_catalog_checks = 0;
@@ -697,8 +698,11 @@ namespace VDISPLAY_SUNSHINE {
     const auto fail = std::make_shared<const std::function<void()>>([&] { ++failures_handled; });
     check(start_ping_thread_impl(*fail, {}, OpenRecoveryBehavior::transport_only), "original feeder starts");
     const auto old_generation = g_watchdog_instance_generation;
-    check(dispatch_watchdog_fail_cb(fail, old_generation), "original feeder queues failure work");
+    before_control_open = [&, old_generation] {
+      check(dispatch_watchdog_fail_cb(fail, old_generation), "original feeder queues failure during replacement");
+    };
     check(start_ping_thread_impl(*fail, {}, OpenRecoveryBehavior::transport_only), "replacement feeder starts");
+    before_control_open = {};
     const auto generation = g_watchdog_instance_generation;
     check(generation != old_generation && !dispatch_watchdog_fail_cb(fail, generation), "replacement waits for queued slot");
     failure_callbacks.pending({});
@@ -975,6 +979,7 @@ namespace sunshine_driver {
   }
   open_result open_first_control_device() {
     using namespace VDISPLAY_SUNSHINE;
+    if (auto callback = std::exchange(before_control_open, {})) callback();
     ++device_open_count;
     if (!open_succeeds) return {};
     auto transport = std::make_unique<WindowsControlTransport>();
