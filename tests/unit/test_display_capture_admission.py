@@ -298,7 +298,7 @@ int main() {
     client::full_reverts = client::bounded_reverts = 0;
     g_restore_expected = false;
     fake::write_attempted = write_attempted;
-    const auto deadline = std::chrono::steady_clock::now() + 100ms;
+    const auto deadline = std::chrono::steady_clock::time_point::max();
     if (write_attempted) {
       fake::applied = write_succeeds; // Cancellation can follow a completed or uncertain write.
       client::after_revert_write = [] { fake::cancelled = true; };

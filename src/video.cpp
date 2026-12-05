@@ -317,7 +317,7 @@ namespace video {
       if (allow_process_display_preference && platf::dxgi::is_secure_desktop_active()) {
         const auto target = config::runtime_output_name_override(true);
         if (target && !target->empty() && !config::runtime_physical_capture_output() &&
-            VDISPLAY::is_any_managed_virtual_display_output(*target) == true) {
+            VDISPLAY::is_any_managed_virtual_display_output(*target) != false) {
           wait_start = {};
           pending_virtual_name.clear();
           auto output = display_device::active_display_name_for_device_id(*target);

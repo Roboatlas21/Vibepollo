@@ -1994,7 +1994,7 @@ watchdog_admission = common + r'''
 #include <atomic>
 struct FakeThread { bool active = false; bool joinable() const { return active; } } g_watchdog_thread;
 std::mutex g_watchdog_thread_mutex;
-std::atomic_bool g_watchdog_running {false}, g_watchdog_failure_callback_pending {false};
+std::atomic_bool g_watchdog_running {false}, g_watchdog_failure_callback_pending {false}, g_watchdog_disabled {false};
 constexpr int INVALID_HANDLE_VALUE = -1;
 int SUDOVDA_DRIVER_HANDLE = 1, opens = 0;
 bool can_open = true;
@@ -2002,6 +2002,13 @@ std::optional<int> create() {
  auto open_driver = [] { ++opens; g_watchdog_thread.active = can_open; g_watchdog_running.store(can_open); return can_open; };
 ''' + sudovda[watchdog_begin:watchdog_end] + r'''
  return 1;
+}
+bool configure_disabled_watchdog(std::stop_token stop_token) {
+ struct { int Timeout=0; } watchdogOut;
+ const int ping_handle=7;
+ auto CloseHandle=[](int handle){assert(handle==7);};
+''' + function(sudovda, '    if (!watchdogOut.Timeout) {') + r'''
+ return false;
 }
 int main() {
  assert(create() && opens == 1 && g_watchdog_thread.active);
@@ -2014,6 +2021,12 @@ int main() {
  g_watchdog_thread.active = false;
  can_open = false;
  assert(!create() && opens == 3);
+ std::stop_source disabled;
+ assert(configure_disabled_watchdog(disabled.get_token()));
+ assert(create() && opens == 3); // Disabled watchdog is valid; never reopen a peer's handle.
+ disabled.request_stop();
+ g_watchdog_disabled.store(false);
+ assert(!configure_disabled_watchdog(disabled.get_token()) && !g_watchdog_disabled.load());
 }
 '''
 

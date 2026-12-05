@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Exercise the production readiness function with deterministic time/outputs.
 
-Usage: python3 test_virtual_capture_readiness.py [repository] [video.cpp]
-The optional source path permits running the same regressions against an older
-revision. Windows display enumeration and the monotonic clock are boundaries;
+Usage: python3 test_virtual_capture_readiness.py [repository] [video.cpp] [config.cpp]
+Optional source paths permit selecting a matching historical pair. An omitted
+source path uses the current repository file. Windows display enumeration and the monotonic clock are boundaries;
 the readiness decision, timeout, state reset, and index selection are unmodified.
 """
 from pathlib import Path
@@ -14,12 +14,13 @@ import tempfile
 
 root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[4]
 source = Path(sys.argv[2]) if len(sys.argv) > 2 else root / "src/video.cpp"
+config_source = Path(sys.argv[3]) if len(sys.argv) > 3 else root / "src/config.cpp"
 match = re.search(r"^    bool ensure_virtual_display_ready\([\s\S]*?^    }", source.read_text(), re.M)
 if not match:
     raise RuntimeError("Missing production readiness function")
 function = match.group().replace("std::chrono::steady_clock", "TestClock")
 getter_match = re.search(r"^  std::optional<std::string> runtime_output_name_override\([\s\S]*?^  }",
-                         (root / "src/config.cpp").read_text(), re.M)
+                         config_source.read_text(), re.M)
 if not getter_match:
     raise RuntimeError("Missing production output override getter")
 shutdown_match = re.search(
@@ -76,11 +77,15 @@ namespace config {
 }
 namespace platf::dxgi { bool secure = false; bool is_secure_desktop_active() { return secure; } }
 namespace VDISPLAY {
+  bool classification_available = true;
   std::optional<std::string> resolveActiveVirtualDisplayDeviceId(const std::string &name, const std::string &, bool allow_any) {
     if (allow_any) throw "exact output resolution required";
     return name == "virtual" ? std::optional<std::string>{"vdd-id"} : std::nullopt;
   }
-  std::optional<bool> is_any_managed_virtual_display_output(const std::string &id) { return id == "vdd-id" || id == "virtual"; }
+  std::optional<bool> is_any_managed_virtual_display_output(const std::string &id) {
+    if (!classification_available) return std::nullopt;
+    return id == "vdd-id" || id == "virtual";
+  }
 }
 namespace display_device {
   std::optional<std::string> attached;
@@ -168,7 +173,13 @@ int main() {
   names = {"physical"}; index = 0;
   check(!ensure_virtual_display_ready(names, index),
         "missing deferred VDD cannot authorize physical capture");
+  VDISPLAY::classification_available = false;
+  check(!ensure_virtual_display_ready(names, index),
+        "unknown withdrawn deferred target cannot authorize the physical monitor");
   display_device::attached = "virtual";
+  check(ensure_virtual_display_ready(names, index) && names.at(index) == "virtual",
+        "unknown classification still requires the exact attached target");
+  VDISPLAY::classification_available = true;
   config::target = "vdd-id";
   config::deferred_target.reset();
   check(ensure_virtual_display_ready(names, index) && names.at(index) == "virtual", "locked VDD opens by device ID");

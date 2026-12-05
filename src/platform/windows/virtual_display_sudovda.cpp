@@ -209,6 +209,7 @@ namespace VDISPLAY_SUDOVDA {
     std::mutex g_watchdog_thread_mutex;
     std::thread g_watchdog_thread;
     std::atomic_bool g_watchdog_running {false};
+    std::atomic_bool g_watchdog_disabled {false};
     std::function<void()> g_watchdog_fail_cb;
     std::atomic_bool g_watchdog_failure_callback_pending {false};
     std::atomic<std::int64_t> g_last_teardown_ns {0};
@@ -361,6 +362,7 @@ namespace VDISPLAY_SUDOVDA {
     }
 
     void stop_watchdog_thread() {
+      g_watchdog_disabled.store(false, std::memory_order_release);
       g_watchdog_stop_requested.store(true, std::memory_order_release);
 
       std::thread watchdog_thread;
@@ -3537,7 +3539,9 @@ namespace VDISPLAY_SUDOVDA {
 
     if (!watchdogOut.Timeout) {
       CloseHandle(ping_handle);
-      return !stop_token.stop_requested();
+      const bool ready = !stop_token.stop_requested();
+      g_watchdog_disabled.store(ready, std::memory_order_release);
+      return ready;
     }
 
     if (stop_token.stop_requested()) {
@@ -4493,7 +4497,8 @@ namespace VDISPLAY_SUDOVDA {
       }
       const bool watchdog_running = [] {
         std::lock_guard<std::mutex> lock(g_watchdog_thread_mutex);
-        return g_watchdog_thread.joinable() && g_watchdog_running.load(std::memory_order_acquire);
+        return g_watchdog_disabled.load(std::memory_order_acquire) ||
+               (g_watchdog_thread.joinable() && g_watchdog_running.load(std::memory_order_acquire));
       }();
       if (g_watchdog_failure_callback_pending.load(std::memory_order_acquire)) return std::nullopt;
       if (SUDOVDA_DRIVER_HANDLE == INVALID_HANDLE_VALUE || !watchdog_running) {
