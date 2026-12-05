@@ -2312,6 +2312,7 @@ struct capture_clock {
 struct ControlledWake {
  template<class Lock,class Predicate>
  bool wait_until(Lock &,std::stop_token stop,capture_clock::time_point deadline,Predicate predicate){
+  assert(deadline==capture_clock::time_point{std::chrono::milliseconds(100)});
   const std::stop_callback interrupt{stop,[]{capture_clock::changed.notify_all();}};
   std::unique_lock lock(capture_clock::mutex);
   if(!capture_clock::entered_seen){capture_clock::entered_seen=true;capture_clock::entered.set_value();}

@@ -861,6 +861,21 @@ namespace {
   }
 
   bool cancelled_initialization_retains_its_watchdog() {
+    for (bool worker_exited : {false, true}) {
+      amf::lifecycle::native_runtime_gate_t cancelled_gate;
+      if (!cancelled_gate.try_begin_initialization()) return false;
+      const auto generation = cancelled_gate.current_initialization_generation();
+      amf::lifecycle::worker_handoff_t<int> handoff;
+      bool was_cancelled = false;
+      if (handoff.accept_until(std::chrono::steady_clock::now() + 1s, [] { return true; }, &was_cancelled) ||
+          !was_cancelled) return false;
+      // Admission abandons the handoff; only worker exit releases its gate.
+      if (worker_exited) cancelled_gate.cancel_initialization();
+      const bool quarantined = cancelled_gate.quarantine_initialization_if_stalled(
+        generation, std::chrono::steady_clock::now() - 1ms);
+      if (quarantined == worker_exited || cancelled_gate.is_quarantined() != quarantined ||
+          cancelled_gate.try_begin_initialization() != worker_exited) return false;
+    }
     amf::lifecycle::native_runtime_gate_t gate;
     if (!gate.try_begin_initialization()) return false;
     const auto completed = gate.current_initialization_generation();
