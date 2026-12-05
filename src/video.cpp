@@ -315,7 +315,7 @@ namespace video {
       // Duplication enumeration can omit an attached VDD on the secure desktop.
       // Keep opening the session's exact device through the normal DXGI path.
       if (allow_process_display_preference && platf::dxgi::is_secure_desktop_active()) {
-        const auto target = config::runtime_output_name_override();
+        const auto target = config::runtime_output_name_override(true);
         if (target && !target->empty() && !config::runtime_physical_capture_output() &&
             VDISPLAY::is_any_managed_virtual_display_output(*target) == true) {
           wait_start = {};

@@ -606,7 +606,8 @@ namespace config {
   bool has_runtime_config_overrides();
 
   void set_runtime_output_name_override(std::optional<std::string> output_name);
-  std::optional<std::string> runtime_output_name_override();
+  // Exact capture can include the virtual target deferred until desktop unlock.
+  std::optional<std::string> runtime_output_name_override(bool include_deferred = false);
   /** Connector claimed by the exclusive Linux game that owns the current output override. */
   std::optional<std::string> exclusive_private_capture_output();
   std::string get_active_output_name();

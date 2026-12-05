@@ -3370,8 +3370,13 @@ namespace config {
     return g_exclusive_private_capture;
   }
 
-  std::optional<std::string> runtime_output_name_override() {
+  std::optional<std::string> runtime_output_name_override([[maybe_unused]] bool include_deferred) {
     std::shared_lock<std::shared_mutex> lock(g_output_override_mutex);
+#ifdef _WIN32
+    if (include_deferred && g_deferred_virtual_output_name_override) {
+      return g_deferred_virtual_output_name_override;
+    }
+#endif
     return g_runtime_output_name_override;
   }
 

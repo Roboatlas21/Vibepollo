@@ -18,6 +18,10 @@ match = re.search(r"^    bool ensure_virtual_display_ready\([\s\S]*?^    }", sou
 if not match:
     raise RuntimeError("Missing production readiness function")
 function = match.group().replace("std::chrono::steady_clock", "TestClock")
+getter_match = re.search(r"^  std::optional<std::string> runtime_output_name_override\([\s\S]*?^  }",
+                         (root / "src/config.cpp").read_text(), re.M)
+if not getter_match:
+    raise RuntimeError("Missing production output override getter")
 shutdown_match = re.search(
     r"    std::size_t display_retry_failures = 0;\n"
     r"    while \(encode_session_ctx_queue.running\(\)\) \{\n"
@@ -37,6 +41,7 @@ harness = r'''
 #include <memory>
 #include <optional>
 #include <sstream>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 // Select the production platform branch after the native standard library.
@@ -59,9 +64,13 @@ std::optional<std::string> virtual_output = "virtual";
 bool should_prefer_virtual_display() { return prefer_virtual; }
 auto active_virtual_display_dxgi_name() { return virtual_output; }
 namespace config {
-  std::optional<std::string> target;
+  std::optional<std::string> target, deferred_target;
+  std::optional<std::string> &g_runtime_output_name_override = target;
+  std::optional<std::string> &g_deferred_virtual_output_name_override = deferred_target;
+  std::shared_mutex g_output_override_mutex;
   bool physical_pin = false;
-  auto runtime_output_name_override() { return target; }
+  std::optional<std::string> runtime_output_name_override(bool include_deferred = false);
+  // CONFIG_GETTER
   auto runtime_physical_capture_output() { return physical_pin ? target : std::nullopt; }
   std::string get_active_output_name() { return "virtual"; }
 }
@@ -149,6 +158,19 @@ int main() {
   config::target = "vdd-id";
   platf::dxgi::secure = true;
   display_device::attached = "virtual";
+  config::target.reset();
+  config::deferred_target = "vdd-id"; // Production publication while already locked.
+  check(!config::runtime_output_name_override() && config::runtime_output_name_override(true) == "vdd-id",
+        "capture getter retains the deferred session target");
+  check(ensure_virtual_display_ready(names, index) && names.at(index) == "virtual",
+        "locked resume selects its deferred VDD instead of the physical monitor");
+  display_device::attached.reset();
+  names = {"physical"}; index = 0;
+  check(!ensure_virtual_display_ready(names, index),
+        "missing deferred VDD cannot authorize physical capture");
+  display_device::attached = "virtual";
+  config::target = "vdd-id";
+  config::deferred_target.reset();
   check(ensure_virtual_display_ready(names, index) && names.at(index) == "virtual", "locked VDD opens by device ID");
   index = 0;
   check(ensure_virtual_display_ready(names, index) && names.at(index) == "virtual" &&
@@ -176,9 +198,11 @@ int main() {
   display_device::attached = "virtual";
   names = {"physical-1", "physical-2", "virtual"};
   config::physical_pin = true;
+  config::deferred_target = "vdd-id"; // A verified physical pin still wins.
   index = 1;
   check(ensure_virtual_display_ready(names, index) && names.at(index) == "physical-2", "locked physical pin keeps its selected monitor");
   config::physical_pin = platf::dxgi::secure = false;
+  config::deferred_target.reset();
   display_device::attached.reset();
   config::target.reset();
   names = {"physical"};
@@ -205,6 +229,9 @@ int main() {
   advance(4);
   check(!ensure_virtual_display_ready(names, index), "disconnect cannot select remaining physical output");
 #else
+  config::target = "current";
+  config::deferred_target = "deferred";
+  check(config::runtime_output_name_override(true) == "current", "non-Windows getter ignores deferred state");
   index = 5;
   check(ensure_virtual_display_ready(names, index) && index == 0, "non-Windows clamps index");
   names.clear();
@@ -263,7 +290,7 @@ int main() {
         "queued live client is retained when all previously admitted clients stop");
   return failures ? 1 : 0;
 }
-'''.replace("// PRODUCTION", function).replace("// SHUTDOWN", shutdown)
+'''.replace("// PRODUCTION", function).replace("// SHUTDOWN", shutdown).replace("// CONFIG_GETTER", getter_match.group())
 with tempfile.TemporaryDirectory(prefix="virtual-capture-readiness-") as temporary:
     cpp = Path(temporary) / "test.cpp"
     cpp.write_text(harness)
