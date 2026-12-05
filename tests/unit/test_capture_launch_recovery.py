@@ -2232,6 +2232,12 @@ int main() {
  assert(!preference("virtual_display_fast_fallback = false # use recovery\n"));
  assert(preference("virtual_display_fast_fallback = true\t  \r\n", false));
  assert(!preference("virtual_display_fast_fallback = false\n"));
+ for (const auto &value : {"ON ", "TrUe", "ENABLED"}) {
+  assert(preference(std::string("virtual_display_fast_fallback = ") + value + "\n", false));
+ }
+ for (const auto &value : {"OFF ", "FaLsE", "DISABLED"}) {
+  assert(!preference(std::string("virtual_display_fast_fallback = ") + value + "\n", true));
+ }
  assert(preference("# preference absent\n"));
 }
 '''

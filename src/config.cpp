@@ -1972,6 +1972,9 @@ namespace config {
     if (auto value = vars.find("virtual_display_fast_fallback"); value != vars.end()) {
       auto &text = value->second;
       text.erase(std::find_if_not(text.rbegin(), text.rend(), whitespace).base(), text.end());
+      for (auto &ch : text) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      }
     }
     bool_f(vars, "virtual_display_fast_fallback", video.virtual_display_fast_fallback);
     bool_f(vars, "virtual_display_keep_while_paused", video.virtual_display_keep_while_paused);
