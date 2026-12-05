@@ -1028,8 +1028,8 @@ namespace proc {
   }
 
   void onVDisplayWatchdogFailed() {
+    // The watchdog closes its own backend before notifying the process.
     setVDisplayDriverStatus(VDISPLAY::DRIVER_STATUS::WATCHDOG_FAILED);
-    VDISPLAY::closeVDisplayDevice();
   }
 
   void initVDisplayDriver() {
@@ -1045,6 +1045,7 @@ namespace proc {
     if (status == VDISPLAY::DRIVER_STATUS::OK) {
       if (!VDISPLAY::startPingThread(onVDisplayWatchdogFailed)) {
         onVDisplayWatchdogFailed();
+        VDISPLAY::closeVDisplayDevice();
         return;
       }
     }
