@@ -2325,6 +2325,7 @@ prepare_source = (root / 'src/nvhttp.cpp').read_text()
 repair_policy_start = prepare_source.index('          const bool allow_driver_reinstall = ')
 startup_reinstall_policy = prepare_source[repair_policy_start:prepare_source.index(';', repair_policy_start) + 1]
 peer_open = common + r'''
+using GUID=unsigned;
 enum class DRIVER_STATUS {OK,UNKNOWN,WATCHDOG_FAILED};
 namespace VDISPLAY {enum class DRIVER_SELECTION {SUDOVDA};}
 namespace proc {
@@ -2353,6 +2354,20 @@ bool ensure_driver_is_ready_impl(RestartCooldownBehavior,std::stop_token,bool){+
 bool RemoveVirtualDisplay(int handle,unsigned guid){assert(handle==7&&guid==42);++removed;return remove_ok;}
 void track_virtual_display_removed(unsigned guid){assert(guid==42);++untracked;}
 void note_virtual_display_teardown(){++teardowns;}
+struct cleanup_uuid_t {
+ unsigned value;
+ operator unsigned() const{return value;}
+ std::string string() const{assert(value==42);return "target";}
+};
+cleanup_uuid_t guid_to_uuid(GUID guid){return {guid};}
+int profile_stops=0;
+struct ProfileWorkers {void request_stop(const std::string &key){assert(key=="target");++profile_stops;}};
+ProfileWorkers &deferred_hdr_profile_workers(){static ProfileWorkers workers;return workers;}
+int cleanup_delegates=0;
+bool remove_virtual_display_impl(const GUID &guid,bool cancel_monitor,std::stop_token) {
+ assert(guid==42&&!cancel_monitor);++cleanup_delegates;++closed;++repairs;return false;
+}
+''' + function(sudovda, '    bool remove_creation_target(') + r'''
 namespace platf { std::string to_utf8(const std::wstring &){return "target";} }
 std::optional<int> persistence(bool preserve_peer_displays,bool reused_existing=false) {
  struct Result {std::optional<std::wstring> display_name; bool reused_existing;};
@@ -2368,7 +2383,6 @@ std::optional<int> persistence(bool preserve_peer_displays,bool reused_existing=
  }
  return std::nullopt;
 }
-using GUID=unsigned;
 using VirtualDisplayCreationResult=int;
 namespace display_helper::borrow {
  struct process_t { bool load(std::memory_order = std::memory_order_seq_cst) const{return false;} };
@@ -2392,6 +2406,16 @@ bool sunshine_selected=false;
 bool use_sunshine_driver(){return sunshine_selected;}
 ''' + driver_create_router + r'''
 int main() {
+ std::stop_source cancelled_create;
+ cancelled_create.request_stop();
+ remove_ok=false;
+ assert(!remove_creation_target(42,true,cancelled_create.get_token()));
+ assert(removed==1&&closed==0&&repairs==0&&cleanup_delegates==0&&untracked==0&&profile_stops==1);
+ remove_ok=true;
+ assert(remove_creation_target(42,true,cancelled_create.get_token()));
+ assert(removed==2&&untracked==1&&teardowns==1&&closed==0&&repairs==0&&cleanup_delegates==0&&profile_stops==2);
+ assert(!remove_creation_target(42,false,cancelled_create.get_token())&&cleanup_delegates==1);
+ removed=untracked=teardowns=closed=repairs=cleanup_delegates=0;
  missing_device_node=true;
  std::stop_source startup;
  auto attempt=[&](bool fast,bool verified,bool preserve=false) {

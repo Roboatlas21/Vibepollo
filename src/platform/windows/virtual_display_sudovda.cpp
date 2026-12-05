@@ -4125,6 +4125,18 @@ namespace VDISPLAY_SUDOVDA {
       return true;
     }
 
+    bool remove_creation_target(const GUID &guid, bool preserve_peer_displays, std::stop_token stop_token) {
+      if (!preserve_peer_displays) return remove_virtual_display_impl(guid, false, stop_token);
+      const auto guid_uuid = guid_to_uuid(guid);
+      deferred_hdr_profile_workers().request_stop(guid_uuid.string());
+      // A failed/cancelled peer-preserving attempt cannot reopen the shared
+      // handle or restart the adapter just to remove its own target.
+      if (!RemoveVirtualDisplay(SUDOVDA_DRIVER_HANDLE, guid)) return false;
+      track_virtual_display_removed(guid_uuid);
+      note_virtual_display_teardown();
+      return true;
+    }
+
     std::optional<VirtualDisplayCreationResult> create_virtual_display_once(
       const char *s_hdr_profile,
       const char *s_client_uid,
@@ -4207,7 +4219,7 @@ namespace VDISPLAY_SUDOVDA {
           }
           BOOST_LOG(info) << "Virtual display create collided with existing state for guid="
                           << requested_uuid.string() << "; removing it before retry instead of reusing it.";
-          if (!remove_virtual_display_impl(guid, false, stop_token)) {
+          if (!remove_creation_target(guid, preserve_peer_displays, stop_token)) {
             BOOST_LOG(error) << "Failed to remove the in-process-owned colliding SudoVDA virtual display.";
           }
           return std::nullopt;
@@ -4224,7 +4236,7 @@ namespace VDISPLAY_SUDOVDA {
             return std::nullopt;
           }
           BOOST_LOG(warning) << "Removing a tracked SudoVDA virtual display whose render-adapter request provenance is missing.";
-          if (!remove_virtual_display_impl(guid, false, stop_token)) {
+          if (!remove_creation_target(guid, preserve_peer_displays, stop_token)) {
             BOOST_LOG(error) << "Failed to remove the tracked SudoVDA virtual display with missing provenance.";
           }
           return std::nullopt;
@@ -4241,7 +4253,7 @@ namespace VDISPLAY_SUDOVDA {
             << "(guid=" << requested_uuid.string()
             << ", fully_tracked=" << same_guid_tracked
             << ", current_request_provenance=" << provenance_is_current << ").";
-          if (!remove_virtual_display_impl(guid, false, stop_token)) {
+          if (!remove_creation_target(guid, preserve_peer_displays, stop_token)) {
             BOOST_LOG(error) << "Failed to remove the incomplete or stale-provenance SudoVDA virtual display.";
           }
           return std::nullopt;
@@ -4268,7 +4280,7 @@ namespace VDISPLAY_SUDOVDA {
         }
         if (!owned_identity || owned_identity->device_id.empty()) {
           BOOST_LOG(error) << "Tracked SudoVDA virtual display is missing its exact GUID-bound device identity; removing it before retry.";
-          if (!remove_virtual_display_impl(guid, false, stop_token)) {
+          if (!remove_creation_target(guid, preserve_peer_displays, stop_token)) {
             BOOST_LOG(error) << "Failed to remove the SudoVDA virtual display with missing GUID-bound identity.";
           }
           return std::nullopt;
@@ -4285,7 +4297,7 @@ namespace VDISPLAY_SUDOVDA {
           );
         if (!exact_identity) {
           BOOST_LOG(warning) << "Exact GUID-bound SudoVDA device identity was not active during reuse; removing it before retry.";
-          if (!remove_virtual_display_impl(guid, false, stop_token)) {
+          if (!remove_creation_target(guid, preserve_peer_displays, stop_token)) {
             BOOST_LOG(error) << "Failed to remove the inactive exact-identity SudoVDA virtual display.";
           }
           return std::nullopt;
@@ -4295,7 +4307,7 @@ namespace VDISPLAY_SUDOVDA {
               "exact-identity SudoVDA virtual display reuse"
             )) {
           BOOST_LOG(warning) << "SudoVDA render-adapter request provenance became stale during exact-identity reuse.";
-          if (!remove_virtual_display_impl(guid, false, stop_token)) {
+          if (!remove_creation_target(guid, preserve_peer_displays, stop_token)) {
             BOOST_LOG(error) << "Failed to remove the stale-provenance SudoVDA virtual display.";
           }
           return std::nullopt;
@@ -4352,7 +4364,7 @@ namespace VDISPLAY_SUDOVDA {
       }
 
       const auto rollback_created_display = [&]() {
-        if (!remove_virtual_display_impl(guid, false, stop_token)) {
+        if (!remove_creation_target(guid, preserve_peer_displays, stop_token)) {
           BOOST_LOG(warning) << "Virtual display creation cleanup failed for guid=" << requested_uuid.string() << '.';
         }
       };
@@ -4563,7 +4575,7 @@ namespace VDISPLAY_SUDOVDA {
         write_guid_to_state_locked(requested_uuid);
         if (!track_virtual_display_created(requested_uuid, *result, true)) {
           BOOST_LOG(error) << "SudoVDA encoder-probe display ownership could not be published.";
-          (void) remove_virtual_display_impl(guid, false, stop_token);
+          (void) remove_creation_target(guid, preserve_peer_displays, stop_token);
           return std::nullopt;
         }
         return result;
@@ -4572,7 +4584,7 @@ namespace VDISPLAY_SUDOVDA {
       if (confirm_virtual_display_persistence(*result, width, height, stop_token)) {
         if (stop_token.stop_requested()) {
           if (!result->reused_existing) {
-            (void) remove_virtual_display_impl(guid, false, stop_token);
+            (void) remove_creation_target(guid, preserve_peer_displays, stop_token);
           }
           return std::nullopt;
         }
@@ -4597,7 +4609,7 @@ namespace VDISPLAY_SUDOVDA {
           }
           if (stop_token.stop_requested()) {
             if (!result->reused_existing) {
-              (void) remove_virtual_display_impl(guid, false, stop_token);
+              (void) remove_creation_target(guid, preserve_peer_displays, stop_token);
             }
             return std::nullopt;
           }
@@ -4625,14 +4637,14 @@ namespace VDISPLAY_SUDOVDA {
         }
         if (stop_token.stop_requested()) {
           if (!result->reused_existing) {
-            (void) remove_virtual_display_impl(guid, false, stop_token);
+            (void) remove_creation_target(guid, preserve_peer_displays, stop_token);
           }
           return std::nullopt;
         }
         write_guid_to_state_locked(requested_uuid);
         if (!track_virtual_display_created(requested_uuid, *result)) {
           BOOST_LOG(error) << "SudoVDA virtual display survived creation but its render-adapter request provenance could not be validated.";
-          (void) remove_virtual_display_impl(guid, false, stop_token);
+          (void) remove_creation_target(guid, preserve_peer_displays, stop_token);
           return std::nullopt;
         }
         return result;
@@ -4640,7 +4652,7 @@ namespace VDISPLAY_SUDOVDA {
 
       if (stop_token.stop_requested()) {
         if (!result->reused_existing) {
-          (void) remove_virtual_display_impl(guid, false, stop_token);
+          (void) remove_creation_target(guid, preserve_peer_displays, stop_token);
         }
         return std::nullopt;
       }
