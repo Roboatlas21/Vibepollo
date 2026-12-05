@@ -2847,10 +2847,11 @@ namespace nvhttp {
         *startup_encoder_failed = session->virtual_display && capture_clock::now() < probe_deadline &&
                                   display_device::active_display_name_for_device_id(session->virtual_display_device_id).has_value();
       }
-      auto initial = virtual_startup_failed ? display_unavailable :
-                             (encoder_probe_failed ? encoder_unavailable : probe_session_capture(probe_deadline));
+      auto initial = physical_fallback && session->virtual_display_failed ? display_unavailable :
+        (encoder_probe_failed && !session->virtual_display ? encoder_unavailable : probe_session_capture(probe_deadline));
       if (capture_shutdown_requested()) return false;
-      if (physical_fallback && (initial == ready || allow_runtime_retry(initial)) && !video::has_successful_encoder_probe()) {
+      if (physical_fallback && (initial == ready || allow_runtime_retry(initial)) &&
+          (encoder_probe_failed || !video::has_successful_encoder_probe())) {
         // A late target can invalidate the encoder cache checked before capture.
         // A late probe shares the independent recovery window.
         auto encoder_deadline = late_virtual_probe ?
@@ -2865,11 +2866,11 @@ namespace nvhttp {
         if (capture_shutdown_requested()) return false;
         if (failed || stop.token().stop_requested() || capture_clock::now() >= encoder_deadline) {
           if (startup_encoder_failed) *startup_encoder_failed = true;
-          if (try_physical_first && try_physical_fallback()) return true;
-          initial = display_unavailable;
-          retry_locked_display = false;
-        } else if (probed_virtual_output &&
-                   display_device::active_display_name_for_device_id(session->virtual_display_device_id) != probed_virtual_output) {
+          return try_physical_fallback();
+        }
+        if (startup_encoder_failed) *startup_encoder_failed = false;
+        if (probed_virtual_output &&
+            display_device::active_display_name_for_device_id(session->virtual_display_device_id) != probed_virtual_output) {
           // Encoder validation can outlast a topology change, including during unlock.
           initial = display_unavailable;
           retry_locked_display = false;

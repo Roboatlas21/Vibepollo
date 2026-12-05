@@ -322,17 +322,18 @@ int main() {
     assert(client::full_reverts == 1 && client::bounded_reverts == 0);
   }
   for (auto policy : {ApplyRetryPolicy::StreamStart, ApplyRetryPolicy::Full}) {
+    const auto deadline = std::chrono::steady_clock::time_point::max();
     fake::reset(); g_restore_expected = false;
-    assert(apply(restore_request, &ticket, {}, policy) && ticket.mutation_possible);
+    assert(apply(restore_request, &ticket, {}, policy, deadline) && ticket.mutation_possible);
     assert(g_restore_expected && g_restore_generation == 1 && g_last_revert_us == 123);
     g_restore_expected = false;
     current_time_us = 456;
     fake::applied = fake::write_attempted = false;
-    assert(!apply(restore_request, &ticket, {}, policy) && !ticket.mutation_possible);
+    assert(!apply(restore_request, &ticket, {}, policy, deadline) && !ticket.mutation_possible);
     assert(!g_restore_expected && g_restore_generation == 1 && g_last_revert_us == 123);
     current_time_us = 123;
     fake::reset(); g_restore_expected = false; fake::applied = false;
-    assert(!apply(restore_request, &ticket, {}, policy) && ticket.mutation_possible);
+    assert(!apply(restore_request, &ticket, {}, policy, deadline) && ticket.mutation_possible);
     assert(g_restore_expected && g_restore_generation == 1 && g_last_revert_us == 123);
   }
   // Reboot/login-screen failures, verification failures/timeouts, and missing

@@ -1203,7 +1203,8 @@ int main() {
  assert(!run({display_unavailable, display_unavailable}));
  assert(calls.back() == "capture" && !last_preapplied); apply_ok = true;
  cache_ok = false; encoder_ok = false; assert(!run({display_unavailable})); assert(calls.back() == "encoder");
- assert(!run({}, true, false, false, true, "selected-virtual", true, true) && last_encoder_failed);
+ assert(!run({ready}, true, false, false, true, "selected-virtual", true, true) && last_encoder_failed);
+ assert(std::count(calls.begin(), calls.end(), "create") == 0); // Encoder-only failure cannot start exclusive VDD setup.
  selected_display_active = recovery_display_active = false;
  assert(!run({}, true, false, false, true, "selected-virtual", true, true) && !last_encoder_failed);
  selected_display_active = recovery_display_active = true;
@@ -1245,9 +1246,9 @@ int main() {
  const auto desktop_before_encoder_timeout = display_helper_integration::desktop;
  display_helper_integration::desktop = display_helper_integration::topology_t{{"physical-2"}, {"selected-virtual"}};
  next_encoder_elapsed = std::chrono::seconds(5);
- assert(run_with_desktop({ready, capture_failed, ready}, false, true) && !last_physical_fallback && !last_encoder_failed);
- assert(std::count(calls.begin(), calls.end(), "create") == 1);
- assert(last_recovery_deadline == capture_clock::time_point{std::chrono::seconds(8)});
+ assert(!run_with_desktop({ready, capture_failed}, false, true) && !last_physical_fallback && last_encoder_failed);
+ assert(std::count(calls.begin(), calls.end(), "create") == 0 && video::results.empty());
+ assert(last_recovery_deadline == capture_clock::time_point{});
  next_encoder_elapsed = std::chrono::seconds(8);
  assert(!run_with_desktop({ready}, false, true) && last_encoder_failed);
  assert(std::count(calls.begin(), calls.end(), "create") == 0);
@@ -1314,9 +1315,9 @@ int main() {
  physical_active = false;
  display_apply_may_mutate = true;
  config::video.output_name = "physical-1";
- assert(run_with_desktop({ready}, true) && !last_physical_fallback);
+ assert(run_with_desktop({ready, ready}, true) && !last_physical_fallback);
  creation_ok = false;
- assert(run_with_desktop({ready}, true) && config::physical_pin == "physical-1");
+ assert(run_with_desktop({display_unavailable, ready}) && config::physical_pin == "physical-1");
  creation_ok = true;
  assert(second_physical_active && !physical_active);
  physical_active = true;
@@ -1440,7 +1441,7 @@ int main() {
  assert(!run_with_desktop({capture_failed, capture_failed, capture_failed, capture_failed}) && !last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "create") == 2);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
- assert(!run_with_desktop({capture_failed, capture_failed, capture_failed}, true) && !last_physical_fallback);
+ assert(!run_with_desktop({capture_failed, capture_failed, capture_failed, capture_failed}, true) && !last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
  using namespace std::chrono_literals;
  capture_clock::time = {};
@@ -1451,24 +1452,24 @@ int main() {
  assert(after_restore.virtual_deadline() == capture_clock::time_point{8s});
  const bool creation_before_secure_retry = std::exchange(creation_ok, true);
  platf::dxgi::secure = true;
- assert(run_with_desktop({capture_failed, no_frame}, true) && !last_physical_fallback);
- assert(std::count(calls.begin(), calls.end(), "create") == 1);
+ assert(run_with_desktop({capture_failed, no_frame, no_frame}, true) && !last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "create") == 0); // Locked target keeps runtime retry after encoder validation.
  platf::dxgi::secure = false;
  creation_ok = creation_before_secure_retry;
  display_apply_may_mutate = true;
  physical_probe_times = {1500ms, 200ms};
- assert(run_with_desktop({capture_failed, ready}, true) && last_physical_fallback);
+ assert(run_with_desktop({capture_failed, capture_failed, ready}, true) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 1);
  creation_ok = true;
- assert(!run_with_desktop({capture_failed, capture_failed, capture_failed, capture_failed, capture_failed}, true) && !last_physical_fallback);
- assert(run_with_desktop({capture_failed, capture_failed, ready}, true) && last_physical_fallback);
+ assert(!run_with_desktop({capture_failed, capture_failed, capture_failed, capture_failed, capture_failed, capture_failed}, true) && !last_physical_fallback);
+ assert(run_with_desktop({capture_failed, capture_failed, capture_failed, ready}, true) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
  creation_time = 2500ms;
  physical_probe_times = {1500ms, 200ms};
- assert(run_with_desktop({capture_failed, capture_failed, ready}, true) && last_physical_fallback);
+ assert(run_with_desktop({capture_failed, capture_failed, capture_failed, ready}, true) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
  creation_time = std::chrono::milliseconds(0);
- assert(run_with_desktop({capture_failed, ready}, true) && !last_physical_fallback);
+ assert(run_with_desktop({capture_failed, ready, ready}, true) && !last_physical_fallback);
  selected_display_active = false;
  display_apply_may_mutate = false;
  protected_peer = true;
@@ -1553,15 +1554,16 @@ int main() {
  assert(!run_with_desktop({ready}) && !last_physical_fallback);
  assert(hdr_outputs.empty());
  startup_elapsed = creation_time = 0ms;
- // Failed creation and encoder probes must not jump straight to physical.
+ // Normal recovery tries virtual creation or encoder validation before physical fallback.
  assert(run({ready}, true, false, false, true, std::nullopt, true, false, true));
  assert(!last_physical_fallback && config::output == "virtual");
- assert(run_with_desktop({ready}, true) && !last_physical_fallback && !last_encoder_failed);
  selected_display_active = true;
+ assert(run_with_desktop({ready, ready}, true) && !last_physical_fallback && !last_encoder_failed);
+ assert(std::count(calls.begin(), calls.end(), "create") == 0); // Retry on the existing virtual target.
  cache_ok = false;
  next_encoder_elapsed = 8s;
- assert(run_with_desktop({ready, ready}, false, true) && !last_physical_fallback && !last_encoder_failed);
- assert(std::count(calls.begin(), calls.end(), "create") == 1);
+ assert(run_with_desktop({ready, ready}, false, true) && last_physical_fallback && !last_encoder_failed);
+ assert(std::count(calls.begin(), calls.end(), "create") == 0); // Failed encoding may use physical fallback, not exclusive VDD setup.
  cache_ok = true;
  assert(run_with_desktop({no_frame, no_frame, ready}) && last_physical_fallback);
  assert(std::find(calls.begin(), calls.end(), "physical_encoder") != calls.end());
@@ -1705,7 +1707,7 @@ int main() {
  selected_display_active = true;
  creation_ok = false;
  lose_physical_after_sample = restore_physical_during_recovery = true;
- assert(run_with_desktop({ready}, true) && last_physical_fallback);
+ assert(run_with_desktop({capture_failed, ready}) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "create") >= 1);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0);
  lose_physical_after_sample = restore_physical_during_recovery = false;
@@ -1715,7 +1717,7 @@ int main() {
  pending_virtual_guid = prior_virtual_layout_applied = clear_guid_on_failed_recovery = true;
  lose_physical_after_sample = true;
  physical_active = true;
- assert(run_with_desktop({ready}, true) && last_physical_fallback);
+ assert(run_with_desktop({capture_failed, ready}) && last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 1);
  pending_virtual_guid = prior_virtual_layout_applied = clear_guid_on_failed_recovery = false;
  display_helper_integration::desktop = desktop_before_guid_loss;
