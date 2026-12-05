@@ -298,7 +298,8 @@ int main() {
     client::full_reverts = client::bounded_reverts = 0;
     g_restore_expected = false;
     fake::write_attempted = write_attempted;
-    const auto deadline = std::chrono::steady_clock::time_point::max();
+    // A finite sentinel checks exact forwarding without wall-clock expiry.
+    const auto deadline = std::chrono::steady_clock::time_point::max() - std::chrono::hours(1);
     if (write_attempted) {
       fake::applied = write_succeeds; // Cancellation can follow a completed or uncertain write.
       client::after_revert_write = [] { fake::cancelled = true; };
@@ -322,7 +323,7 @@ int main() {
     assert(client::full_reverts == 1 && client::bounded_reverts == 0);
   }
   for (auto policy : {ApplyRetryPolicy::StreamStart, ApplyRetryPolicy::Full}) {
-    const auto deadline = std::chrono::steady_clock::time_point::max();
+    const auto deadline = std::chrono::steady_clock::time_point::max() - std::chrono::hours(1);
     fake::reset(); g_restore_expected = false;
     assert(apply(restore_request, &ticket, {}, policy, deadline) && ticket.mutation_possible);
     assert(g_restore_expected && g_restore_generation == 1 && g_last_revert_us == 123);

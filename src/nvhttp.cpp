@@ -2714,7 +2714,6 @@ namespace nvhttp {
         request.action = display_helper_integration::DisplayApplyAction::Apply;
         request.configuration.emplace();
         request.configuration->m_device_prep = display_device::SingleDisplayConfiguration::DevicePreparation::EnsureActive;
-        request.topology.topology = std::move(replacement_topology);
         if (!probe_live_desktop) revert_display_configuration = true;
         std::string device_id;
         auto physical_config = capture_config;
@@ -2743,6 +2742,7 @@ namespace nvhttp {
               });
             };
             if (!available(candidate)) continue;
+            request.topology.topology = replacement_topology;
             for (auto &group : request.topology.topology) {
               std::erase_if(group, [&](const auto &id) { return !available(id); });
             }

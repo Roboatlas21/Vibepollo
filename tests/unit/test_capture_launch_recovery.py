@@ -882,7 +882,14 @@ auto capture_current_topology() {
 }
 struct device_t { std::string m_device_id, m_display_name; };
 bool unplug_saved_physical_after_sample = false;
+bool reconnect_saved_physical_before_retry = false;
 std::optional<std::vector<device_t>> enumerate_devices() {
+ if (reconnect_saved_physical_before_retry && !sampling_desktop) {
+  if (std::count(calls.begin(), calls.end(), "physical_apply") == 0) {
+   return std::vector<device_t>{{"physical-2", ""}};
+  }
+  return std::vector<device_t>{{"physical-1", ""}, {"physical-2", ""}};
+ }
  if (unplug_saved_physical_after_sample && !sampling_desktop) {
   return std::vector<device_t>{{"physical-1", second_physical_active ? "physical-name-1" : ""}};
  }
@@ -918,6 +925,10 @@ bool apply(const DisplayApplyRequest &request, ApplyVerificationTicket *ticket, 
  last_physical_apply_deadline = deadline;
  applied_physical_topology = request.topology.topology;
  calls.push_back("physical_apply");
+ if (reconnect_saved_physical_before_retry) {
+  if (std::count(calls.begin(), calls.end(), "physical_apply") == 1) return false;
+  assert((request.topology.topology == topology_t{{"physical-1", "physical-2"}}));
+ }
  if (unplug_saved_physical_after_sample) {
   const auto devices = enumerate_devices();
   if (request.topology.topology.empty()) return false;
@@ -1085,7 +1096,8 @@ int main() {
   fallback.display_apply_attempted = initial_display_apply_attempted;
   fallback.virtual_layout_applied = prior_virtual_layout_applied;
   if (lose_physical_after_sample) physical_active = false;
-  if (display_helper_integration::unplug_saved_physical_after_sample) {
+  if (display_helper_integration::unplug_saved_physical_after_sample ||
+      display_helper_integration::reconnect_saved_physical_before_retry) {
    physical_active = second_physical_active = false;
    display_helper_integration::desktop = display_helper_integration::topology_t{{"selected-virtual"}};
   }
@@ -1399,6 +1411,13 @@ int main() {
   assert((display_helper_integration::applied_physical_topology == topology_t{{"physical-1"}}));
  }
  display_helper_integration::unplug_saved_physical_after_sample = false;
+ display_helper_integration::reconnect_saved_physical_before_retry = true;
+ display_helper_integration::desktop = topology_t{{"physical-1", "physical-2"}};
+ physical_active = second_physical_active = true;
+ assert(run_with_desktop({ready}, true) && config::physical_pin == "physical-1");
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
+ assert((display_helper_integration::applied_physical_topology == topology_t{{"physical-1", "physical-2"}}));
+ display_helper_integration::reconnect_saved_physical_before_retry = false;
  display_helper_integration::desktop = desktop_before_unplug;
  physical_active = physical_before_unplug; second_physical_active = second_before_unplug;
  display_apply_may_mutate = pending_before_unplug;
