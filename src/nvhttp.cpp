@@ -2732,6 +2732,22 @@ namespace nvhttp {
             return capture_clock::now() >= probe_deadline || capture_shutdown_requested();
           };
           if (!layout_restored) {
+            // Enumeration includes connected inactive monitors. A missing saved
+            // ID would invalidate the whole topology, even for a surviving target.
+            const auto devices = display_helper_integration::enumerate_devices();
+            if (!devices || devices->empty()) return false;
+            if (probe_expired()) continue;
+            const auto available = [&](const auto &id) {
+              return std::any_of(devices->begin(), devices->end(), [&](const auto &device) {
+                return boost::iequals(device.m_device_id, id);
+              });
+            };
+            if (!available(candidate)) continue;
+            for (auto &group : request.topology.topology) {
+              std::erase_if(group, [&](const auto &id) { return !available(id); });
+            }
+            std::erase_if(request.topology.topology, [](const auto &group) { return group.empty(); });
+            if (request.topology.topology.empty()) return false;
             request.configuration->m_device_id = candidate;
             display_helper_integration::ApplyVerificationTicket ticket;
             layout_restored = display_helper_integration::apply(

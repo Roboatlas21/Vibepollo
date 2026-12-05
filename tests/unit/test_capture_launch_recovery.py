@@ -874,10 +874,16 @@ auto capture_current_topology() {
  return desktop;
 }
 struct device_t { std::string m_device_id, m_display_name; };
+bool unplug_saved_physical_after_sample = false;
 std::optional<std::vector<device_t>> enumerate_devices() {
+ if (unplug_saved_physical_after_sample && !sampling_desktop) {
+  return std::vector<device_t>{{"physical-1", second_physical_active ? "physical-name-1" : ""}};
+ }
  std::vector<device_t> outputs{{"selected-virtual", "selected-display"}, {"unknown", "unclassified"}};
- if (second_physical_active) outputs.push_back({"physical-1", "physical-name-1"});
- if (physical_active) outputs.push_back({"physical-2", "physical-name-2"});
+ // The native QueryType::All catalog includes connected inactive targets.
+ outputs.push_back({"physical-1", second_physical_active ? "physical-name-1" : ""});
+ outputs.push_back({"physical-3", ""}); // Connected catalog-only output used by clone-preservation cases.
+ outputs.push_back({"physical-2", physical_active ? "physical-name-2" : ""});
  return outputs;
 }
 struct DisplayApplyRequest {
@@ -905,6 +911,15 @@ bool apply(const DisplayApplyRequest &request, ApplyVerificationTicket *ticket, 
  last_physical_apply_deadline = deadline;
  applied_physical_topology = request.topology.topology;
  calls.push_back("physical_apply");
+ if (unplug_saved_physical_after_sample) {
+  const auto devices = enumerate_devices();
+  if (request.topology.topology.empty()) return false;
+  for (const auto &group : request.topology.topology) {
+   for (const auto &id : group) {
+    if (std::none_of(devices->begin(), devices->end(), [&](const auto &device) { return device.m_device_id == id; })) return false;
+   }
+  }
+ }
  if (expire_first_physical_apply) {
   expire_first_physical_apply = false;
   capture_clock::time = deadline;
@@ -1063,6 +1078,10 @@ int main() {
   fallback.display_apply_attempted = initial_display_apply_attempted;
   fallback.virtual_layout_applied = prior_virtual_layout_applied;
   if (lose_physical_after_sample) physical_active = false;
+  if (display_helper_integration::unplug_saved_physical_after_sample) {
+   physical_active = second_physical_active = false;
+   display_helper_integration::desktop = display_helper_integration::topology_t{{"selected-virtual"}};
+  }
   capture_clock::time += startup_elapsed;
   const auto result = recover_failed_capture_for_session(session, audio, output, hint, may_change, false, revert, &rearm, true, sample ? &fallback : nullptr, &encoder_failed, encoder_deferred);
   if (!initial_display_apply_attempted && fallback.display_apply_pending) assert(revert);
@@ -1352,6 +1371,22 @@ int main() {
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
  physical_apply_may_have_written = false;
  display_helper_integration::desktop = desktop_before_timed_apply;
+ const auto desktop_before_unplug = display_helper_integration::desktop;
+ const bool physical_before_unplug = physical_active, second_before_unplug = second_physical_active;
+ const bool pending_before_unplug = std::exchange(display_apply_may_mutate, true);
+ display_helper_integration::unplug_saved_physical_after_sample = true;
+ for (bool cloned : {false, true}) {
+  display_helper_integration::desktop = cloned ? topology_t{{"physical-1", "physical-2"}} :
+                                                               topology_t{{"physical-1"}, {"physical-2"}};
+  physical_active = second_physical_active = true;
+  assert(run_with_desktop({ready}, true) && config::physical_pin == "physical-1");
+  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 1);
+  assert((display_helper_integration::applied_physical_topology == topology_t{{"physical-1"}}));
+ }
+ display_helper_integration::unplug_saved_physical_after_sample = false;
+ display_helper_integration::desktop = desktop_before_unplug;
+ physical_active = physical_before_unplug; second_physical_active = second_before_unplug;
+ display_apply_may_mutate = pending_before_unplug;
  topology_applied = false; physical_active = true;
  assert(!run_with_desktop({}) && std::count(calls.begin(), calls.end(), "physical_apply") == 4);
  topology_applied = true; physical_active = true; encoder_ok = false;
