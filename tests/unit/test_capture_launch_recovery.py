@@ -2072,8 +2072,10 @@ int main() {
 sudovda_ping = function(sudovda, '  static bool start_ping_thread_impl(std::function<void()> failCb, std::stop_token stop_token) {')
 sudovda_worker = sudovda_ping[sudovda_ping.index('    // The startup token bounds setup.'):]
 # Observe the actual worker-exit guard while publication remains blocked.
+worker_exit_guard = 'auto mark_stopped = util::fail_guard([] { g_watchdog_running.store(false, std::memory_order_release); });'
+assert sudovda_worker.count(worker_exit_guard) == 1, 'Missing or ambiguous watchdog exit guard'
 sudovda_worker = sudovda_worker.replace(
-    'auto mark_stopped = util::fail_guard([] { g_watchdog_running.store(false, std::memory_order_release); });',
+    worker_exit_guard,
     'auto mark_stopped = util::fail_guard([] { g_watchdog_running.store(false, std::memory_order_release); worker_exited.set_value(); });')
 watchdog_worker = common + r'''
 #include <atomic>
