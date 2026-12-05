@@ -2042,6 +2042,9 @@ int main() {
 '''
 
 
+persistence_start = sudovda.index('      const auto name_utf8 = result->display_name')
+persistence_end = sudovda.index('      if (!open_driver()) {', persistence_start)
+persistence_failure = sudovda[persistence_start:persistence_end]
 peer_open = common + r'''
 enum class DRIVER_STATUS {OK,UNKNOWN};
 namespace VDISPLAY {enum class DRIVER_SELECTION {SUDOVDA};}
@@ -2054,7 +2057,8 @@ DRIVER_STATUS open_vdisplay_device_with_status(std::stop_token,bool install,bool
  reinstall=install;recover=recovery;return DRIVER_STATUS::OK;
 }
 bool start_ping_thread_impl(std::function<void()>,std::stop_token){return true;}
-void closeVDisplayDevice(){}
+int closed=0;
+void closeVDisplayDevice(){++closed;}
 void setWatchdogFeedingEnabled(bool enabled){feeding=enabled;}
 void open(bool preserve_peer_displays) {
  const bool allow_reinstall=true;
@@ -2062,9 +2066,41 @@ void open(bool preserve_peer_displays) {
 ''' + function(sudovda, '    const auto open_driver = [&]') + r''';
  assert(open_driver());
 }
+enum class RestartCooldownBehavior { wait };
+int repairs=0,removed=0,untracked=0,teardowns=0;
+bool remove_ok=true;
+constexpr int SUDOVDA_DRIVER_HANDLE=7;
+bool ensure_driver_is_ready_impl(RestartCooldownBehavior,std::stop_token,bool){++repairs;return false;}
+bool RemoveVirtualDisplay(int handle,unsigned guid){assert(handle==7&&guid==42);++removed;return remove_ok;}
+void track_virtual_display_removed(unsigned guid){assert(guid==42);++untracked;}
+void note_virtual_display_teardown(){++teardowns;}
+namespace platf { std::string to_utf8(const std::wstring &){return "target";} }
+std::optional<int> persistence(bool preserve_peer_displays,bool reused_existing=false) {
+ struct Result {std::optional<std::wstring> display_name; bool reused_existing;};
+ auto result=std::make_unique<Result>(Result{{},reused_existing});
+ const unsigned guid=42,requested_uuid=42;
+ (void)guid;(void)requested_uuid;(void)preserve_peer_displays;
+ constexpr int kMaxInitializationAttempts=3;
+ const bool allow_reinstall=true;
+ std::stop_token stop_token;
+ for(int attempt=1;attempt<=kMaxInitializationAttempts;++attempt) {
+''' + persistence_failure + r'''
+  return 1;
+ }
+ return std::nullopt;
+}
 int main() {
  open(true);assert(!reinstall&&!recover&&feeding);
  open(false);assert(reinstall&&recover&&feeding);
+ assert(!persistence(true));
+ assert(closed==0&&repairs==0&&removed==1&&untracked==1&&teardowns==1);
+ assert(!persistence(true,true));
+ assert(closed==0&&repairs==0&&removed==1);
+ remove_ok=false;
+ assert(!persistence(true));
+ assert(closed==0&&repairs==0&&removed==2&&untracked==1);
+ assert(!persistence(false));
+ assert(closed==1&&repairs==1&&removed==2);
 }
 '''
 

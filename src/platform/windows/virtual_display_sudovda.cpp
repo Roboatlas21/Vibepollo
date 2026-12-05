@@ -4634,6 +4634,15 @@ namespace VDISPLAY_SUDOVDA {
       }
 
       const auto name_utf8 = result->display_name ? platf::to_utf8(*result->display_name) : std::string("(pending)");
+      if (preserve_peer_displays) {
+        // Remove only this new target; never repair peers' shared adapter here.
+        if (!result->reused_existing && RemoveVirtualDisplay(SUDOVDA_DRIVER_HANDLE, guid)) {
+          track_virtual_display_removed(requested_uuid);
+          note_virtual_display_teardown();
+        }
+        BOOST_LOG(warning) << "Virtual display did not persist; preserving peer displays without driver recovery.";
+        return std::nullopt;
+      }
       BOOST_LOG(warning) << "Virtual display '" << name_utf8 << "' vanished after creation attempt "
                          << attempt << '/' << kMaxInitializationAttempts << "; recovering driver.";
 
