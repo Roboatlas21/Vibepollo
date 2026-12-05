@@ -301,7 +301,6 @@ int main() {
 '''
 
 manual_switch = common + r'''
-#include <future>
 #include "src/capture_recovery.h"
 #include "src/video_policy.h"
 #ifndef _WIN32
@@ -337,7 +336,14 @@ runtime_output_override_lease_t replace_runtime_physical_capture_output_if_lease
 }
 }
 namespace nvhttp {
-std::mutex lifecycle;
+// The lock boundary fails immediately on a blocking acquisition while held.
+struct lifecycle_mutex_t {
+ bool locked = false;
+ unsigned attempts = 0;
+ void lock() { assert(!locked); locked = true; }
+ bool try_lock() { ++attempts; if (locked) return false; locked = true; return true; }
+ void unlock() { assert(locked); locked = false; }
+} lifecycle;
 auto &stream_lifecycle_mutex() { return lifecycle; }
 }
 namespace proc {
@@ -437,13 +443,13 @@ int main() {
  assert(!config::pin);
  config::pin = "physical-id";
  std::unique_lock lock(nvhttp::stream_lifecycle_mutex());
- auto blocked_switch = std::async(std::launch::async, [] {
-  capture_worker worker;
-  return worker.select_switch(0, process_preferred, 1, {});
- });
- const bool returned = blocked_switch.wait_for(1s) == std::future_status::ready;
+ capture_worker worker;
+ const auto attempts = nvhttp::lifecycle.attempts;
+ assert(!worker.select_switch(0, process_preferred, 1, {}));
+ assert(nvhttp::lifecycle.attempts > attempts && config::pin == "physical-id");
  lock.unlock();
- assert(returned && !blocked_switch.get() && config::pin == "physical-id");
+ assert(worker.select_switch(0, process_preferred, 1, {}) == "other-monitor");
+ assert(config::pin == "other-id");
 }
 '''
 
