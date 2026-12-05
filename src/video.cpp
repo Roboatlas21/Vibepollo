@@ -324,7 +324,11 @@ namespace video {
           if (!output) {
             const auto device_id = VDISPLAY::resolveActiveVirtualDisplayDeviceId(*target, {}, false);
             if (device_id) output = display_device::active_display_name_for_device_id(*device_id);
-            if (!output) return false;
+            if (!output) {
+              const auto mapped = display_device::map_output_name(*target);
+              if (display_device::get_output_state(mapped) != display_device::output_state_e::active) return false;
+              output = mapped;
+            }
           }
           const auto match = std::find_if(display_names.begin(), display_names.end(), [&](const auto &name) {
             return boost::iequals(name, *output);

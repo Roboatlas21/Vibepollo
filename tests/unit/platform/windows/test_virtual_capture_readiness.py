@@ -89,8 +89,20 @@ namespace VDISPLAY {
 }
 namespace display_device {
   std::optional<std::string> attached;
+  const std::string physical_name = R"(\\.\DISPLAY2)";
+  bool physical_attached = false;
+  bool topology_available = true;
+  enum class output_state_e { active, missing, unknown };
+  std::string map_output_name(const std::string &name) {
+    return name == "vdd-id" && attached ? *attached : name;
+  }
+  output_state_e get_output_state(const std::string &name) {
+    if (!topology_available) return output_state_e::unknown;
+    return (attached && name == *attached) || (physical_attached && name == physical_name) ?
+      output_state_e::active : output_state_e::missing;
+  }
   auto active_display_name_for_device_id(const std::string &id) {
-    if (id == "virtual") return std::optional<std::string>{};
+    if (id == "virtual" || id == physical_name) return std::optional<std::string>{};
     if (id != "vdd-id") throw "unexpected capture target";
     return attached;
   }
@@ -179,6 +191,27 @@ int main() {
   display_device::attached = "virtual";
   check(ensure_virtual_display_ready(names, index) && names.at(index) == "virtual",
         "unknown classification still requires the exact attached target");
+  config::target = display_device::physical_name;
+  config::deferred_target.reset();
+  display_device::physical_attached = true;
+  names = {"physical-1", display_device::physical_name};
+  index = 0;
+  check(ensure_virtual_display_ready(names, index) && names.at(index) == display_device::physical_name,
+        "unknown physical name selects the exact freshly active output");
+  display_device::topology_available = false;
+  check(!ensure_virtual_display_ready(names, index),
+        "unavailable topology cannot authorize the named output from a stale capture list");
+  display_device::topology_available = true;
+  display_device::physical_attached = false;
+  check(!ensure_virtual_display_ready(names, index),
+        "unknown withdrawn physical name rejects a stale capture-list entry");
+  display_device::physical_attached = true;
+  names = {"physical-1"};
+  check(ensure_virtual_display_ready(names, index) && names.at(index) == display_device::physical_name,
+        "active named physical output can be omitted from duplication enumeration");
+  display_device::physical_attached = false;
+  names = {"physical"};
+  index = 0;
   VDISPLAY::classification_available = true;
   config::target = "vdd-id";
   config::deferred_target.reset();
