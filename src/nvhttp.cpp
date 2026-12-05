@@ -2885,6 +2885,11 @@ namespace nvhttp {
         if (try_physical_fallback()) return true;
         retry_locked_display = retain_locked_virtual_capture();
       }
+      if (retry_locked_display &&
+          (!platf::dxgi::is_secure_desktop_active() ||
+           display_device::active_display_name_for_device_id(session->virtual_display_device_id) != probed_virtual_output)) {
+        retry_locked_display = false;
+      }
       if (retry_locked_display) return true;
       if (virtual_deadline_expired) {
         if (try_physical_fallback()) return true;

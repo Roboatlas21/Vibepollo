@@ -759,6 +759,7 @@ bool pending_virtual_guid = false, delay_recovery_device = false;
 bool lose_encoder_cache_during_probe = false;
 bool finish_recovery_probe_at_deadline = false;
 bool unlock_during_physical_probe = false;
+int change_locked_target_during_cache_check = 0;
 bool physical_probe_invalidates_virtual_cache = false;
 bool virtual_encoder_after_physical_ok = true;
 void apply_rtsp_framegen_refresh_policy(rtsp_stream::launch_session_t &, bool, bool) {}
@@ -835,7 +836,13 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<platf
 }
 bool clear_pending_virtual_display_adapter_hint(unsigned) { calls.push_back("clear_hint"); return true; }
 bool mark_pending_virtual_display_adapter_hint_ready_for_verification(unsigned hint) { assert(hint == 7); return true; }
-bool has_successful_encoder_probe() { return cache_ok; }
+bool has_successful_encoder_probe() {
+ if (change_locked_target_during_cache_check && !calls.empty() && calls.back() == "capture") {
+  if (std::exchange(change_locked_target_during_cache_check, 0) == 1) platf::dxgi::secure = false;
+  else selected_display_active = false;
+ }
+ return cache_ok;
+}
 int probe_encoders() {
  calls.push_back("encoder");
  capture_clock::time += std::exchange(next_encoder_elapsed, std::chrono::milliseconds(0));
@@ -1246,6 +1253,13 @@ int main() {
  assert(std::count(calls.begin(), calls.end(), "create") == 0);
  display_helper_integration::desktop = desktop_before_encoder_timeout;
  cache_ok = true;
+ for (int transition : {1, 2}) {
+  platf::dxgi::secure = selected_display_active = true;
+  change_locked_target_during_cache_check = transition;
+  assert(run_with_desktop({no_frame, ready}) && !last_physical_fallback);
+  assert(std::count(calls.begin(), calls.end(), "create") == 1 && video::results.empty());
+ }
+ selected_display_active = true;
  platf::dxgi::secure = true;
  finish_probe_at_deadline = true;
  startup_elapsed = std::chrono::milliseconds(4999);
