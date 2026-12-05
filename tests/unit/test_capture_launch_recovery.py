@@ -2229,6 +2229,6 @@ with tempfile.TemporaryDirectory(prefix='capture-launch-recovery-') as directory
         source = directory / f'{name}.cpp'
         binary = directory / name
         source.write_text(program)
-        subprocess.run([args.compiler, '-std=c++23', '-Wall', '-Wextra', '-Werror', '-I', str(root), str(source), '-o', str(binary)], check=True)
+        subprocess.run([args.compiler, '-std=c++23', '-pthread', '-Wall', '-Wextra', '-Werror', '-I', str(root), str(source), '-o', str(binary)], check=True)
         subprocess.run([str(binary)], check=True, timeout=10)
         print(f'{name}: production behavior passed')
