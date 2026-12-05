@@ -419,7 +419,8 @@ namespace VDISPLAY_SUNSHINE {
 
     bool watchdog_thread_running() {
       std::lock_guard<std::mutex> lock(g_watchdog_thread_mutex);
-      return g_watchdog_thread.joinable() && g_watchdog_running.load(std::memory_order_acquire);
+      return g_watchdog_thread.joinable() && g_watchdog_running.load(std::memory_order_acquire) &&
+             !g_watchdog_failure_callback_pending.load(std::memory_order_acquire);
     }
 
     bool ensure_watchdog_thread_active_for_lease(
@@ -6022,6 +6023,7 @@ namespace VDISPLAY_SUNSHINE {
     if (!borrowed_output_mutation) return false;
     std::unique_lock lifecycle_lock(g_watchdog_lifecycle_mutex, std::defer_lock);
     if (!lock_watchdog_lifecycle(lifecycle_lock, stop_token)) return false;
+    if (g_watchdog_failure_callback_pending.load(std::memory_order_acquire)) return false;
     if (g_watchdog_start_in_progress) {
       return watchdog_thread_running();
     }

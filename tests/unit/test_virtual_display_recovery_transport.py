@@ -583,6 +583,22 @@ namespace VDISPLAY_SUNSHINE {
     live.finish();
   }
 
+  void test_pending_failure_blocks_replacement_admission() {
+    reset_fixture();
+    replace_control_transport(std::make_unique<Transport>(Transport {1, true, true, 0}));
+    live_peer_feeder_t live;
+    check(startPingThread([] {}), "feeder starts before a pending failure");
+    live.await_first_feed();
+    const auto watchdog = g_watchdog_transport;
+    const int opened = device_open_count;
+    g_watchdog_failure_callback_pending.store(true);
+    check(!startPingThread([] {}) && !watchdog_thread_running() &&
+          device_open_count == opened && g_watchdog_transport == watchdog,
+          "pending failure cannot admit or replace the old feeder");
+    g_watchdog_failure_callback_pending.store(false);
+    live.finish();
+  }
+
   void test_replacement_failure_retains_existing_feeder() {
     reset_fixture();
     const auto original = replace_control_transport(std::make_unique<Transport>(Transport {1, true, true, 0}));
@@ -839,6 +855,7 @@ namespace VDISPLAY_SUNSHINE {
     test_ping_cancels_while_waiting_for_recovery();
     test_cancelled_reopen_preserves_peer_watchdog();
     test_cancelled_ping_replacement_keeps_existing_feeder();
+    test_pending_failure_blocks_replacement_admission();
     test_cancelled_health_check_keeps_cached_transport();
     test_replacement_failure_retains_existing_feeder();
     test_completed_feeder_cannot_satisfy_failed_replacement();
