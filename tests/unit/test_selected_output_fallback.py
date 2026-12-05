@@ -284,7 +284,9 @@ int main() {
       launch_settings.virtual_display_request_resolved = resolved;
       config::video.virtual_display_fast_fallback = fast;
       const auto request = display_helper_integration::helpers::request_preparation(config::video, launch_settings);
-      check("defer physical layout during virtual recovery", request.has_value(), !resolved);
+      const auto expected = resolved ? std::nullopt :
+        std::optional{display_device::SingleDisplayConfiguration::DevicePreparation::EnsureActive};
+      check("defer physical layout during virtual recovery", request == expected, true);
       launch_settings.capture_display_recovery = true;
       check("allow confirmed fallback layout", display_helper_integration::helpers::request_preparation(config::video, launch_settings) == display_device::SingleDisplayConfiguration::DevicePreparation::EnsureActive, true);
       launch_settings.capture_display_recovery = false;
