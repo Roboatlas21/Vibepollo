@@ -127,7 +127,12 @@ void refresh_displays(int, std::vector<std::string> &outputs, int &selected,
   if (cancel_refresh) { cancel_refresh->request_stop(); return; }
   // Normal capture's refresh supplies an automatic open when no names exist.
   outputs = {pin_adapter ? "physical-pin" : ""}; selected = 0;
-  if (pin_adapter) *target = physical_capture_target_t{"physical-id", *pin_adapter};
+  if (pin_adapter) {
+    *target = physical_capture_target_t{"physical-id", *pin_adapter};
+    // The real refresh resolves the stable pin before exposing any output name.
+    if (const auto name = display_device::active_display_name_for_device_id("physical-id")) outputs = {*name};
+    else outputs.clear();
+  }
 }
 capture_probe_result_e probe_capture(const config_t &, std::optional<platf::adapter_id_t> = std::nullopt, std::optional<std::stop_token> = std::nullopt, std::optional<std::string> = std::nullopt, std::string * = nullptr);
 ''' + function((root / 'src/video.cpp').read_text(), '  capture_probe_result_e probe_capture(') + r'''
@@ -210,7 +215,9 @@ int main() {
   assert(during_refresh.stop_requested() && platf::attempts == before_cancelled_refresh);
   video::cancel_refresh = nullptr;
   display_device::pinned_display_name.reset(); // The old name still opens a different monitor.
+  const auto before_missing_pin = platf::attempts;
   assert(video::probe_capture({}) == display_unavailable);
+  assert(platf::attempts == before_missing_pin);
   video::pin_adapter.reset();
   const auto enumerations = video::enumerations;
   platf::capture_opens = false;
