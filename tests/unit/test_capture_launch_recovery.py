@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Execute production capture classification and launch recovery at inert OS seams."""
 import argparse
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -1644,12 +1645,17 @@ template<class F> auto fail_guard(F action) { return guard_t<F>{action}; }
 '''
 abort_source = (root / 'src/nvhttp.cpp').read_text()
 abort_marker = 'auto virtual_display_teardown_guard = util::fail_guard([&]() {'
-abort_position = 0
 for abort_name in ('launch', 'resume'):
+    declaration = re.search(r'(?m)^( *)void ' + abort_name + r'\([^;\n]*\)\s*\{', abort_source)
+    assert declaration, abort_name + ' handler missing'
+    following = re.search(r'(?m)^ {0,' + str(len(declaration[1])) +
+                          r'}(?:void|bool|int|auto|std::[\w:<>]+)\s+\w+\s*\(', abort_source[declaration.end():])
+    abort_end = declaration.end() + following.start() if following else len(abort_source)
+    abort_handler = abort_source[declaration.start():abort_end]
     abort_log = '"' + abort_name.capitalize() + ' aborted before session start; removing virtual displays."'
-    abort_position = abort_source.rfind(abort_marker, 0, abort_source.index(abort_log))
-    abort_cleanup += 'void abort_' + abort_name + '() {\n' + function(abort_source[abort_position:], abort_marker) + ');\n}\n'
-    abort_position += len(abort_marker)
+    abort_position = abort_handler.rfind(abort_marker, 0, abort_handler.index(abort_log))
+    assert abort_position >= 0, abort_name + ' teardown guard missing'
+    abort_cleanup += 'void abort_' + abort_name + '() {\n' + function(abort_handler[abort_position:], abort_marker) + ');\n}\n'
 abort_cleanup += r'''
 int main() {
  for (auto abort : {abort_launch, abort_resume}) {
@@ -2034,6 +2040,9 @@ int main() {
 
 # Exercise the actual file parser and the narrow preference loading boundary.
 config_source = (root / 'src/config.cpp').read_text()
+host_fallback_default = next(line.split(',', 1)[0].strip() for line in config_source.splitlines()
+                             if '// virtual_display_fast_fallback' in line)
+assert host_fallback_default in ('true', 'false')
 config_start = config_source.index('    if (auto value = vars.find("virtual_display_fast_fallback")')
 config_end = config_source.index('    bool_f(vars, "virtual_display_keep_while_paused"', config_start)
 fallback_preference = common + r'''
@@ -2048,7 +2057,7 @@ bool preference(std::string_view text) {
  auto parsed = parse_option(text.begin(), text.end()).second;
  std::unordered_map<std::string,std::string> vars;
  if(parsed) vars.emplace(*parsed);
- struct { bool virtual_display_fast_fallback = true; } video;
+ struct { bool virtual_display_fast_fallback = ''' + host_fallback_default + r'''; } video;
 ''' + config_source[config_start:config_end] + r'''
  return video.virtual_display_fast_fallback;
 }

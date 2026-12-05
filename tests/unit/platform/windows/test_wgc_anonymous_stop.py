@@ -28,17 +28,19 @@ factory = source[source.index('  std::unique_ptr<INamedPipe> AnonymousPipeFactor
 classes = source[source.index('  class PrefetchedPipe:'):source.index('  std::unique_ptr<INamedPipe> AnonymousPipeFactory::handshake_server')]
 classes = classes.replace('std::chrono::steady_clock', 'TestClock')
 classes = classes.replace('std::this_thread::sleep_for', 'TestClock::sleep_for')
-pending_read = source.index('  PipeResult WinPipe::handle_pending_receive_operation(')
-read_timeout_start = source.index('      CancelIoEx(_pipe.get(), ctx.get());', pending_read)
-read_timeout_end = source.index('      return Timeout;', read_timeout_start) + len('      return Timeout;')
-read_timeout = source[read_timeout_start:read_timeout_end]
+def handler_body(signature):
+    start = source.index('{', source.index(signature))
+    depth, end = 1, start + 1
+    while depth:
+        depth += (source[end] == '{') - (source[end] == '}')
+        end += 1
+    return source[start + 1:end - 1]
+
+read_handler = handler_body('  PipeResult WinPipe::handle_pending_receive_operation(')
 receive_start = source.index('  PipeResult WinPipe::receive(')
 receive_body = source.index('{', receive_start) + 1
 receive_reset = source[receive_body:source.index('    if (!_connected', receive_body)]
-connect_start = source.index('  void WinPipe::handle_pending_connection(')
-connect_timeout = source.index('      CancelIoEx(_pipe.get(), ctx.get());', connect_start)
-connect_end = source.index('    } else {', connect_timeout)
-connection_timeout = source[connect_timeout:connect_end]
+connection_handler = handler_body('  void WinPipe::handle_pending_connection(')
 factory_decl = '\n'.join(re.findall(r'^    std::unique_ptr<INamedPipe> create_server\([^\n]+', header[header.index('  class AnonymousPipeFactory:'):], re.M)).replace(' override;', ';')
 create = 'factory.create_server("control", [&] { return stop.load(); })' if 'stop_requested' in factory else 'factory.create_server("control")'
 code = r'''
@@ -61,6 +63,9 @@ code = r'''
 #include <vector>
 using namespace std::literals;
 using DWORD = std::uint32_t;
+constexpr DWORD WAIT_OBJECT_0=0, WAIT_TIMEOUT=258;
+constexpr DWORD ERROR_BROKEN_PIPE=109, ERROR_PIPE_NOT_CONNECTED=233, ERROR_NO_DATA=232, ERROR_OPERATION_ABORTED=995;
+DWORD GetLastError(){return ERROR_OPERATION_ABORTED;}
 #define BOOST_LOG(level) std::ostringstream{}
 #ifndef _WIN32
 constexpr int _TRUNCATE=0;
@@ -156,34 +161,44 @@ namespace {
 using namespace platf::dxgi;
 int failures=0;
 void check(bool ok,const char* name){if(!ok){++failures;std::cerr<<"FAIL: "<<name<<"\n";}}
+struct DrainCheck { bool &done; ~DrainCheck(){check(done,"native timeout dispatch drains pending I/O before releasing its context");} };
 PipeResult drain_timed_out_read(bool completed, size_t &bytesRead){
- using enum PipeResult;
 // RECEIVE_RESET
- auto _pipe=std::make_unique<int>(0), ctx=std::make_unique<int>(0);
+ auto _pipe=std::make_unique<int>(0), storage=std::make_unique<int>(0);
+ struct Context { int *value; int *get(){return value;} int *event(){return value;} } ctx{storage.get()};
+ std::atomic_bool _connected{true};
+ constexpr int timeout_ms=50;
+ auto WaitForSingleObject=[&](int *event,int timeout){check(event==ctx.event()&&timeout==50,"read timeout uses the original wait");return WAIT_TIMEOUT;};
+ bool drained=false;DrainCheck guard{drained};
  int *cancelled_pipe=nullptr,*cancelled_context=nullptr;
  auto CancelIoEx=[&](int *pipe,int *context) {cancelled_pipe=pipe;cancelled_context=context;};
  constexpr int wait_for_completion = 1;
  auto GetOverlappedResult=[&](int *pipe,int *context,DWORD *transferred,int wait){
+  drained=wait==wait_for_completion;
   check(cancelled_pipe==pipe && cancelled_context==context,"read completion follows cancellation of the matching operation");
   check(wait == wait_for_completion,"timeout cleanup waits for completed or cancelled I/O");
   *transferred=completed?1:0;
   return completed;
  };
-// READ_TIMEOUT
+// READ_HANDLER
 }
 bool finish_timed_out_connection(bool completed) {
  bool _connected = false;
  auto _pipe=std::make_unique<int>(0), storage=std::make_unique<int>(0);
- struct Context { int *value; int *get(){return value;} } ctx{storage.get()};
+ struct Context { int *value; int *get(){return value;} int *event(){return value;} } ctx{storage.get()};
+ constexpr int milliseconds=50;
+ auto WaitForSingleObject=[&](int *event,int timeout){check(event==ctx.event()&&timeout==50,"connection timeout uses the original wait");return WAIT_TIMEOUT;};
+ bool drained=false;DrainCheck guard{drained};
  int *cancelled_pipe=nullptr,*cancelled_context=nullptr;
  auto CancelIoEx=[&](int *pipe,int *context) {cancelled_pipe=pipe;cancelled_context=context;};
  constexpr int wait_for_completion=1;
  auto GetOverlappedResult=[&](int *pipe,int *context,DWORD*,int wait) {
+  drained=wait==wait_for_completion;
   check(cancelled_pipe==pipe && cancelled_context==context,"connection completion follows cancellation of the matching operation");
   check(wait == wait_for_completion,"connection cancellation drains native completion");
   return completed;
  };
-// CONNECTION_TIMEOUT
+// CONNECTION_HANDLER
  return _connected;
 }
 std::unique_ptr<INamedPipe> make_pipe(std::shared_ptr<State> state,std::atomic_bool& stop){
@@ -200,11 +215,11 @@ void cancel(int phase){
  // The subprocess timeout catches hangs without a scheduler-sensitive wall-clock bound.
  // Control-offer writes still have an independent native timeout.
  worker.get();check(state->calls==at_stop,"stop prevents another nested native wait");
- if(phase==0)check(state->largest_control_wait<=50,"control connection uses the unscaled polling budget");
+ if(phase==0)check(state->largest_control_wait>0&&state->largest_control_wait<=50,"control connection uses the unscaled polling budget");
  if(phase==1)check(state->control_send_budget==5000,"record the unscaled native control-offer budget");
- if(phase==3)check(state->largest_peek_wait<=10,"ACK peek uses its unscaled native budget");
- if(phase==2)check(state->largest_ack_wait<=50,"ACK wait uses the cancellation polling budget");
- if(phase==4)check(state->largest_data_wait<=50,"data connect uses the cancellation polling budget");
+ if(phase==3)check(state->largest_peek_wait>0&&state->largest_peek_wait<=10,"ACK peek uses its unscaled native budget");
+ if(phase==2)check(state->largest_ack_wait>0&&state->largest_ack_wait<=50,"ACK wait uses the cancellation polling budget");
+ if(phase==4)check(state->largest_data_wait>0&&state->largest_data_wait<=50,"data connect uses the cancellation polling budget");
  check(state->disconnects==0,"stop prevents data handoff of cancelled generation");
  int completed=state->calls;std::array<uint8_t,8> buffer{};size_t bytes=9;
  check(!pipe->send(buffer,5000),"cancelled config send is rejected");
@@ -252,7 +267,7 @@ int main(){
  return failures?1:0;
 }
 '''
-for name,value in [('INTERFACE',interface),('MESSAGE',message),('HELPERS',helpers),('FACTORY',factory),('FACTORY_DECL',factory_decl),('CLASSES',classes),('READ_TIMEOUT',read_timeout.replace('TRUE', 'wait_for_completion')),('RECEIVE_RESET',receive_reset),('CONNECTION_TIMEOUT',connection_timeout.replace('TRUE','wait_for_completion'))]:
+for name,value in [('INTERFACE',interface),('MESSAGE',message),('HELPERS',helpers),('FACTORY',factory),('FACTORY_DECL',factory_decl),('CLASSES',classes),('READ_HANDLER',read_handler.replace('TRUE', 'wait_for_completion').replace('FALSE','0')),('RECEIVE_RESET',receive_reset),('CONNECTION_HANDLER',connection_handler.replace('TRUE','wait_for_completion').replace('FALSE','0'))]:
     code = code.replace('// '+name+'\n',value+'\n')
 code=code.replace('CREATE',create)
 with tempfile.TemporaryDirectory(prefix='wgc-anonymous-replay-') as temp:
