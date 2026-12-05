@@ -288,16 +288,20 @@ int main() {
   assert(!g_restore_expected);
   assert((fake::events == std::vector<std::string>{"apply", "hdr-restored", "verify", "retire-session", "applied"}));
   const DisplayApplyRequest restore_request {nullptr, {}, DisplayApplyAction::Revert};
-  for (auto policy : {ApplyRetryPolicy::StreamStart, ApplyRetryPolicy::Full}) {
+  for (auto policy : {ApplyRetryPolicy::StreamStart, ApplyRetryPolicy::Full}) for (bool write_attempted : {false, true}) {
     namespace client = display_helper_integration::platf::display_helper_client;
     fake::reset();
     client::full_reverts = client::bounded_reverts = 0;
+    g_restore_expected = false;
+    fake::write_attempted = write_attempted;
     const auto deadline = std::chrono::steady_clock::now() + 100ms;
     client::before_revert_wait = [] { fake::cancelled = true; };
     assert(!apply(restore_request, &ticket, [] { return fake::cancelled; },
                   policy, deadline));
     assert(client::full_reverts == 0 && client::bounded_reverts == 1 &&
            client::last_revert_deadline == deadline && client::revert_observed_stop);
+    assert(ticket.mutation_possible == write_attempted && g_restore_expected == write_attempted);
+    assert(g_restore_generation == (write_attempted ? 1u : 0u) && g_last_revert_us == (write_attempted ? 123 : 0));
     client::before_revert_wait = {};
   }
   {

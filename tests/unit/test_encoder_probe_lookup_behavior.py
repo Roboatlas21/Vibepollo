@@ -177,6 +177,10 @@ int main() {
 
   // A different hint cannot reuse capabilities, even with the old output present.
   state.pending_virtual_display_adapter_hint = b;
+  state.pending_virtual_display_adapter_hint_ready_for_verification = true;
+  config::active_output = "B";
+  const auto published_target = build_probe_cache_key();
+  assert(published_target.adapter_identity == "luid=0:2" && !(published_target == cached));
   assert(!(build_probe_cache_key() == cached));
   assert(platf::dxgi::capture_tests == 1);
   // Identity is only an expectation; actual observed-probe mismatch stays rejected.

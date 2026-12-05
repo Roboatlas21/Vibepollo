@@ -4479,7 +4479,7 @@ namespace VDISPLAY_SUDOVDA {
         if (stop_token.stop_requested()) {
           proc::setVDisplayDriverStatus(DRIVER_STATUS::UNKNOWN, VDISPLAY::DRIVER_SELECTION::SUDOVDA);
         } else {
-          proc::onVDisplayWatchdogFailed();
+          proc::setVDisplayDriverStatus(DRIVER_STATUS::WATCHDOG_FAILED, VDISPLAY::DRIVER_SELECTION::SUDOVDA);
         }
         return false;
       }

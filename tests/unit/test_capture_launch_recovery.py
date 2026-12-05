@@ -2099,25 +2099,27 @@ persistence_start = sudovda.index('      const auto name_utf8 = result->display_
 persistence_end = sudovda.index('      if (!open_driver()) {', persistence_start)
 persistence_failure = sudovda[persistence_start:persistence_end]
 peer_open = common + r'''
-enum class DRIVER_STATUS {OK,UNKNOWN};
+enum class DRIVER_STATUS {OK,UNKNOWN,WATCHDOG_FAILED};
 namespace VDISPLAY {enum class DRIVER_SELECTION {SUDOVDA};}
 namespace proc {
- void onVDisplayWatchdogFailed(){}
- void setVDisplayDriverStatus(DRIVER_STATUS,VDISPLAY::DRIVER_SELECTION){}
+ int foreign_closes=0;
+ DRIVER_STATUS status=DRIVER_STATUS::UNKNOWN;
+ void onVDisplayWatchdogFailed(){++foreign_closes;}
+ void setVDisplayDriverStatus(DRIVER_STATUS value,VDISPLAY::DRIVER_SELECTION){status=value;}
 }
-bool reinstall=false,recover=false,feeding=false;
+bool reinstall=false,recover=false,feeding=false,can_start=true;
 DRIVER_STATUS open_vdisplay_device_with_status(std::stop_token,bool install,bool recovery){
  reinstall=install;recover=recovery;return DRIVER_STATUS::OK;
 }
-bool start_ping_thread_impl(std::function<void()>,std::stop_token){return true;}
+bool start_ping_thread_impl(std::function<void()>,std::stop_token){return can_start;}
 int closed=0;
 void closeVDisplayDevice(){++closed;}
 void setWatchdogFeedingEnabled(bool enabled){feeding=enabled;}
-void open(bool preserve_peer_displays) {
+bool open(bool preserve_peer_displays) {
  const bool allow_reinstall=true;
  std::stop_token stop_token;
 ''' + function(sudovda, '    const auto open_driver = [&]') + r''';
- assert(open_driver());
+ return open_driver();
 }
 enum class RestartCooldownBehavior { wait };
 int repairs=0,removed=0,untracked=0,teardowns=0;
@@ -2143,8 +2145,12 @@ std::optional<int> persistence(bool preserve_peer_displays,bool reused_existing=
  return std::nullopt;
 }
 int main() {
- open(true);assert(!reinstall&&!recover&&feeding);
- open(false);assert(reinstall&&recover&&feeding);
+ assert(open(true)&&!reinstall&&!recover&&feeding);
+ assert(open(false)&&reinstall&&recover&&feeding);
+ can_start=false;
+ assert(!open(true));
+ assert(closed==1&&proc::foreign_closes==0&&proc::status==DRIVER_STATUS::WATCHDOG_FAILED);
+ closed=0;can_start=true;
  assert(!persistence(true));
  assert(closed==0&&repairs==0&&removed==1&&untracked==1&&teardowns==1);
  assert(!persistence(true,true));
