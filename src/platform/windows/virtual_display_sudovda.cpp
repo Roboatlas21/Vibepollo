@@ -4295,6 +4295,7 @@ namespace VDISPLAY_SUDOVDA {
             height,
             stop_token
           );
+        if (stop_token.stop_requested()) return std::nullopt;
         if (!exact_identity) {
           BOOST_LOG(warning) << "Exact GUID-bound SudoVDA device identity was not active during reuse; removing it before retry.";
           if (!remove_creation_target(guid, preserve_peer_displays, stop_token)) {
@@ -4489,10 +4490,14 @@ namespace VDISPLAY_SUDOVDA {
     constexpr int kMaxInitializationAttempts = 3;
     const auto requested_uuid = guid_to_uuid(guid);
     const auto open_driver = [&] {
+      const bool had_handle = SUDOVDA_DRIVER_HANDLE != INVALID_HANDLE_VALUE;
+      const auto previous_handle_generation = g_driver_handle_generation;
       if (open_vdisplay_device_with_status(stop_token, allow_reinstall && !preserve_peer_displays, !preserve_peer_displays) != DRIVER_STATUS::OK) return false;
       if (!start_ping_thread_impl(proc::onVDisplayWatchdogFailed, stop_token)) {
-        // A later launch must open a fresh handle and watchdog.
-        closeVDisplayDevice();
+        // Cancellation must not invalidate the handle and provenance shared by peers.
+        if (!preserve_peer_displays || !had_handle || g_driver_handle_generation != previous_handle_generation) {
+          closeVDisplayDevice();
+        }
         if (stop_token.stop_requested()) {
           proc::setVDisplayDriverStatus(DRIVER_STATUS::UNKNOWN, VDISPLAY::DRIVER_SELECTION::SUDOVDA);
         } else {
@@ -4660,9 +4665,8 @@ namespace VDISPLAY_SUDOVDA {
       const auto name_utf8 = result->display_name ? platf::to_utf8(*result->display_name) : std::string("(pending)");
       if (preserve_peer_displays) {
         // Remove only this new target; never repair peers' shared adapter here.
-        if (!result->reused_existing && RemoveVirtualDisplay(SUDOVDA_DRIVER_HANDLE, guid)) {
-          track_virtual_display_removed(requested_uuid);
-          note_virtual_display_teardown();
+        if (!result->reused_existing) {
+          (void) remove_creation_target(guid, preserve_peer_displays, stop_token);
         }
         BOOST_LOG(warning) << "Virtual display did not persist; preserving peer displays without driver recovery.";
         return std::nullopt;

@@ -2347,6 +2347,9 @@ int main() {
 persistence_start = sudovda.index('      const auto name_utf8 = result->display_name')
 persistence_end = sudovda.index('      if (!open_driver()) {', persistence_start)
 persistence_failure = sudovda[persistence_start:persistence_end]
+reuse_wait_start = sudovda.index('        const auto exact_identity =')
+reuse_wait_end = sudovda.index('        if (!render_adapter_request_provenance_matches(', reuse_wait_start)
+reuse_identity_wait = sudovda[reuse_wait_start:reuse_wait_end]
 create_signature = '  std::optional<VirtualDisplayCreationResult> createVirtualDisplay('
 sudo_create = function(sudovda[sudovda.rindex(create_signature):], create_signature)
 router_source = (root / 'src/platform/windows/virtual_display.cpp').read_text()
@@ -2365,12 +2368,23 @@ namespace proc {
  void setVDisplayDriverStatus(DRIVER_STATUS value,VDISPLAY::DRIVER_SELECTION){status=value;}
 }
 bool reinstall=false,recover=false,feeding=false,can_start=true,missing_device_node=false;
+constexpr int INVALID_HANDLE_VALUE=-1;
+int SUDOVDA_DRIVER_HANDLE=7;
+std::uint64_t g_driver_handle_generation=1;
+bool replace_handle=false;
+std::stop_source *cancel_watchdog_start=nullptr;
 DRIVER_STATUS open_vdisplay_device_with_status(std::stop_token,bool install,bool recovery){
- reinstall=install;recover=recovery;return missing_device_node&&!install?DRIVER_STATUS::UNKNOWN:DRIVER_STATUS::OK;
+ reinstall=install;recover=recovery;
+ if(missing_device_node&&!install) return DRIVER_STATUS::UNKNOWN;
+ if(SUDOVDA_DRIVER_HANDLE==INVALID_HANDLE_VALUE||replace_handle) {SUDOVDA_DRIVER_HANDLE=7;++g_driver_handle_generation;}
+ return DRIVER_STATUS::OK;
 }
-bool start_ping_thread_impl(std::function<void()>,std::stop_token){return can_start;}
+bool start_ping_thread_impl(std::function<void()>,std::stop_token){
+ if(cancel_watchdog_start) cancel_watchdog_start->request_stop();
+ return can_start;
+}
 int closed=0;
-void closeVDisplayDevice(){++closed;}
+void closeVDisplayDevice(){++closed;SUDOVDA_DRIVER_HANDLE=INVALID_HANDLE_VALUE;}
 void setWatchdogFeedingEnabled(bool enabled){feeding=enabled;}
 bool open(bool preserve_peer_displays, bool allow_reinstall=true, std::stop_token stop_token={}) {
 ''' + function(sudovda, '    const auto open_driver = [&]') + r''';
@@ -2379,7 +2393,6 @@ bool open(bool preserve_peer_displays, bool allow_reinstall=true, std::stop_toke
 enum class RestartCooldownBehavior { wait };
 int repairs=0,removed=0,untracked=0,teardowns=0;
 bool remove_ok=true;
-constexpr int SUDOVDA_DRIVER_HANDLE=7;
 bool ensure_driver_is_ready_impl(RestartCooldownBehavior,std::stop_token,bool){++repairs;return false;}
 bool RemoveVirtualDisplay(int handle,unsigned guid){assert(handle==7&&guid==42);++removed;return remove_ok;}
 void track_virtual_display_removed(unsigned guid){assert(guid==42);++untracked;}
@@ -2412,6 +2425,18 @@ std::optional<int> persistence(bool preserve_peer_displays,bool reused_existing=
   return 1;
  }
  return std::nullopt;
+}
+std::stop_source *cancel_identity_wait=nullptr;
+std::optional<int> wait_for_exact_active_device_id(const std::string &,unsigned,unsigned,std::stop_token) {
+ if(cancel_identity_wait) cancel_identity_wait->request_stop();
+ return std::nullopt;
+}
+std::optional<int> reuse_identity(bool preserve_peer_displays,std::stop_token stop_token) {
+ struct Identity {std::string device_id;};
+ const auto owned_identity=std::make_optional(Identity{"target"});
+ const unsigned width=1920,height=1080,guid=42;
+''' + reuse_identity_wait + r'''
+ return exact_identity;
 }
 using VirtualDisplayCreationResult=int;
 namespace display_helper::borrow {
@@ -2467,15 +2492,34 @@ int main() {
  assert(open(false)&&reinstall&&recover&&feeding);
  can_start=false;
  assert(!open(true));
- assert(closed==1&&proc::foreign_closes==0&&proc::status==DRIVER_STATUS::WATCHDOG_FAILED);
+ assert(closed==0&&SUDOVDA_DRIVER_HANDLE==7&&proc::foreign_closes==0&&proc::status==DRIVER_STATUS::WATCHDOG_FAILED);
+ std::stop_source cancelled_watchdog;
+ cancel_watchdog_start=&cancelled_watchdog;
+ assert(!open(true,true,cancelled_watchdog.get_token())&&cancelled_watchdog.stop_requested());
+ assert(closed==0&&SUDOVDA_DRIVER_HANDLE==7&&proc::status==DRIVER_STATUS::UNKNOWN);
+ cancel_watchdog_start=nullptr;
+ replace_handle=true;
+ assert(!open(true)&&closed==1&&SUDOVDA_DRIVER_HANDLE==INVALID_HANDLE_VALUE);
+ replace_handle=false;
+ assert(!open(true)&&closed==2&&SUDOVDA_DRIVER_HANDLE==INVALID_HANDLE_VALUE);
+ SUDOVDA_DRIVER_HANDLE=7;
+ assert(!open(false)&&closed==3&&SUDOVDA_DRIVER_HANDLE==INVALID_HANDLE_VALUE);
+ SUDOVDA_DRIVER_HANDLE=7;
  closed=0;can_start=true;
+ std::stop_source reuse_stop;
+ cancel_identity_wait=&reuse_stop;
+ assert(!reuse_identity(true,reuse_stop.get_token())&&reuse_stop.stop_requested());
+ assert(removed==0&&profile_stops==2);
+ cancel_identity_wait=nullptr;
+ assert(!reuse_identity(true,{})&&removed==1&&profile_stops==3);
+ removed=untracked=teardowns=profile_stops=0;
  assert(!persistence(true));
- assert(closed==0&&repairs==0&&removed==1&&untracked==1&&teardowns==1);
+ assert(closed==0&&repairs==0&&removed==1&&untracked==1&&teardowns==1&&profile_stops==1);
  assert(!persistence(true,true));
- assert(closed==0&&repairs==0&&removed==1);
+ assert(closed==0&&repairs==0&&removed==1&&profile_stops==1);
  remove_ok=false;
  assert(!persistence(true));
- assert(closed==0&&repairs==0&&removed==2&&untracked==1);
+ assert(closed==0&&repairs==0&&removed==2&&untracked==1&&profile_stops==2);
  assert(!persistence(false));
  assert(closed==1&&repairs==1&&removed==2);
 }
