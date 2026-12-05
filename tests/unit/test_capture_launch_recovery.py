@@ -797,6 +797,7 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<platf
                                     std::optional<std::string> device_id = std::nullopt,
                                     std::string *verified_output = nullptr) {
  if (adapter) {
+  assert(config.capture_source == capture_source_e::exact_output && config.capture_output && !config.capture_output->empty());
   const auto expected = "physical-" + config.capture_output->substr(config.capture_output->size() - 1);
   assert(device_id == expected);
  }
@@ -814,7 +815,6 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<platf
  }
  calls.push_back("capture"); assert(!results.empty());
  if (adapter) {
-  assert(config.capture_source == capture_source_e::exact_output && config.capture_output);
   assert((adapter == platf::adapter_id_t{1, static_cast<unsigned>(config.capture_output->back() - '0')}));
   assert(stop.has_value());
   if (unlock_during_physical_probe) platf::dxgi::secure = false;
