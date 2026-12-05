@@ -976,7 +976,7 @@ bool run(const char *, bool restore) { assert(restore); ++cleanups; return true;
 int main() {
  using enum video::capture_probe_result_e;
  audio::display_change_hold_t audio;
- bool last_preapplied = false, last_physical_fallback = false, last_encoder_failed = false;
+ bool last_preapplied = false, last_physical_fallback = false, last_encoder_failed = false, last_revert_requested = false;
  unsigned last_identity_token = 0;
  auto run = [&](std::vector<video::capture_probe_result_e> results, bool may_change = true, bool input = false, bool secondary = false, bool use_pin = true, std::optional<std::string> virtual_id = std::nullopt, bool sample = false, bool encoder_failed = false, bool virtual_creation_failed = false, bool encoder_deferred = false) {
   calls.clear(); hdr_outputs.clear(); video::results = std::move(results); config::physical_pin.reset();
@@ -1046,6 +1046,7 @@ int main() {
   last_physical_fallback = fallback.used;
   last_encoder_failed = encoder_failed;
   last_preapplied = session->display_config_preapplied;
+  last_revert_requested = revert;
   last_identity_token = session->normal_vdd_identity_token;
   return result;
  };
@@ -1087,7 +1088,7 @@ int main() {
  selected_display_active = pending_virtual_guid = true;
  VDISPLAY::late_device = "selected-virtual";
  initial_display_apply_attempted = false;
- assert(run({ready}, true, false, false, true, "", true) && last_preapplied);
+ assert(run({ready}, true, false, false, true, "", true) && last_preapplied && last_revert_requested);
  assert((calls == std::vector<std::string>{"request", "apply", "capture"}));
  apply_ok = false;
  assert(run({ready}, true, false, false, true, "", true) && !last_preapplied);
@@ -1861,7 +1862,7 @@ struct Tree {
  void put(const char *name, const std::string &value) { strings[name] = value; }
 };
 std::string catalog_error;
-int probes=0; bool may_change_seen=true, recovery_succeeded=true, capacity_rejected=false;
+int probes=0, continuations=0; bool may_change_seen=true, recovery_succeeded=true, capacity_rejected=false;
 bool recover_failed_capture_for_session(const std::shared_ptr<rtsp_stream::launch_session_t> &session, audio::display_change_hold_t &, std::optional<std::string> &, std::optional<unsigned> &, bool may_change, bool, bool &, int *, bool, int *, bool *, bool) { ++probes;may_change_seen=may_change;session->normal_vdd_capacity_rejected=capacity_rejected;session->virtual_display_catalog_error=catalog_error;return recovery_succeeded; }
 void launch_call(bool input, Tree &tree) {
  auto launch_session=std::make_shared<rtsp_stream::launch_session_t>();launch_session->input_only=input;
@@ -1870,6 +1871,7 @@ void launch_call(bool input, Tree &tree) {
  bool revert_display_configuration=false, encoder_probe_failed=false;int trace_id=0, physical_fallback=0;
  const std::optional<int> encoder_probe_result {0};
 ''' + function((root/'src/nvhttp.cpp').read_text(), '      if (!launch_session->input_only && !recover_failed_capture_for_session(') + r'''
+ ++continuations;
 }
 void resume_call(bool input, bool joining_existing_game_output, Tree &tree) {
  auto launch_session=std::make_shared<rtsp_stream::launch_session_t>();launch_session->input_only=input;
@@ -1878,6 +1880,7 @@ void resume_call(bool input, bool joining_existing_game_output, Tree &tree) {
  bool revert_display_configuration=false, encoder_probe_failed=false;int trace_id=0,retained_resume_recovery_rearm=0, physical_fallback=0;
  const std::optional<int> encoder_probe_result {0};
 ''' + resume_statement + r'''
+ ++continuations;
 }
 int main() {
  Tree launch, resume;
@@ -1885,6 +1888,8 @@ int main() {
  launch_call(false,launch);assert(probes==1 && may_change_seen);
  resume_call(false,true,resume);assert(probes==2 && !may_change_seen);
  resume_call(false,false,resume);assert(probes==3 && may_change_seen);
+ assert(continuations==5);
+ continuations=0;
  recovery_succeeded = false;
  launch_call(false,launch);
  resume_call(false,false,resume);
@@ -1916,6 +1921,7 @@ int main() {
   }
  }
 
+ assert(continuations==0); // Every rejection exits before the handler continuation.
 }
 '''
 
