@@ -2258,6 +2258,7 @@ int main() {
  tracker.saved=DriverLeaseInfo{5,7,L"name","device",L"path",1};
  reclaim(5,1);
  assert(tracker.saved->lease_id==9 && tracker.saved->device_id=="device");
+ tracker.saved=DriverLeaseInfo{5,7,L"name","device",L"path",1};
  reclaim(5,2);
  assert(tracker.saved->lease_id==9 && !tracker.saved->device_id);
  tracker.saved=DriverLeaseInfo{5,7,L"name","device",L"path",1};
