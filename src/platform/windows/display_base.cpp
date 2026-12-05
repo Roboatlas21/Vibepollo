@@ -773,6 +773,7 @@ namespace platf::dxgi {
       }
 
       status = output1->DuplicateOutput((IUnknown *) device.get(), &dup);
+      if (probe_stop.stop_requested()) return false;
       if (SUCCEEDED(status)) {
         return true;
       }

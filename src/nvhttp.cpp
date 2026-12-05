@@ -2742,6 +2742,16 @@ namespace nvhttp {
               });
             };
             if (!available(candidate)) continue;
+            for (const auto &device : *devices) {
+              if (device.m_display_name.empty()) continue;
+              const bool accounted = std::any_of(replacement_topology.begin(), replacement_topology.end(), [&](const auto &group) {
+                return std::any_of(group.begin(), group.end(), [&](const auto &id) { return boost::iequals(id, device.m_device_id); });
+              });
+              if (!accounted && VDISPLAY::is_any_managed_virtual_display_output(device.m_device_id) != true) {
+                // An unaccounted active output appeared after the layout was read.
+                return false;
+              }
+            }
             request.topology.topology = replacement_topology;
             for (auto &group : request.topology.topology) {
               std::erase_if(group, [&](const auto &id) { return !available(id); });
@@ -2806,25 +2816,33 @@ namespace nvhttp {
         if (startup_encoder_failed) *startup_encoder_failed = false;
         return true;
       };
-      const auto retain_locked_virtual_capture = [&] {
+      const auto retain_locked_virtual_capture = [&]() -> std::optional<video::capture_probe_result_e> {
         if (capture_shutdown_requested() || !platf::dxgi::is_secure_desktop_active() ||
             physical_fallback->display_apply_pending ||
             display_device::active_display_name_for_device_id(session->virtual_display_device_id) != probed_virtual_output) {
-          return false;
+          return std::nullopt;
         }
-        if (video::has_successful_encoder_probe()) return true;
-        // A failed physical probe can have selected an encoder on another GPU.
-        // Restore validation for the virtual target before keeping runtime retry.
-        const auto deadline = std::max(physical_fallback->normal_deadline, capture_clock::now() + std::chrono::seconds(1));
-        capture_deadline_stop_t stop(deadline);
-        const bool failed = video::probe_startup_encoder(stop.token()) != 0;
-        if (failed || stop.token().stop_requested() || capture_shutdown_requested() || capture_clock::now() >= deadline) {
-          if (startup_encoder_failed) *startup_encoder_failed = true;
-          return false;
+        if (!video::has_successful_encoder_probe()) {
+          // A failed physical probe can have selected an encoder on another GPU.
+          // Restore validation for the virtual target before keeping runtime retry.
+          const auto deadline = std::max(physical_fallback->normal_deadline, capture_clock::now() + std::chrono::seconds(1));
+          capture_deadline_stop_t stop(deadline);
+          const bool failed = video::probe_startup_encoder(stop.token()) != 0;
+          if (failed || stop.token().stop_requested() || capture_shutdown_requested() || capture_clock::now() >= deadline) {
+            if (startup_encoder_failed) *startup_encoder_failed = true;
+            return std::nullopt;
+          }
+          if (startup_encoder_failed) *startup_encoder_failed = false;
+          const auto retry = probe_session_capture(deadline);
+          if (retry == ready) return retry;
+          if (!allow_runtime_retry(retry)) return std::nullopt;
         }
-        if (startup_encoder_failed) *startup_encoder_failed = false;
-        const auto retry = probe_session_capture(deadline);
-        return retry == ready || allow_runtime_retry(retry);
+        // Only an unverified frame needs the still-locked target exception.
+        if (capture_shutdown_requested() || !platf::dxgi::is_secure_desktop_active() ||
+            display_device::active_display_name_for_device_id(session->virtual_display_device_id) != probed_virtual_output) {
+          return std::nullopt;
+        }
+        return no_frame;
       };
       const auto virtual_deadline = physical_fallback ? physical_fallback->virtual_deadline() : capture_clock::time_point::max();
       const bool encoder_probe_failed = startup_encoder_failed && *startup_encoder_failed;
@@ -2884,7 +2902,9 @@ namespace nvhttp {
       const bool virtual_deadline_expired = virtual_requested && has_verified_physical && capture_clock::now() >= virtual_deadline;
       if (retry_locked_display && virtual_deadline_expired) {
         if (try_physical_fallback()) return true;
-        retry_locked_display = retain_locked_virtual_capture();
+        const auto retained = retain_locked_virtual_capture();
+        if (retained && *retained == ready) return true;
+        retry_locked_display = retained.has_value();
       }
       if (retry_locked_display &&
           (!platf::dxgi::is_secure_desktop_active() ||

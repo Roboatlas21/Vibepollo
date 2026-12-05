@@ -1011,7 +1011,6 @@ void prepare_virtual_display_for_session(
 """ + input_guard + r"""
     production_mutation(display_startup_deadline, display_startup_cancelled,
                         disarm_startup_restore, creation_mutations, physical_fallback);
-    entry_samples = physical_fallback->samples;
   }
 }
 void production_ordinary_launch_entry(int appid, const std::string &appuuid_str) {
@@ -1028,6 +1027,7 @@ void production_ordinary_launch_entry(int appid, const std::string &appuuid_str)
   std::optional<std::string> pending_output_override;
   std::optional<video::encoder_probe_adapter_hint_lease_t> pending_adapter_hint;
 """ + prepare + preapply + r"""
+  entry_samples = physical_fallback.samples;
 }
 int main() {
   for (bool input_only : {true, false}) {

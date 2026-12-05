@@ -581,11 +581,16 @@ int main() {
  assert(!platf::dxgi::test_dxgi_duplication(adapter, output, false, {}));
  assert(!platf::dxgi::capture_initialization_display_unavailable);
  query_result = 0;
- std::stop_source stop;
- cancel_duplication = &stop;
- const int attempts_before_cancel = duplicate_attempts;
- assert(!platf::dxgi::test_dxgi_duplication(adapter, output, false, stop.get_token()));
- assert(stop.stop_requested() && duplicate_attempts == attempts_before_cancel + 1);
+ for (int status : {0, DXGI_ERROR_UNSUPPORTED, E_DEVICE_FAILED}) {
+  duplication_result = status;
+  std::stop_source stop;
+  cancel_duplication = &stop;
+  const int attempts_before_cancel = duplicate_attempts;
+  assert(!platf::dxgi::test_dxgi_duplication(adapter, output, false, stop.get_token()));
+  assert(stop.stop_requested() && duplicate_attempts == attempts_before_cancel + 1);
+  assert(!platf::dxgi::capture_initialization_display_unavailable);
+ }
+ cancel_duplication = nullptr;
 }
 '''
 
@@ -759,6 +764,7 @@ bool pending_virtual_guid = false, delay_recovery_device = false;
 bool lose_encoder_cache_during_probe = false;
 bool finish_recovery_probe_at_deadline = false;
 bool unlock_during_physical_probe = false;
+bool unlock_during_revalidated_virtual_probe = false;
 int change_locked_target_during_cache_check = 0;
 bool physical_probe_invalidates_virtual_cache = false;
 bool virtual_encoder_after_physical_ok = true;
@@ -826,6 +832,8 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<platf
  }
  if (config.capture_output == "virtual" && finish_recovery_probe_at_deadline) capture_clock::time = readiness_deadline;
  auto result = results.front(); results.erase(results.begin());
+ if (unlock_during_revalidated_virtual_probe && config.capture_output == "selected-display" &&
+     std::count(calls.begin(), calls.end(), "encoder") != 0) platf::dxgi::secure = false;
  if (std::exchange(lose_encoder_cache_during_probe, false)) cache_ok = false;
  if (result == capture_probe_result_e::ready && rename_virtual_during_probe &&
      config.capture_output == "selected-display") selected_display_renamed = true;
@@ -883,7 +891,11 @@ auto capture_current_topology() {
 struct device_t { std::string m_device_id, m_display_name; };
 bool unplug_saved_physical_after_sample = false;
 bool reconnect_saved_physical_before_retry = false;
+bool activate_physical_during_candidate_query = false;
 std::optional<std::vector<device_t>> enumerate_devices() {
+ if (!sampling_desktop && std::exchange(activate_physical_during_candidate_query, false)) {
+  desktop->push_back({"physical-3"});
+ }
  if (reconnect_saved_physical_before_retry && !sampling_desktop) {
   if (std::count(calls.begin(), calls.end(), "physical_apply") == 0) {
    return std::vector<device_t>{{"physical-2", ""}};
@@ -893,10 +905,15 @@ std::optional<std::vector<device_t>> enumerate_devices() {
  if (unplug_saved_physical_after_sample && !sampling_desktop) {
   return std::vector<device_t>{{"physical-1", second_physical_active ? "physical-name-1" : ""}};
  }
- std::vector<device_t> outputs{{"selected-virtual", "selected-display"}, {"unknown", "unclassified"}};
+ const auto active_in_topology = [&](const auto &id) {
+  return desktop && std::any_of(desktop->begin(), desktop->end(), [&](const auto &group) {
+   return std::find(group.begin(), group.end(), id) != group.end();
+  });
+ };
+ std::vector<device_t> outputs{{"selected-virtual", "selected-display"}, {"unknown", active_in_topology("unknown") ? "unclassified" : ""}};
  // The native QueryType::All catalog includes connected inactive targets.
  outputs.push_back({"physical-1", second_physical_active ? "physical-name-1" : ""});
- outputs.push_back({"physical-3", ""}); // Connected catalog-only output used by clone-preservation cases.
+ outputs.push_back({"physical-3", active_in_topology("physical-3") ? "physical-name-3" : ""});
  outputs.push_back({"physical-2", physical_active ? "physical-name-2" : ""});
  return outputs;
 }
@@ -1286,6 +1303,11 @@ int main() {
  physical_probe_invalidates_virtual_cache = true;
  assert(run_with_desktop({no_frame, capture_failed, capture_failed, no_frame}) && !last_physical_fallback);
  assert(std::count(calls.begin(), calls.end(), "encoder") == 1 && video::results.empty() && cache_ok);
+ unlock_during_revalidated_virtual_probe = true;
+ assert(run_with_desktop({no_frame, capture_failed, capture_failed, ready}) && !last_physical_fallback && !last_encoder_failed);
+ assert(!platf::dxgi::secure && video::results.empty() && std::count(calls.begin(), calls.end(), "create") == 0);
+ unlock_during_revalidated_virtual_probe = false;
+ platf::dxgi::secure = true;
  virtual_encoder_after_physical_ok = false;
  assert(!run_with_desktop({no_frame, capture_failed, capture_failed, capture_failed, capture_failed}) && last_encoder_failed);
  virtual_encoder_after_physical_ok = cache_ok = true;
@@ -1418,6 +1440,14 @@ int main() {
  assert(std::count(calls.begin(), calls.end(), "physical_apply") == 2);
  assert((display_helper_integration::applied_physical_topology == topology_t{{"physical-1", "physical-2"}}));
  display_helper_integration::reconnect_saved_physical_before_retry = false;
+ display_helper_integration::desktop = topology_t{{"physical-1"}, {"physical-2"}};
+ physical_active = second_physical_active = true;
+ const bool selected_before_late_output = std::exchange(selected_display_active, true);
+ display_helper_integration::activate_physical_during_candidate_query = true;
+ assert(run_with_desktop({ready, ready}, true) && !last_physical_fallback);
+ assert(std::count(calls.begin(), calls.end(), "physical_apply") == 0 && std::count(calls.begin(), calls.end(), "create") == 0);
+ assert(display_helper_integration::desktop->back() == std::vector<std::string>{"physical-3"});
+ selected_display_active = selected_before_late_output;
  display_helper_integration::desktop = desktop_before_unplug;
  physical_active = physical_before_unplug; second_physical_active = second_before_unplug;
  display_apply_may_mutate = pending_before_unplug;
