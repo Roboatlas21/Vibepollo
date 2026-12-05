@@ -7618,7 +7618,7 @@ namespace nvhttp {
             physical_fallback.virtual_deadline());
           physical_fallback.virtual_layout_applied |= applied && launch_session->virtual_display;
           physical_fallback.display_apply_pending = !applied && ticket.mutation_possible;
-          revert_display_configuration |= physical_fallback.display_apply_pending;
+          revert_display_configuration |= applied || physical_fallback.display_apply_pending;
           if (!applied) {
             BOOST_LOG(warning) << "Display helper: display setup did not complete. Checking capture readiness before resume.";
           }

@@ -987,7 +987,24 @@ int cleanups = 0;
 bool run(const char *, bool restore) { assert(restore); ++cleanups; return true; }
 }
 ''' + function((root / 'src/nvhttp.cpp').read_text(), '  bool recover_capture_display_for_webrtc(') + '\n' + function((root / 'src/nvhttp.cpp').read_text(), '  void rollback_capture_display_recovery(') + r'''
+void exercise_initial_resume_apply(std::optional<int> request, bool already_armed, bool expected_revert) {
+ auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
+ launch_session->virtual_display = true;
+ rtsp_physical_fallback_t physical_fallback{capture_clock::now() + std::chrono::seconds(8)};
+ const auto display_startup_cancelled = [] { return false; };
+ bool revert_display_configuration = already_armed;
+''' + function((root / 'src/nvhttp.cpp').read_text(), '        if (request) {\n          // Display setup is best effort; a locked desktop must remain reachable.') + r'''
+ assert(revert_display_configuration == expected_revert);
+ assert(physical_fallback.display_apply_attempted == request.has_value());
+ if (request) assert(physical_fallback.virtual_layout_applied == apply_ok);
+}
 int main() {
+ exercise_initial_resume_apply(std::nullopt, false, false);
+ exercise_initial_resume_apply(1, false, true); // Confirmed mutation arms abort restoration.
+ exercise_initial_resume_apply(1, true, true);
+ apply_ok = false;
+ exercise_initial_resume_apply(1, false, true); // An uncertain dispatched APPLY also arms it.
+ apply_ok = true;
  using enum video::capture_probe_result_e;
  audio::display_change_hold_t audio;
  bool last_preapplied = false, last_physical_fallback = false, last_encoder_failed = false, last_revert_requested = false;
