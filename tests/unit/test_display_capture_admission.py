@@ -323,9 +323,10 @@ int main() {
   assert(apply(request, &ticket, {}, ApplyRetryPolicy::StreamStart, {}, false));
   assert(ticket.uses_v2_helper);
   fake::reset(); fake::applied = false;
-  assert(!apply(request, &ticket, {}, ApplyRetryPolicy::StreamStart) && ticket.mutation_possible);
+  const auto mutation_deadline = std::chrono::steady_clock::time_point::max() - std::chrono::hours(1);
+  assert(!apply(request, &ticket, {}, ApplyRetryPolicy::StreamStart, mutation_deadline) && ticket.mutation_possible);
   fake::write_attempted = false;
-  assert(!apply(request, &ticket, {}, ApplyRetryPolicy::StreamStart) && !ticket.mutation_possible);
+  assert(!apply(request, &ticket, {}, ApplyRetryPolicy::StreamStart, mutation_deadline) && !ticket.mutation_possible);
   const DisplayApplyRequest physical_request;
   fake::reset(); fake::verification = ApplyVerificationStatus::Failed;
   assert(!apply(physical_request, nullptr, {}, ApplyRetryPolicy::StreamStart));

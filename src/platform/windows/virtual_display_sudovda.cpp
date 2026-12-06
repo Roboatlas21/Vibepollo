@@ -4131,10 +4131,13 @@ namespace VDISPLAY_SUDOVDA {
       deferred_hdr_profile_workers().request_stop(guid_uuid.string());
       // A failed/cancelled peer-preserving attempt cannot reopen the shared
       // handle or restart the adapter just to remove its own target.
-      if (!RemoveVirtualDisplay(SUDOVDA_DRIVER_HANDLE, guid)) return false;
-      track_virtual_display_removed(guid_uuid);
-      note_virtual_display_teardown();
-      return true;
+      const bool removed = RemoveVirtualDisplay(SUDOVDA_DRIVER_HANDLE, guid);
+      const DWORD error_code = removed ? ERROR_SUCCESS : GetLastError();
+      if (removed || error_code == ERROR_FILE_NOT_FOUND || error_code == ERROR_INVALID_PARAMETER) {
+        track_virtual_display_removed(guid_uuid);
+        note_virtual_display_teardown();
+      }
+      return removed;
     }
 
     std::optional<VirtualDisplayCreationResult> create_virtual_display_once(

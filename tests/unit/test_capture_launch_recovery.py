@@ -1043,12 +1043,15 @@ bool run(const char *, bool restore) { assert(restore); ++cleanups; return true;
 void exercise_initial_resume_apply(std::optional<int> request, bool already_armed, bool expected_revert) {
  auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
  launch_session->virtual_display = true;
+ const bool previously_preapplied = !apply_ok;
+ launch_session->display_config_preapplied = previously_preapplied;
  rtsp_physical_fallback_t physical_fallback{capture_clock::now() + std::chrono::seconds(8)};
  const auto display_startup_cancelled = [] { return false; };
  bool revert_display_configuration = already_armed;
 ''' + function((root / 'src/nvhttp.cpp').read_text(), '        if (request) {\n          // Display setup is best effort; a locked desktop must remain reachable.') + r'''
  assert(revert_display_configuration == expected_revert);
  assert(physical_fallback.display_apply_attempted == request.has_value());
+ assert(launch_session->display_config_preapplied == (request ? apply_ok : previously_preapplied));
  if (request) assert(physical_fallback.virtual_layout_applied == apply_ok);
 }
 int main() {
@@ -2451,6 +2454,10 @@ bool open(bool preserve_peer_displays, bool allow_reinstall=true, std::stop_toke
 enum class RestartCooldownBehavior { wait };
 int repairs=0,removed=0,untracked=0,teardowns=0;
 bool remove_ok=true;
+using DWORD=unsigned;
+constexpr DWORD ERROR_SUCCESS=0,ERROR_FILE_NOT_FOUND=2,ERROR_INVALID_PARAMETER=87;
+unsigned remove_error=5;
+unsigned GetLastError(){return remove_error;}
 bool ensure_driver_is_ready_impl(RestartCooldownBehavior,std::stop_token,bool){++repairs;return false;}
 bool RemoveVirtualDisplay(int handle,unsigned guid){assert(handle==7&&guid==42);++removed;return remove_ok;}
 void track_virtual_display_removed(unsigned guid){assert(guid==42);++untracked;}
@@ -2544,8 +2551,18 @@ int main() {
  remove_ok=true;
  assert(remove_creation_target(42,true,cancelled_create.get_token()));
  assert(removed==2&&untracked==1&&teardowns==1&&closed==0&&repairs==0&&cleanup_delegates==0&&profile_stops==2);
+ remove_ok=false;
+ for (unsigned error : {ERROR_FILE_NOT_FOUND,ERROR_INVALID_PARAMETER,5u}) {
+  remove_error=error;
+  const auto before_untracked=untracked,before_teardowns=teardowns;
+  assert(!remove_creation_target(42,true,cancelled_create.get_token()));
+  const int absent=error==ERROR_FILE_NOT_FOUND||error==ERROR_INVALID_PARAMETER;
+  assert(untracked==before_untracked+absent&&teardowns==before_teardowns+absent);
+  assert(closed==0&&repairs==0&&cleanup_delegates==0);
+ }
  assert(!remove_creation_target(42,false,cancelled_create.get_token())&&cleanup_delegates==1);
- removed=untracked=teardowns=closed=repairs=cleanup_delegates=0;
+ removed=untracked=teardowns=closed=repairs=cleanup_delegates=profile_stops=0;
+ remove_ok=true;remove_error=5;
  missing_device_node=true;
  std::stop_source startup;
  auto attempt=[&](bool fast,bool verified,bool preserve=false) {
@@ -2584,9 +2601,9 @@ int main() {
  std::stop_source reuse_stop;
  cancel_identity_wait=&reuse_stop;
  assert(!reuse_identity(true,reuse_stop.get_token())&&reuse_stop.stop_requested());
- assert(removed==0&&profile_stops==2);
+ assert(removed==0&&profile_stops==0);
  cancel_identity_wait=nullptr;
- assert(!reuse_identity(true,{})&&removed==1&&profile_stops==3);
+ assert(!reuse_identity(true,{})&&removed==1&&profile_stops==1);
  removed=untracked=teardowns=profile_stops=0;
  assert(!persistence(true));
  assert(closed==0&&repairs==0&&removed==1&&untracked==1&&teardowns==1&&profile_stops==1);
